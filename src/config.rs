@@ -1012,6 +1012,7 @@ mod tests {
             ("context", "5"),
             ("ignore_ws", "true"),
             ("ignore_blank_lines", "true"),
+            ("hide_deleted", "true"),
             ("word_diff", "true"),
         ] {
             assert!(

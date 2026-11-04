@@ -772,6 +772,7 @@ fn entry_key(
         detect_renames,
         detect_copies,
         textconv,
+        hide_deleted,
     } = settings;
     put_u32(&mut b, context);
     for flag in [
@@ -781,6 +782,7 @@ fn entry_key(
         detect_renames,
         detect_copies,
         textconv,
+        hide_deleted,
     ] {
         b.push(u8::from(flag));
     }
@@ -1903,6 +1905,13 @@ mod tests {
                 "detect_copies",
                 DiffSettings {
                     detect_copies: true,
+                    ..settings()
+                },
+            ),
+            (
+                "hide_deleted",
+                DiffSettings {
+                    hide_deleted: true,
                     ..settings()
                 },
             ),

@@ -1032,6 +1032,9 @@ const fn stats_relevant(s: DiffSettings) -> (bool, bool, bool, bool, bool) {
         textconv,
         context: _,
         show_stats: _,
+        // Out: a hidden deletion's lines are still counted, so the column's numbers
+        // do not move with it.
+        hide_deleted: _,
     } = s;
     (
         ignore_ws,
@@ -2607,6 +2610,7 @@ struct ToolbarDiffSettings {
     ignore_blank_lines: bool,
     detect_renames: bool,
     detect_copies: bool,
+    hide_deleted: bool,
 }
 
 impl ToolbarDiffSettings {
@@ -2619,6 +2623,7 @@ impl ToolbarDiffSettings {
             ignore_blank_lines: s.ignore_blank_lines,
             detect_renames: s.detect_renames,
             detect_copies: s.detect_copies,
+            hide_deleted: s.hide_deleted,
         }
     }
 
@@ -2639,6 +2644,7 @@ impl ToolbarDiffSettings {
             ignore_blank_lines: stored(storage, "diff_ignore_blank_lines", false),
             detect_renames: stored(storage, "diff_detect_renames", true),
             detect_copies: stored(storage, "diff_detect_copies", false),
+            hide_deleted: stored(storage, "diff_hide_deleted", false),
         }
     }
 
@@ -2651,12 +2657,14 @@ impl ToolbarDiffSettings {
             ignore_blank_lines,
             detect_renames,
             detect_copies,
+            hide_deleted,
         } = self;
         eframe::set_value(storage, "diff_context", &context);
         eframe::set_value(storage, "diff_ignore_ws", &ignore_ws);
         eframe::set_value(storage, "diff_ignore_blank_lines", &ignore_blank_lines);
         eframe::set_value(storage, "diff_detect_renames", &detect_renames);
         eframe::set_value(storage, "diff_detect_copies", &detect_copies);
+        eframe::set_value(storage, "diff_hide_deleted", &hide_deleted);
     }
 }
 
@@ -2734,6 +2742,7 @@ const fn config_diff_settings(
         ignore_blank_lines: toolbar.ignore_blank_lines,
         detect_renames: toolbar.detect_renames,
         detect_copies: toolbar.detect_copies,
+        hide_deleted: toolbar.hide_deleted,
         // Config-owned: no toolbar control, so config is the only source.
         show_stats: diff.show_stats,
         textconv: diff.textconv,
@@ -3682,7 +3691,7 @@ struct GitkApp {
     // The diff-shaping settings, grouped into their one type. This IS what keys the diff
     // cache (see diff_cache_key), so a new data-affecting setting added to DiffSettings is
     // automatically part of the cache key AND the config-reload comparison — no separate
-    // bucket to keep in sync. context/ignore_ws/ignore_blank_lines/detect_* are toolbar-owned +
+    // bucket to keep in sync. context/ignore_ws/ignore_blank_lines/detect_*/hide_deleted are toolbar-owned +
     // persisted (ToolbarDiffSettings); show_stats/textconv come from config.
     diff_settings: DiffSettings,
     word_diff: bool,           // highlight changed words within +/- lines (persisted)
@@ -11726,27 +11735,53 @@ mod tests {
         }
     }
 
+    /// An in-memory `eframe::Storage`, for the toolbar settings' round trips.
+    #[derive(Default)]
+    struct MapStorage(std::collections::HashMap<String, String>);
+    impl eframe::Storage for MapStorage {
+        fn get_string(&self, key: &str) -> Option<String> {
+            self.0.get(key).cloned()
+        }
+        fn set_string(&mut self, key: &str, value: String) {
+            self.0.insert(key.to_owned(), value);
+        }
+        fn remove_string(&mut self, key: &str) {
+            self.0.remove(key);
+        }
+        fn flush(&mut self) {}
+    }
+
+    /// The diff-shaping half of the toolbar survives storage too — the exhaustive
+    /// `load`/`save` pair proves both halves exist, this proves they use one key.
+    #[test]
+    fn the_toolbar_diff_settings_round_trip_through_storage() {
+        let empty = MapStorage::default();
+        assert!(
+            !ToolbarDiffSettings::load(Some(&empty)).hide_deleted,
+            "off by default"
+        );
+        let mut storage = MapStorage::default();
+        ToolbarDiffSettings {
+            context: 5,
+            ignore_ws: true,
+            ignore_blank_lines: true,
+            detect_renames: false,
+            detect_copies: true,
+            hide_deleted: true,
+        }
+        .save(&mut storage);
+        let back = ToolbarDiffSettings::load(Some(&storage));
+        assert_eq!(back.context, 5);
+        assert!(back.ignore_ws && back.ignore_blank_lines && !back.detect_renames);
+        assert!(back.detect_copies && back.hide_deleted);
+    }
+
     /// The toolbar's view settings survive a round trip through storage — which for
     /// `side` is the half the exhaustive `load`/`save` pair cannot check: it is the
     /// only non-boolean there, so it is the only one whose serde derive could be
     /// wrong while both halves are present.
     #[test]
     fn the_toolbar_view_settings_round_trip_through_storage() {
-        #[derive(Default)]
-        struct MapStorage(std::collections::HashMap<String, String>);
-        impl eframe::Storage for MapStorage {
-            fn get_string(&self, key: &str) -> Option<String> {
-                self.0.get(key).cloned()
-            }
-            fn set_string(&mut self, key: &str, value: String) {
-                self.0.insert(key.to_owned(), value);
-            }
-            fn remove_string(&mut self, key: &str) {
-                self.0.remove(key);
-            }
-            fn flush(&mut self) {}
-        }
-
         // Nothing stored yet: the toolbar's own defaults, and `Both` among them.
         let empty = MapStorage::default();
         let fresh = ToolbarViewSettings::load(Some(&empty));
@@ -12871,6 +12906,22 @@ mod tests {
         assert!(
             stats_harvestable(&k(oid(1), now), now, 7),
             "the ordinary path: same settings, same drivers, real commit"
+        );
+        // Not a count setting: a hidden deletion keeps its counts, so a diff built
+        // under the other `hide_deleted` still answers the column correctly.
+        assert!(
+            stats_harvestable(
+                &k(
+                    oid(1),
+                    DiffSettings {
+                        hide_deleted: !now.hide_deleted,
+                        ..now
+                    }
+                ),
+                now,
+                7
+            ),
+            "hide_deleted moves no count"
         );
         // The drivers travel the same route as the settings — `apply_driver_change`
         // clears the map and reloads, and `stash_current_diff` hands the outgoing diff
@@ -15300,6 +15351,7 @@ mod tests {
             detect_renames: true,
             detect_copies: false,
             textconv: false,
+            hide_deleted: false,
         }
     }
 

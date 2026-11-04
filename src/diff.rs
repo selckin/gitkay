@@ -1380,6 +1380,11 @@ pub struct DiffSettings {
     /// `diff_store::entry_key`'s exhaustive destructuring makes forgetting it in the
     /// on-disk key a compile error rather than a silent stale hit.
     pub textconv: bool,
+    /// Drop every FULLY deleted file's rows from the pane (`hidden_deletions`), keeping
+    /// its `FileEntry` and its counts. A row-emission choice, not a `diff_opts` input —
+    /// the shape `show_stats` has — so no `git2::Diff` ever sees it: not the stats
+    /// column's, not an action diff's.
+    pub hide_deleted: bool,
 }
 
 pub fn diff_opts(settings: DiffSettings) -> DiffOptions {
@@ -1423,6 +1428,7 @@ impl DiffSettings {
             detect_renames,
             detect_copies,
             textconv,
+            hide_deleted,
         } = self;
         Self {
             context,
@@ -1432,6 +1438,9 @@ impl DiffSettings {
             detect_renames,
             detect_copies,
             textconv,
+            // Kept: it drops rows, not deltas — an action diff is a raw `git2::Diff`
+            // and never sees it.
+            hide_deleted,
         }
     }
 
@@ -1462,6 +1471,10 @@ impl DiffSettings {
             detect_renames: _,
             detect_copies: _,
             textconv: _,
+            // Not listed: it hides whole FILES' rows, never a hunk the reader can click,
+            // so no refusal can be its fault — and listing it would make `hiding_label`
+            // answer with it alone on, sending stale clicks through the probes.
+            hide_deleted: _,
         } = self;
         let mut out = Vec::new();
         if ignore_ws {
@@ -4714,6 +4727,7 @@ pub mod tests {
             detect_renames: false,
             detect_copies: false,
             textconv: false,
+            hide_deleted: false,
         }
     }
 
@@ -4948,6 +4962,21 @@ pub mod tests {
         );
     }
 
+    /// `hide_deleted` drops ROWS, never a `git2::Diff` delta — an action diff is a raw
+    /// `git2::Diff` built from `diff_opts`, which does not read it. So the write layer
+    /// neither clears it (that would claim it reaches a patch) nor names it in a
+    /// refusal (no hunk the reader can click is hidden by it).
+    #[test]
+    fn hide_deleted_is_not_an_option_that_hides_a_hunk() {
+        let s = DiffSettings {
+            hide_deleted: true,
+            ..base_settings()
+        };
+        assert!(s.showing_all_content().hide_deleted);
+        assert!(s.hiding_options().is_empty());
+        assert_eq!(s.hiding_label(), None);
+    }
+
     #[test]
     fn every_option_showing_all_content_clears_is_one_hiding_label_names() {
         // What the exhaustive destructures buy is that a new field must be LOOKED at in
@@ -4956,7 +4985,7 @@ pub mod tests {
         // the write layer then refuses that hunk as `Stale`: a permanently false reason,
         // which is the failure both methods exist to prevent. So the biconditional is
         // pinned over every combination rather than sampled at two points.
-        for bits in 0..1u8 << 6 {
+        for bits in 0..1u8 << 7 {
             let bit = |n: u8| bits & (1 << n) != 0;
             let s = DiffSettings {
                 context: u32::from(bits),
@@ -4966,6 +4995,7 @@ pub mod tests {
                 detect_renames: bit(3),
                 detect_copies: bit(4),
                 textconv: bit(5),
+                hide_deleted: bit(6),
             };
             assert_eq!(
                 s.hiding_label().is_none(),
