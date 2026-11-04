@@ -2796,6 +2796,18 @@ env XDG_CACHE_HOME=(mktemp -d) XDG_DATA_HOME=(mktemp -d) BENCH_REPO=… BENCH_RE
   under `normal_geometry` and does not read the 0.36 entry (`MissingStructField`), so
   the first launch after the upgrade opens at the 1200×800 fallback; the next save
   writes the new shape and restoring works from then on.
+  **eframe's restore-time size clamp is OFF under Wayland** (`with_clamp_size_to_monitor_size`
+  in `main`, keyed on `wayland_session` — winit's own backend rule; X11 keeps it, its
+  scale factor being the real one). It caps a saved size at the largest monitor divided by
+  `MonitorHandle::scale_factor()`, and on Wayland that is the integer `wl_output`
+  scale: a 3840×2160 output at fractional 1.5 advertises 2, so the cap was 1920×1080
+  points against a real 2560×1440, and every larger window came back shrunk. The
+  saved size is one a gitkay window already had; what the clamp would still catch is
+  a monitor set that shrank since, which the same arithmetic gets wrong. The flag
+  also switched off eframe's 64pt floor, which `floor_window_size` restates as the
+  `window_builder` hook (it runs after eframe has put the restored size on the
+  builder); the cap on the first-run 1200×800 is NOT restated — nothing before the
+  window exists can see a monitor.
 - `layout_no_wrap` + `with_clip_rect` for text truncation (egui `layout()` wraps)
 - **A clip rect does NOT reduce what is tessellated, so a frame's vertex buffer grows
   with the longest LINE rather than with the viewport.** `layout_no_wrap` makes a line

@@ -1405,6 +1405,28 @@ fn persist_on_resize_drag(ui: &egui::Ui, panel_id: &str, dst: &mut f32, value: f
     }
 }
 
+/// Whether winit will open the window on Wayland: it prefers Wayland whenever either
+/// variable is set and non-empty, and gitkay forces no backend. winit's own rule
+/// (`platform_impl/linux`), restated because it decides before any window exists and
+/// exposes no answer to ask.
+fn wayland_session(display: Option<&str>, socket: Option<&str>) -> bool {
+    [display, socket]
+        .into_iter()
+        .flatten()
+        .any(|v| !v.is_empty())
+}
+
+/// eframe's restore-time floor, which turning its clamp off also turned off: a saved
+/// size from a minimised or unmapped window must not come back as a speck. Runs as
+/// the `window_builder` hook, after eframe has put the restored size on the builder.
+fn floor_window_size(builder: egui::ViewportBuilder) -> egui::ViewportBuilder {
+    const MIN: egui::Vec2 = egui::Vec2::splat(64.0);
+    match builder.inner_size {
+        Some(size) => builder.with_inner_size(size.max(MIN)),
+        None => builder,
+    }
+}
+
 /// The id egui registers a panel's resize handle under, for a panel built with
 /// `panel_id` and shown in `parent`. egui keeps its own derivation private (`Panel::id`,
 /// `resize_widget_id`), so this restates it — and since 0.37 a panel's id is SALTED by
@@ -10460,6 +10482,14 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1200.0, 800.0])
+            // eframe's clamp divides the monitor by Wayland's INTEGER output scale (2 on
+            // a 1.5-scaled screen), shrinking every restored window past two thirds of
+            // it — off there, kept on X11, where the scale it reads is the real one. Its
+            // floor survives as `floor_window_size`, below.
+            .with_clamp_size_to_monitor_size(!wayland_session(
+                std::env::var("WAYLAND_DISPLAY").ok().as_deref(),
+                std::env::var("WAYLAND_SOCKET").ok().as_deref(),
+            ))
             .with_app_id("gitkay")
             .with_title(&title),
         // Persist the egui layout (the diff splitter) AND the native window
@@ -10469,6 +10499,7 @@ fn main() -> eframe::Result {
         // on. The size above is just the first-run fallback until geometry is
         // saved.
         persist_window: true,
+        window_builder: Some(Box::new(floor_window_size)),
         ..Default::default()
     };
 
@@ -15351,6 +15382,36 @@ mod tests {
             z = zoom_target(z, 1);
         }
         assert_eq!(z, 2.0);
+    }
+
+    #[test]
+    fn a_wayland_session_is_recognised_as_winit_recognises_it() {
+        assert!(wayland_session(Some("wayland-1"), None));
+        assert!(wayland_session(None, Some("3")));
+        assert!(
+            wayland_session(Some(""), Some("3")),
+            "an empty display falls to the socket"
+        );
+        assert!(!wayland_session(Some(""), None), "empty counts as unset");
+        assert!(!wayland_session(None, None));
+    }
+
+    #[test]
+    fn a_restored_window_is_floored_and_otherwise_kept() {
+        let size = |w: f32, h: f32| {
+            floor_window_size(egui::ViewportBuilder::default().with_inner_size([w, h])).inner_size
+        };
+        assert_eq!(size(10.0, 0.0), Some(egui::vec2(64.0, 64.0)));
+        assert_eq!(size(10.0, 900.0), Some(egui::vec2(64.0, 900.0)));
+        assert_eq!(
+            size(2381.0, 1306.0),
+            Some(egui::vec2(2381.0, 1306.0)),
+            "no ceiling: a fractionally scaled screen's real size must come back"
+        );
+        assert_eq!(
+            floor_window_size(egui::ViewportBuilder::default()).inner_size,
+            None
+        );
     }
 
     /// `panel_resize_id` restates a derivation egui keeps private, so this runs a real
