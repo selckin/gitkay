@@ -10286,6 +10286,17 @@ impl eframe::App for GitkApp {
 /// acceptable, being the same event-loop bookkeeping, equally out of the reader's hands,
 /// and reached only after the failure it reports has already been survived.
 ///
+/// **`egui_system_font_provider` is muted to `error`.** egui's system-font fallback
+/// (eframe's `system_fonts`) reads the locale to choose between fonts for one script —
+/// a Japanese or a Chinese face for CJK ideographs — and warns on every launch when
+/// that locale is not a BCP-47 tag:
+///
+/// > Failed to parse locale "C": InvalidLanguage
+///
+/// `C`/`POSIX` is an ordinary setting, and the provider then simply uses the platform
+/// default, which is what an unset locale would have meant. That is the crate's only
+/// warning, so the module-wide scope hides nothing else.
+///
 /// **How `RUST_LOG` interacts with it, which is not what insertion order suggests.**
 /// `env_logger` sorts its directives by module-name LENGTH and takes the longest one
 /// that prefixes the target, so specificity decides, not the order they went in.
@@ -10329,6 +10340,7 @@ fn log_defaults() -> env_logger::Builder {
     let mut builder = env_logger::Builder::new();
     builder.filter_module("egui_winit::clipboard", log::LevelFilter::Error);
     builder.filter_module("calloop::loop_logic", log::LevelFilter::Error);
+    builder.filter_module("egui_system_font_provider", log::LevelFilter::Error);
     builder
 }
 
@@ -12331,6 +12343,23 @@ mod tests {
     /// model of them; `build()` does not install anything globally.
     fn logs(logger: &impl log::Log, target: &str, level: log::Level) -> bool {
         logger.enabled(&log::Metadata::builder().level(level).target(target).build())
+    }
+
+    /// A `C`/`POSIX` locale is not a BCP-47 tag, and the font fallback warns about it on
+    /// every launch before using the platform default anyway.
+    #[test]
+    fn the_font_providers_locale_warning_is_muted() {
+        let logger = log_defaults().parse_filters("warn").build();
+        assert!(!logs(
+            &logger,
+            "egui_system_font_provider",
+            log::Level::Warn
+        ));
+        assert!(logs(
+            &logger,
+            "egui_system_font_provider",
+            log::Level::Error
+        ));
     }
 
     /// egui's clipboard init warns on every run of a Wayland session with no reachable
