@@ -3304,6 +3304,17 @@ const YELLOW: egui::Color32 = egui::Color32::from_rgb(249, 226, 175);
 /// Sky, because every warmer hue already means something: green/red are added/deleted,
 /// yellow a search match, mauve the selection.
 const TEST_STRIPE: egui::Color32 = egui::Color32::from_rgb(137, 220, 235);
+
+/// A sidebar file row's name colour. A file with no patch body in the pane is drawn
+/// dim, hovered or not: it is still listed, with its counts and its context menu, but
+/// a click has nowhere to scroll to.
+const fn file_row_name_color(hovered: bool, has_body: bool) -> egui::Color32 {
+    match (has_body, hovered) {
+        (false, _) => SUBTEXT,
+        (true, true) => egui::Color32::from_rgb(220, 224, 252),
+        (true, false) => TEXT,
+    }
+}
 /// Width of a row's left-edge marker bar — the commit list's search match and the
 /// file list's test code (`paint_row_bar`), and the diff pane's test bar beside them.
 const ROW_BAR_W: f32 = 3.0;
@@ -7468,7 +7479,9 @@ impl GitkApp {
         if frame.current_file == Some(idx) {
             ui.painter().rect_filled(rect, 2.0, select_accent());
             frame.current_rect = Some(rect);
-        } else if resp.hovered() {
+        } else if resp.hovered() && line_idx.is_some() {
+            // Not on a bodyless row: the hover says "click to go there", and there
+            // is nowhere to go — the dim name (`file_row_name_color`) says the same.
             ui.painter().rect_filled(rect, 2.0, mauve(20));
         }
         // At the row's own edge rather than its indent, so the bars line up down the
@@ -7481,11 +7494,7 @@ impl GitkApp {
         let right = rect.max.x - 4.0;
         let cy = rect.center().y;
 
-        let name_color = if resp.hovered() {
-            egui::Color32::from_rgb(220, 224, 252)
-        } else {
-            TEXT
-        };
+        let name_color = file_row_name_color(resp.hovered(), line_idx.is_some());
 
         // Stats (+adds / -dels), right-aligned — galleys built once per diff (the
         // colors are fixed, so they're baked in at build time). Both sides always
@@ -8492,6 +8501,10 @@ impl GitkApp {
                             ui.checkbox(
                                 &mut self.diff_settings.ignore_blank_lines,
                                 diff::IGNORE_BLANK_LINES_LABEL,
+                            );
+                            ui.checkbox(
+                                &mut self.diff_settings.hide_deleted,
+                                diff::HIDE_DELETED_LABEL,
                             );
                             ui.checkbox(&mut self.diff_settings.detect_renames, "Detect renames");
                             ui.checkbox(&mut self.diff_settings.detect_copies, "Detect copies");
@@ -11733,6 +11746,17 @@ mod tests {
             // covers the hidden lines it spans. Every consumer widens it anyway.
             assert_eq!(laid.lines, 0..lines.len(), "{side:?}");
         }
+    }
+
+    /// A bodyless file row — a deletion `hide_deleted` hid, a whitespace-only change
+    /// under `ignore_ws` — reads dim whether or not the pointer is on it: a click has
+    /// nowhere to go, and a hover brightening it would say otherwise.
+    #[test]
+    fn a_bodyless_file_row_is_dim_whether_or_not_it_is_hovered() {
+        assert_eq!(file_row_name_color(false, false), SUBTEXT);
+        assert_eq!(file_row_name_color(true, false), SUBTEXT);
+        assert_eq!(file_row_name_color(false, true), TEXT);
+        assert_ne!(file_row_name_color(true, true), TEXT);
     }
 
     /// An in-memory `eframe::Storage`, for the toolbar settings' round trips.

@@ -1592,8 +1592,8 @@ sorted drivers keep the same rows with the same rewritten parents.
   below), so a wrapped layout left to itself breaks after every widget. A taller toolbar
   stays revealed because `show_toolbar` also tests the toolbar's own last rect, not just
   the fixed-height hover strip.
-  The `±` context buttons and the rename/copy and
-  ignore-whitespace/ignore-blank-lines checkboxes mutate `self.diff_settings` directly,
+  The `±` context buttons and the rename/copy,
+  ignore-whitespace/ignore-blank-lines and hide-deleted checkboxes mutate `self.diff_settings` directly,
   and whether anything moved is decided by comparing the **whole struct** against a
   snapshot taken before the widgets ran — not by a flag each widget sets. A control
   added there that forgot such a flag would mutate the settings and skip both `invalidate_stats_if_counts_changed`
@@ -1835,6 +1835,10 @@ sorted drivers keep the same rows with the same rewritten parents.
   margin, is already gone from the width `wrap_cols` measures.
   `the_test_bar_marks_only_a_test_files_rows_in_the_gutter` pins the clip half,
   which is the one that fails silently.
+  **A bodyless file row is drawn dim** (`file_row_name_color`), hovered or not — a
+  deletion `hide_deleted` hid, or a whitespace-only change under `ignore_ws`. It keeps
+  its counts and its context menu; only the click, which has nowhere to scroll to, is
+  gone, and it already was. It takes no hover fill either, for the same reason.
   The **line-number gutter** (`diff::LineNoGutter`, a persisted toolbar checkbox,
   off until ticked) is render-only in the strongest sense:
   the numbers are `LineRef::old_lineno`/`new_lineno`, which every diff already

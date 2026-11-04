@@ -1403,6 +1403,9 @@ pub const IGNORE_WS_LABEL: &str = "Ignore whitespace";
 /// The toolbar's label for `DiffSettings::ignore_blank_lines`. See `IGNORE_WS_LABEL`.
 pub const IGNORE_BLANK_LINES_LABEL: &str = "Ignore blank lines";
 
+/// The toolbar's label for `DiffSettings::hide_deleted`.
+pub const HIDE_DELETED_LABEL: &str = "Hide deleted files";
+
 impl DiffSettings {
     /// `self` with every option that HIDES real changed lines turned off — today
     /// `ignore_ws` and `ignore_blank_lines`, both of which turn changed lines into

@@ -63,7 +63,7 @@
 - Optional line numbers beside every patch line — old and new, in columns sized once per diff so they line up across every file in it
 - Optional soft wrapping — long lines fold to the pane's width, indented under their own line numbers and `+`/`-` marker, with only the visible part of a line ever laid out (an 8-million-character minified line scrolls like any other file)
 - **Old / New** — read one side of a change as continuous code. A unified diff interleaves `-` and `+` lines, so neither version reads as code; `Old` hides the additions and leaves the pre-image, `New` hides the deletions and leaves the post-image, both with the hunk headers still in place. Alt+O / Alt+N / Alt+B, or the toolbar. Hiding rows only — a right-click stages the same hunk in any of the three
-- Hover toolbar on the diff: context-line count (click `±`, or scroll over it), ignore whitespace, ignore blank lines, rename/copy detection, word diff, line numbers, soft wrap, side — all remembered across runs
+- Hover toolbar on the diff: context-line count (click `±`, or scroll over it), ignore whitespace, ignore blank lines, hide deleted files, rename/copy detection, word diff, line numbers, soft wrap, side — all remembered across runs
 - Highlighting runs in the background, on-screen files first — large diffs never block the UI; diffs are cached and the neighbouring commits prefetched, so stepping through history is instant
 - Click a file to jump to its diff section; the sidebar tracks your position as you scroll, highlighting the file under the diff view and scrolling it into view when it falls off the list
 - Commit header with author, date, full message
@@ -170,7 +170,7 @@ unexplained.
 | **PageUp / PageDown** | Jump to the previous / next file in the diff |
 | **Space / Shift+Space** | Scroll the diff down / up by half a page |
 | **Alt+O / Alt+N / Alt+B** | Show only the old side of each change, only the new side, or both |
-| **Hover** the diff | Toolbar: context lines, ignore whitespace, ignore blank lines, rename/copy detection, word diff, line numbers, soft wrap, side |
+| **Hover** the diff | Toolbar: context lines, ignore whitespace, ignore blank lines, hide deleted files, rename/copy detection, word diff, line numbers, soft wrap, side |
 
 Selecting a commit dims everything outside its ancestry, so a branch stands out
 against the rest of the graph; merged-in history stays bright.
@@ -329,8 +329,8 @@ per-role change belongs; the zoom multiplies all of them at once.
 | `textconv` | `true` | Run `diff.<driver>.textconv` when `.gitattributes` names a driver for a path, as git does — what turns an archive or a PDF into a readable diff instead of "Binary files … differ" |
 
 **Everything on the diff's hover toolbar is set there, not here** — context width,
-ignore whitespace, ignore blank lines, rename detection, copy detection, word diff,
-line numbers, soft wrap and which side is shown.
+ignore whitespace, ignore blank lines, hide deleted files, rename detection, copy
+detection, word diff, line numbers, soft wrap and which side is shown.
 Each is remembered across runs, so the pane reopens the way you left it, and none
 has a config key that could contradict it. Nothing you set here can be quietly
 overridden from the config file: what you chose on the toolbar is what you get.
@@ -340,6 +340,7 @@ overridden from the config file: what you chose on the toolbar is what you get.
 | Context | `3` | Context lines around each hunk. Click `±` or scroll over the group |
 | Ignore whitespace | off | Ignore whitespace-only changes (git `-w`). Whitespace *within* a line — an added or removed blank line is still a change |
 | Ignore blank lines | off | Ignore lines that are blank on one side and absent on the other (git `--ignore-blank-lines`) |
+| Hide deleted files | off | Leave a deleted file's lines out of the pane. It stays in the sidebar, dimmed, with its `-N` count, and in the diffstat and the commit list's numbers, which do not change. A file replaced by a symlink (or the reverse) is not a deletion and stays; with rename detection off, a rename's old half is one and goes |
 | Detect renames | on | Show a rename as one `old → new` entry instead of a delete + add (git `-M`) |
 | Detect copies | off | Show a file copied from another *modified* file as `source → copy` (git `-C`). More expensive than renames |
 | Word diff | off | Highlight the exact words that changed. A change block is aligned whole, with line breaks counting as ordinary whitespace, so rewrapped prose highlights the words rather than the rewrap (a block too large to align whole falls back to line-by-line, where the two sides have equal line counts) |
