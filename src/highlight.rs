@@ -1200,6 +1200,22 @@ mod tests {
         assert!(luminance(hl.palette().background) < 0.5);
     }
 
+    /// Every theme the config can name loads from two-face's embedded dump and colours
+    /// code — the guard for trimming syntect's or two-face's features, where losing
+    /// the dump would compile fine and fail only when a theme is picked.
+    #[test]
+    fn every_listed_theme_loads_and_colours_code() {
+        for slug in theme_slugs() {
+            let theme = theme_for_slug(slug).expect(slug);
+            let hl = Highlighter::new(theme, FIXED_DEFAULT_BANDS, &LanguageMap::new());
+            let mut state = hl.new_file_state("x.rs");
+            let spans =
+                hl.tokenize_line(&mut state, "fn main() { let x = 1; }", &mut String::new());
+            let colours: std::collections::HashSet<_> = spans.iter().map(|(c, _)| *c).collect();
+            assert!(colours.len() > 1, "{slug}: no distinct token colours");
+        }
+    }
+
     #[test]
     fn mocha_palette_is_dark_with_distinct_diff_colors() {
         let set = two_face::theme::extra();
