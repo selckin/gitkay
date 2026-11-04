@@ -16246,8 +16246,9 @@ mod tests {
     }
 
     /// Land a failed history load (a worker that reported no result) on a reveal in
-    /// the given state, as the result of the load it is waiting on.
-    fn land_failed_load(h: &mut HeadlessApp, reveal: ShaReveal) {
+    /// the given state, as the result of the load it is waiting on. Returns the epoch
+    /// it landed under.
+    fn land_failed_load(h: &mut HeadlessApp, reveal: ShaReveal) -> u64 {
         let epoch = h.app.history_epoch.bump();
         h.app.history_inflight = true;
         h.app.sha_reveal = Some(reveal);
@@ -16256,6 +16257,7 @@ mod tests {
             .send(HistoryResult { epoch, load: None })
             .unwrap();
         h.app.drain_history_results();
+        epoch
     }
 
     /// A reveal whose load fails is retried, once: the retry reaches the target, and
@@ -16269,9 +16271,16 @@ mod tests {
         let mut h = open_fixture(&dir, cli::Scope::default(), false);
         h.app.search_text = target.to_string()[..8].to_string();
 
-        land_failed_load(&mut h, ShaReveal::Searching);
-        assert_eq!(h.app.sha_reveal, Some(ShaReveal::Retrying));
-        assert!(h.app.history_inflight, "the retry dispatched a real load");
+        // What the first loss leaves is asserted by the dispatch it makes, not by the
+        // `Retrying` state: the drain keeps receiving, so a retry whose worker finishes
+        // before the drain's next `try_recv` lands in the SAME call, and the reveal is
+        // already answered when this returns. The epoch moves synchronously.
+        let failed = land_failed_load(&mut h, ShaReveal::Searching);
+        assert_ne!(
+            h.app.history_epoch.current(),
+            failed,
+            "the retry dispatched a real load"
+        );
         assert!(
             poll_history(&mut h, |a| a.selected_oid() == Some(target)).is_some(),
             "the retry never selected the target"
@@ -16279,8 +16288,9 @@ mod tests {
 
         let mut h = open_fixture(&dir, cli::Scope::default(), false);
         h.app.search_text = target.to_string()[..8].to_string();
-        land_failed_load(&mut h, ShaReveal::Retrying);
+        let failed = land_failed_load(&mut h, ShaReveal::Retrying);
         assert_eq!(h.app.sha_reveal, None, "a second loss ends the reveal");
+        assert_eq!(h.app.history_epoch.current(), failed, "no load dispatched");
         assert!(!h.app.history_inflight, "and dispatches nothing");
     }
 
@@ -16360,16 +16370,18 @@ mod tests {
 
     /// Dispatch a rebuild, as a watcher reload does, and drain until it has landed
     /// over the miss `shown`: the shown answer changed, or no load is in flight.
-    fn land_rebuild_over(h: &mut HeadlessApp, shown: SeekMiss) {
+    fn land_rebuild_over(h: &mut HeadlessApp, shown: SeekMiss) -> u64 {
         h.app.dispatch_history_load(HistoryJobKind::Rebuild {
             count: INITIAL_COMMITS,
         });
+        let rebuild = h.app.history_epoch.current();
         assert!(
             poll_history(h, |a| a.sha_reveal != Some(ShaReveal::Missed(shown))
                 || !a.history_inflight)
             .is_some(),
             "the rebuild never landed"
         );
+        rebuild
     }
 
     /// A rebuild is a new history. A commit absent from the old one may be in it, so
@@ -16383,10 +16395,14 @@ mod tests {
         search(&mut h, "deadbeefdead");
         poll_until_answered(&mut h);
         assert_eq!(h.app.sha_reveal, Some(ShaReveal::Missed(SeekMiss::Absent)));
-        land_rebuild_over(&mut h, SeekMiss::Absent);
-        assert_eq!(
-            h.app.sha_reveal,
-            Some(ShaReveal::Searching),
+        // Asserted by the dispatch, not by `Searching`: the drain keeps receiving, so a
+        // re-search whose worker finishes before the drain's next `try_recv` lands in the
+        // SAME call, and the reveal is already answered again when this returns. The
+        // epoch moves synchronously.
+        let rebuild = land_rebuild_over(&mut h, SeekMiss::Absent);
+        assert_ne!(
+            h.app.history_epoch.current(),
+            rebuild,
             "an absent hash is searched for in the rebuilt history"
         );
         poll_until_answered(&mut h);
@@ -16397,13 +16413,14 @@ mod tests {
             search(&mut h, &walk[REVEAL_TARGET_POSITION].to_string()[..8]);
             poll_until_answered(&mut h);
             assert_eq!(h.app.sha_reveal, Some(ShaReveal::Missed(SeekMiss::Capped)));
-            land_rebuild_over(&mut h, SeekMiss::Capped);
+            let rebuild = land_rebuild_over(&mut h, SeekMiss::Capped);
             assert_eq!(
                 h.app.sha_reveal,
                 Some(ShaReveal::Missed(SeekMiss::Capped)),
                 "a capped answer stays on screen"
             );
             assert!(!h.app.history_inflight, "and is not walked for again");
+            assert_eq!(h.app.history_epoch.current(), rebuild, "no load dispatched");
             search(&mut h, "");
             assert_eq!(h.app.sha_reveal, None, "a text change still clears it");
         });
