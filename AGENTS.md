@@ -145,7 +145,10 @@ cp target/release/gitkay ~/.local/bin/   # install
   package it would produce is precisely the one that installs and then aborts.
   Wayland + EGL +
   xkbcommon are `Depends`/`Requires`; the X11 set is the fallback backend and is
-  `Recommends`, so a Wayland-only system is not made to pull it in. The two
+  `Recommends`, so a Wayland-only system is not made to pull it in. So is
+  `libfontconfig.so.1`, which egui 0.37's `system_fonts` (eframe default, via
+  `fontique`) dlopens to fill glyphs the configured fonts lack — without it the
+  fallback finds nothing and every other glyph renders as before. The two
   lists cannot be collapsed into one, which is why this is two and not one: the
   rpm side states **sonames**, not package names — those differ per distro
   (`libwayland-client` on Fedora, `libwayland-client0` on openSUSE) while every
@@ -227,7 +230,7 @@ cp target/release/gitkay ~/.local/bin/   # install
   **1.95**, and it is the first one gitkay does not set itself. gitkay's own
   floor is **1.91** — edition 2024 needs 1.85, the let-chains in
   `diff.rs`/`apply.rs`/`main.rs` need 1.88, and `diff_store.rs`'s const
-  `Duration::from_hours` needs 1.91 — and eframe/egui 0.36 declares 1.95.
+  `Duration::from_hours` needs 1.91 — and eframe/egui 0.37 declares 1.95 (as 0.36 did).
   **Read the dependency's floor, do not guess it**: every 0.34.x *and* 0.35.0
   declare **1.92**, not 1.91, so the `rust-version = "1.91"` this repo carried
   while on egui 0.34 was already a minor version short, and dropping back to
@@ -2777,6 +2780,22 @@ env XDG_CACHE_HOME=(mktemp -d) XDG_DATA_HOME=(mktemp -d) BENCH_REPO=… BENCH_RE
   or dragging an item, and nothing here binds a primary drag. The lesson beyond
   this one field: an egui upgrade's real cost is in defaults that moved, not in
   the renames the compiler points at.
+  **0.37 moved two more.** A `Panel`'s id is now its parent `Ui`'s `scope_id()`
+  salted with the name, not the global `Id::new(name)` — so the hand-built
+  resize-handle id `persist_on_resize_drag` reads stopped naming anything, and the
+  commit-list height and sidebar width would silently never save again. It is
+  `panel_resize_id` now, restating egui's private derivation, and
+  `the_panel_resize_id_is_the_handle_egui_registers` runs a real panel to prove it
+  names the handle (with the old derivation as a control). And drag scrolling —
+  which `SCROLL_SOURCE` turns on — now coasts after release and rubber-bands past
+  the ends (`KineticScrollStyle`, on by default; the wheel is unaffected). Both are
+  OFF (`gitkay_style`): every jump gitkay makes writes the offset through
+  `vertical_scroll_offset`, which leaves the coast's velocity in place, so a jump
+  made mid-coast kept sliding off its target. The sidebar's remembered offset is
+  read through `clamped_offset()` all the same. A third, outside gitkay's code: 0.37 nests the saved window geometry
+  under `normal_geometry` and does not read the 0.36 entry (`MissingStructField`), so
+  the first launch after the upgrade opens at the 1200×800 fallback; the next save
+  writes the new shape and restoring works from then on.
 - `layout_no_wrap` + `with_clip_rect` for text truncation (egui `layout()` wraps)
 - **A clip rect does NOT reduce what is tessellated, so a frame's vertex buffer grows
   with the longest LINE rather than with the viewport.** `layout_no_wrap` makes a line

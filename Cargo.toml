@@ -4,7 +4,7 @@ version = "0.0.7"
 edition = "2024"
 # gitkay's own floor is 1.91: edition 2024 needs 1.85, let-chains need 1.88,
 # and `Duration::from_hours` in a const (diff_store.rs) needs 1.91.
-# What this field states is eframe/egui 0.36's floor, which is higher — so
+# What this field states is eframe/egui 0.37's floor (as 0.36's), which is higher — so
 # clippy::incompatible_msrv no longer checks the 1.91 above, and code needing
 # 1.92-1.95 now lands unremarked. Dropping back to egui 0.34 lands on 1.92,
 # NOT 1.91: every 0.34.x and 0.35.0 declare 1.92. Read it, don't reason it out.
@@ -16,8 +16,8 @@ keywords = ["git", "history", "viewer", "wayland", "egui"]
 categories = ["development-tools", "visualization"]
 
 [dependencies]
-eframe = { version = "0.36", features = ["persistence"] }
-egui = "0.36"
+eframe = { version = "0.37", features = ["persistence"] }
+egui = "0.37"
 git2 = "0.21"
 chrono = "0.4"
 arboard = "3"

@@ -24,7 +24,9 @@ BuildRequires:  pkg-config
 # (libwayland-client on Fedora, libwayland-client0 on openSUSE) while every rpm
 # distro's auto-PROVIDES emits the soname. Wayland + EGL + xkbcommon are required;
 # the X11 set is the fallback backend, so it is Recommends and a Wayland-only
-# system is not made to pull it in. packaging/build-rpm.sh READS these lines
+# system is not made to pull it in. libfontconfig is dlopened by egui's
+# system-font fallback (glyphs the configured fonts lack), which degrades to no
+# fallback without it, so it is Recommends too. packaging/build-rpm.sh READS these lines
 # into the binary repack it builds for the release workflow, so this is the only
 # place they are stated; it refuses to build if it reads none.
 #
@@ -44,6 +46,7 @@ Recommends:     libxkbcommon-x11.so.0()(64bit)
 Recommends:     libXcursor.so.1()(64bit)
 Recommends:     libXi.so.6()(64bit)
 Recommends:     libvulkan.so.1()(64bit)
+Recommends:     libfontconfig.so.1()(64bit)
 
 %description
 gitkay is a native Wayland git history viewer — gitk, but okay.

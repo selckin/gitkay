@@ -1394,14 +1394,28 @@ fn consume_dir(
 
 /// Persist a panel size only on an actual resize-drag, not when egui clamps the
 /// panel to a narrow window (which would otherwise ratchet the saved value down
-/// across launches). `panel_id` must match the panel's `egui::Id`.
-fn persist_on_resize_drag(ctx: &egui::Context, panel_id: &str, dst: &mut f32, value: f32) {
-    if ctx
-        .read_response(egui::Id::new(panel_id).with("__resize"))
+/// across launches). `ui` is the one the panel was shown in and `panel_id` the salt
+/// it was built with — see `panel_resize_id`.
+fn persist_on_resize_drag(ui: &egui::Ui, panel_id: &str, dst: &mut f32, value: f32) {
+    if ui
+        .read_response(panel_resize_id(ui, panel_id))
         .is_some_and(|r| r.dragged())
     {
         *dst = value;
     }
+}
+
+/// The id egui registers a panel's resize handle under, for a panel built with
+/// `panel_id` and shown in `parent`. egui keeps its own derivation private (`Panel::id`,
+/// `resize_widget_id`), so this restates it — and since 0.37 a panel's id is SALTED by
+/// its parent's scope rather than global, which is why it takes the `Ui`. A wrong id
+/// is silent: the handle is simply never found dragging, and the panel's size is never
+/// saved. `the_panel_resize_id_is_the_handle_egui_registers` is the oracle.
+fn panel_resize_id(parent: &egui::Ui, panel_id: &str) -> egui::Id {
+    parent
+        .scope_id()
+        .with_salt(egui::IdSalt::new(panel_id))
+        .with("__resize")
 }
 
 /// Which row the window opens on, as a preference order: the combined range row when
@@ -1711,6 +1725,25 @@ fn wrap_cols(ui: &egui::Ui, font_id: &egui::FontId) -> usize {
     }
     let bar = ui.spacing().scroll.allocated_width();
     ((ui.available_width() - bar) / char_w).floor().max(0.0) as usize
+}
+
+/// The app's look, over egui's default style.
+///
+/// **Drag scrolling does not coast.** egui 0.37 carries a released drag on with
+/// decaying velocity and rubber-bands it past the ends; every jump gitkay makes
+/// (`vertical_scroll_offset` — next file, a commit's remembered position) writes the
+/// offset and leaves that velocity in place, so a jump made mid-coast kept sliding
+/// off its target. Both off is egui 0.36's drag, the one `SCROLL_SOURCE` restored.
+fn gitkay_style(mut style: egui::Style) -> egui::Style {
+    style.visuals = egui::Visuals::dark();
+    style.visuals.panel_fill = BG;
+    style.visuals.window_fill = BG;
+    style.visuals.extreme_bg_color = BG;
+    style.visuals.faint_bg_color = SURFACE0;
+    style.visuals.override_text_color = Some(TEXT);
+    style.spacing.scroll.kinetic.decay_time = 0.0;
+    style.spacing.scroll.kinetic.rubber_band = false;
+    style
 }
 
 /// What scrolls a scroll area: bar, wheel, and **press-and-drag with a mouse**.
@@ -2332,7 +2365,7 @@ fn show_virtualized_diff(
                 // the sense exists only so `context_menu` can see a right-click.
                 let resp = ui.interact(
                     rect,
-                    ui.id().with(("diff_row", menu_salt, line, sub)),
+                    ui.scope_id().with(("diff_row", menu_salt, line, sub)),
                     egui::Sense::CLICK,
                 );
                 resp.context_menu(|ui| row_menu(ui, line, file_idx));
@@ -4606,14 +4639,8 @@ impl GitkApp {
         // opens the pane part-way down a file nobody was reading. Dropped here
         // rather than declined at load, since the two halves arrive together.
         cc.egui_ctx.memory_mut(|m| m.data.clear());
-        let mut style = (*cc.egui_ctx.global_style()).clone();
-        style.visuals = egui::Visuals::dark();
-        style.visuals.panel_fill = BG;
-        style.visuals.window_fill = BG;
-        style.visuals.extreme_bg_color = BG;
-        style.visuals.faint_bg_color = SURFACE0;
-        style.visuals.override_text_color = Some(TEXT);
-        cc.egui_ctx.set_global_style(style);
+        cc.egui_ctx
+            .set_global_style(gitkay_style((*cc.egui_ctx.global_style()).clone()));
 
         // ── Fonts & sizes config ──
         // Optional ~/.config/gitkay/config.toml. With no file (or the freshly
@@ -6401,7 +6428,7 @@ impl GitkApp {
             return;
         };
         let pos = egui::pos2(panel_rect.min.x + 8.0, panel_rect.max.y - 30.0);
-        egui::Area::new(egui::Id::new("apply_status"))
+        egui::Area::new(egui::Id::unique("apply_status"))
             .order(egui::Order::Foreground)
             .interactable(false)
             .fixed_pos(pos)
@@ -7472,7 +7499,7 @@ impl GitkApp {
         // target, not a keyboard one.
         let resp = ui.interact(
             rect,
-            ui.id().with(("file_row", frame.menu_salt, idx)),
+            ui.scope_id().with(("file_row", frame.menu_salt, idx)),
             egui::Sense::CLICK,
         );
 
@@ -7582,7 +7609,7 @@ impl GitkApp {
             // would mint a new layer on every hover while browsing and grow both
             // without bound. The row index alone is all the tooltip needs: only one
             // is ever shown, and it belongs to whatever row is hovered now.
-            egui::Area::new(ui.id().with(("path_tip", idx)))
+            egui::Area::new(ui.scope_id().with(("path_tip", idx)))
                 .order(egui::Order::Tooltip)
                 .interactable(false)
                 .pivot(egui::Align2::RIGHT_TOP)
@@ -8092,7 +8119,7 @@ impl GitkApp {
         let font = self.fonts.font_id(Role::Ui);
         let color = notice_color(notice);
         let scope = cli::scope_title_suffix(&self.scope);
-        egui::Area::new(egui::Id::new("scope_notice"))
+        egui::Area::new(egui::Id::unique("scope_notice"))
             .order(egui::Order::Foreground)
             .interactable(false)
             .fixed_pos(panel.center())
@@ -8354,7 +8381,7 @@ impl GitkApp {
                     });
             });
         persist_on_resize_drag(
-            ctx,
+            ui,
             "commit_panel",
             &mut self.commit_panel_height,
             commit_panel.response.rect.height(),
@@ -8408,7 +8435,7 @@ impl GitkApp {
         // safe half of the choice.
         let mut wheeled = false;
         if show_toolbar {
-            let area = egui::Area::new(egui::Id::new("diff_opts_toolbar"))
+            let area = egui::Area::new(egui::Id::unique("diff_opts_toolbar"))
                 .order(egui::Order::Foreground)
                 .fixed_pos(toolbar_pos)
                 .show(ctx, |ui| {
@@ -8586,7 +8613,6 @@ impl GitkApp {
     fn show_file_sidebar(
         &mut self,
         ui: &mut egui::Ui,
-        ctx: &egui::Context,
         showing_placeholder: bool,
     ) -> Option<egui::Rect> {
         if self.diff_files.is_empty() || showing_placeholder {
@@ -8737,10 +8763,10 @@ impl GitkApp {
                 });
                 // Live offset — what stash_current_diff remembers
                 // for this commit when its diff is replaced.
-                self.file_list_scroll = file_scroll_out.state.offset.y;
+                self.file_list_scroll = file_scroll_out.state.clamped_offset().y;
             });
         persist_on_resize_drag(
-            ctx,
+            ui,
             "file_list_panel",
             &mut self.file_list_width,
             file_panel.response.rect.width(),
@@ -9849,7 +9875,7 @@ impl eframe::App for GitkApp {
         self.drain_commit_stats();
         let t_drains = std::time::Instant::now();
 
-        let search_id = egui::Id::new("search_field");
+        let search_id = egui::Id::unique("search_field");
         self.apply_zoom(&ctx);
         self.handle_keys(&ctx, search_id);
         // After the drains and key handling: any diff installed or scroll target
@@ -9969,7 +9995,7 @@ impl eframe::App for GitkApp {
                     can_blank && diff_load_elapsed.is_some_and(|e| e >= DIFF_PLACEHOLDER_DELAY);
 
                 // Right: resizable file-list sidebar (see show_file_sidebar).
-                let divider = self.show_file_sidebar(ui, &ctx, showing_placeholder);
+                let divider = self.show_file_sidebar(ui, showing_placeholder);
 
                 // Left: diff content fills the remaining width. Right padding keeps
                 // the diff scrollbar from crowding the file-list resize bar — only
@@ -15148,6 +15174,7 @@ mod tests {
             delta: egui::vec2(0.0, dy),
             phase: egui::TouchPhase::Move,
             modifiers,
+            source: egui::MouseWheelSource::Wheel,
         }
     }
 
@@ -15297,6 +15324,37 @@ mod tests {
         assert_eq!(z, 2.0);
     }
 
+    /// `panel_resize_id` restates a derivation egui keeps private, so this runs a real
+    /// panel and asks whether a widget was registered under the id it names. The pre-0.37
+    /// global id is the control: if it also matched, the test could not tell a correct
+    /// derivation from the old one.
+    #[test]
+    fn the_panel_resize_id_is_the_handle_egui_registers() {
+        let ctx = egui::Context::default();
+        let mut found = (false, false);
+        // Two passes: a response is read back from the PREVIOUS pass's widgets.
+        for _ in 0..2 {
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                found = (
+                    ui.read_response(panel_resize_id(ui, "probe_panel"))
+                        .is_some(),
+                    ui.read_response(egui::Id::unique("probe_panel").with("__resize"))
+                        .is_some(),
+                );
+                egui::Panel::top("probe_panel")
+                    .resizable(true)
+                    .show(ui, |ui| ui.label("x"));
+            })
+            .drop_without_applying_deltas();
+        }
+        assert!(found.0, "panel_resize_id names no widget egui registered");
+        assert!(
+            !found.1,
+            "control: the pre-0.37 global id must not be the handle, or this test \
+             cannot tell the two derivations apart"
+        );
+    }
+
     /// `ZOOM_STEP` / `ZOOM_MIN` / `ZOOM_MAX` are copies of constants private to
     /// `egui::gui_zoom`, so nothing but this pins them: egui's own public
     /// `zoom_in`/`zoom_out` are the oracle, exactly as libgit2 is the oracle for
@@ -15334,6 +15392,15 @@ mod tests {
         egui::gui_zoom::zoom_out(&ctx);
         pass();
         assert_eq!(ctx.zoom_factor(), ZOOM_MIN, "and its floor");
+    }
+
+    /// A drag-scroll stops where it is released: a coast would carry a jump made during
+    /// it off its target (see `gitkay_style`).
+    #[test]
+    fn drag_scrolling_neither_coasts_nor_rubber_bands() {
+        let kinetic = gitkay_style(egui::Style::default()).spacing.scroll.kinetic;
+        assert_eq!(kinetic.decay_time, 0.0);
+        assert!(!kinetic.rubber_band);
     }
 
     /// A pending anchor may only ever be captured on `Anchor`, and `Restore`

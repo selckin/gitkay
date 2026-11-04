@@ -20,7 +20,8 @@ depends=(gcc-libs libgit2.so wayland libxkbcommon libglvnd)
 optdepends=('libx11: X11 fallback backend'
             'libxcursor: X11 fallback backend'
             'libxi: X11 fallback backend'
-            'libxkbcommon-x11: X11 fallback backend')
+            'libxkbcommon-x11: X11 fallback backend'
+            'fontconfig: system-font fallback for glyphs the configured fonts lack')
 makedepends=(cargo)
 source=("$pkgname-$pkgver.tar.gz::https://github.com/selckin/gitkay/archive/refs/tags/v$pkgver.tar.gz")
 sha256sums=(SKIP)
