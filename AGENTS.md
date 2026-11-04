@@ -848,6 +848,22 @@ The big picture, ahead of the detail sections below:
   stood as a real answer. **Nor is one installed**: a failed build the reader is waiting
   on clears the pane (`arrival`, rows 2 and 8). Installed, the empty diff became the key
   on screen, and `load_selected_diff`'s identical-key return then refused every retry.
+- **`hide_deleted` (toolbar) drops a fully deleted file's ROWS, never its entry.**
+  `hidden_deletions` answers once per build — `Deleted`, and no other delta on its path,
+  since libgit2 splits a typechange into a delete and an add sharing one (gitkay sets no
+  `include_typechange`) — and every emit site reads that one answer: the sequential print
+  counts the delta's lines (`count_patch_line`) without pushing them, a split worker
+  likewise, and the result is the bodyless entry (`diff_line_idx: None`) `ignore_ws`
+  already produces, its counts intact. So the sidebar's `-N`, the diffstat block and the
+  stats column do not move with the toggle. **`merge_delta_patches` copies a worker's
+  counts before it looks at the rows** — gated on a non-empty part, as they once were,
+  every hidden deletion came back `-0` on any commit large enough to split.
+  **With rename detection off, a rename's old half IS hidden** — deliberately: git
+  itself then shows a rename as a delete and an add on two paths, and only a SHARED
+  path (the typechange split) is spared.
+  `both_patch_passes_hide_a_deletion_alike` pins both passes; note it builds with a
+  progress sink (`BuildEnv::tracked`), because without one `parallel_patch_workers`
+  declines and the "split" iteration silently runs the sequential pass.
 
 ### Startup & timing
 Startup work is structured so the window paints as soon as possible; the heavy/IO-bound

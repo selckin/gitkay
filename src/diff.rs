@@ -1817,6 +1817,44 @@ pub fn delta_path_bytes<'a>(delta: &git2::DiffDelta<'a>) -> &'a [u8] {
     side_path_bytes(delta, true)
 }
 
+/// Which deltas `DiffSettings::hide_deleted` drops from the pane, indexed like the
+/// diff's deltas (and so like `files`). Hidden = `Deleted`, and no OTHER delta carries
+/// its path: libgit2 splits a typechange into a delete and an add sharing one path
+/// (gitkay never sets `include_typechange`), and hiding that delete would make a
+/// symlink↔file change read as a new file.
+///
+/// Computed once per build and read by every emit site, so the sequential pass, the
+/// split pass and the textconv sweep cannot disagree about which file is hidden.
+fn hidden_deletions(diff: &git2::Diff<'_>, settings: DiffSettings) -> Vec<bool> {
+    if !settings.hide_deleted {
+        return vec![false; diff.deltas().len()];
+    }
+    let mut carried: std::collections::HashMap<&[u8], usize> = std::collections::HashMap::new();
+    for d in diff.deltas() {
+        *carried.entry(delta_path_bytes(&d)).or_default() += 1;
+    }
+    diff.deltas()
+        .map(|d| {
+            d.status() == git2::Delta::Deleted && carried.get(delta_path_bytes(&d)) == Some(&1)
+        })
+        .collect()
+}
+
+/// The counting half of `push_patch_line`: what a row adds to its file's entry. Its
+/// own function so a hidden delta (`hidden_deletions`) is counted exactly as a shown
+/// one is, without a row being written.
+const fn count_patch_line(files: &mut [FileEntry], file_idx: Option<usize>, origin: char) {
+    let Some(fi) = file_idx else { return };
+    match origin {
+        '+' => files[fi].additions += 1,
+        '-' => files[fi].deletions += 1,
+        // libgit2's binary marker. Recorded rather than merely rendered, so the
+        // highlighter can skip the file (see `FileEntry::is_binary`).
+        'B' => files[fi].is_binary = true,
+        _ => {}
+    }
+}
+
 /// One patch row, pushed exactly as libgit2 handed it over.
 ///
 /// Split out of `append_diff_body`'s print callback so the CONVERTED patch of a
@@ -1831,31 +1869,15 @@ fn push_patch_line(
     file_idx: Option<usize>,
     line: &git2::DiffLine<'_>,
 ) {
+    count_patch_line(files, file_idx, line.origin());
     let kind = match line.origin() {
-        '+' => {
-            if let Some(fi) = file_idx {
-                files[fi].additions += 1;
-            }
-            LineKind::Add
-        }
-        '-' => {
-            if let Some(fi) = file_idx {
-                files[fi].deletions += 1;
-            }
-            LineKind::Del
-        }
-        // libgit2's binary marker. Recorded rather than merely rendered, so
-        // the highlighter can skip the file (see `FileEntry::is_binary`).
-        'B' => {
-            if let Some(fi) = file_idx {
-                files[fi].is_binary = true;
-            }
-            LineKind::Context
-        }
+        '+' => LineKind::Add,
+        '-' => LineKind::Del,
         'H' => LineKind::Hunk,
         // The file-header block; per-piece FileMeta/FileName refinement below.
         'F' => LineKind::FileMeta,
-        // Everything else (context ' ', binary/EOF markers) is plain context.
+        // Everything else (context ' ', binary/EOF markers — the binary one counted
+        // above) is plain context.
         // Classify from origin codes only — sniffing the TEXT here would
         // misclassify code lines that happen to start with "diff "/"@@".
         _ => LineKind::Context,
@@ -1951,6 +1973,9 @@ fn append_diff_body(
             diff_line_idx: None,
         });
     }
+    // Which deltas `hide_deleted` drops — see `hidden_deletions`. Every emit site below
+    // reads this one answer.
+    let hidden = hidden_deletions(diff, settings);
 
     // Which driver applies to each SIDE of each delta (by index, which is `files`'
     // index too). Resolved once here rather than per printed line: the attribute lookup
@@ -2061,7 +2086,7 @@ fn append_diff_body(
         diff,
     )
     .and_then(|workers| {
-        let patches = parallel_delta_patches(repo, scope, settings, env, diff, workers);
+        let patches = parallel_delta_patches(repo, scope, settings, env, diff, &hidden, workers);
         if patches.is_none() {
             // The line above already said the pass was being split, and it is about to
             // run sequentially instead — the same two-contradicting-lines shape
@@ -2123,6 +2148,12 @@ fn append_diff_body(
                 .position(|f| f.path_bytes == path)
                 .map(|i| i + from)
                 .or_else(|| files.iter().position(|f| f.path_bytes == path));
+            // A hidden delta still runs everything below — progress, `new_blob`, a
+            // driver's conversion, whose counts are the file's — and then gives back
+            // every row it wrote. Its counts live on its entry and survive the rewind.
+            let mark = current_file_idx
+                .filter(|fi| hidden[*fi])
+                .map(|_| lines.mark());
             substituting = false;
             if let Some(fi) = current_file_idx {
                 files[fi].diff_line_idx = Some(lines.len());
@@ -2184,6 +2215,10 @@ fn append_diff_body(
                     Substitution::Failed => failed = true,
                 }
             }
+            if let (Some(mark), Some(fi)) = (mark, current_file_idx) {
+                lines.rewind(mark);
+                files[fi].diff_line_idx = None;
+            }
             return true;
         }
         if substituting {
@@ -2193,6 +2228,10 @@ fn append_diff_body(
             // converted zip now gets syntax highlighting, word-diff emphasis and a
             // missing-grammar report like any other text. It also matches git, which
             // stops treating a side as binary once a textconv applies.
+            return true;
+        }
+        if current_file_idx.is_some_and(|fi| hidden[fi]) {
+            count_patch_line(files, current_file_idx, line.origin());
             return true;
         }
         push_patch_line(lines, files, current_file_idx, &line);
@@ -2481,6 +2520,7 @@ fn parallel_delta_patches(
     settings: DiffSettings,
     env: BuildEnv<'_>,
     diff: &git2::Diff<'_>,
+    hidden: &[bool],
     workers: usize,
 ) -> Option<Vec<DeltaPatch>> {
     let n = diff.deltas().len();
@@ -2552,13 +2592,14 @@ fn parallel_delta_patches(
                         let mut entry = blank_entry();
                         env.enter_file(delta_path_bytes(&diff.get_delta(i)?));
                         if let Some(mut patch) = git2::Patch::from_diff(&diff, i).ok()? {
+                            let hide = hidden[i];
                             let ok = patch.print(&mut |_, _, line| {
-                                push_patch_line(
-                                    &mut rows,
-                                    std::slice::from_mut(&mut entry),
-                                    Some(0),
-                                    &line,
-                                );
+                                let entry = std::slice::from_mut(&mut entry);
+                                if hide {
+                                    count_patch_line(entry, Some(0), line.origin());
+                                } else {
+                                    push_patch_line(&mut rows, entry, Some(0), &line);
+                                }
                                 true
                             });
                             ok.ok()?;
@@ -2639,16 +2680,20 @@ struct PatchPass {
 /// concatenation and two assignments — the whole reason the pass can be split at all.
 fn merge_delta_patches(lines: &mut DiffRows, files: &mut [FileEntry], patches: Vec<DeltaPatch>) {
     for (fi, patch) in patches.into_iter().enumerate() {
-        // A delta that printed nothing — an option that hides changes suppressing every hunk, an
-        // unchanged file — keeps `diff_line_idx: None`, exactly as the sequential pass
-        // leaves it when the 'F' callback never fires.
+        // Counts first and unconditionally: a delta `hidden_deletions` hides wrote no
+        // rows but counted every line, and its sidebar `-N`, its diffstat line and the
+        // column's numbers all read these. A delta that printed nothing at all carries
+        // zeros, which its entry already holds.
+        files[fi].additions = patch.entry.additions;
+        files[fi].deletions = patch.entry.deletions;
+        files[fi].is_binary = patch.entry.is_binary;
+        // A delta with no rows — hidden, an option that hides changes suppressing every
+        // hunk, an unchanged file — keeps `diff_line_idx: None`, exactly as the
+        // sequential pass leaves it when the 'F' callback never fires.
         if patch.part.is_empty() {
             continue;
         }
         files[fi].diff_line_idx = Some(lines.len());
-        files[fi].additions = patch.entry.additions;
-        files[fi].deletions = patch.entry.deletions;
-        files[fi].is_binary = patch.entry.is_binary;
         lines.extend_measured(patch.part);
     }
 }
@@ -4382,13 +4427,16 @@ pub mod tests {
     /// libgit2 compares the paths and never asks which status produced them, and
     /// `FileEntry::old_path` is set for `Copied` exactly as it is for `Renamed`.
     fn assert_stat_block_matches_libgit2(repo: &Repository, oid: git2::Oid) {
-        for (detect_renames, detect_copies) in
+        for ((detect_renames, detect_copies), hide_deleted) in
             [(false, false), (true, false), (true, true), (false, true)]
+                .into_iter()
+                .flat_map(|d| [(d, false), (d, true)])
         {
             let s = DiffSettings {
                 show_stats: true,
                 detect_renames,
                 detect_copies,
+                hide_deleted,
                 ..base_settings()
             };
             let scope = RowScope::new(DiffSource::Commit(oid));
@@ -4412,22 +4460,25 @@ pub mod tests {
                 .map(|l| l.text.to_string())
                 .collect();
 
-            assert_eq!(got, want, "renames={detect_renames} copies={detect_copies}");
+            assert_eq!(
+                got, want,
+                "renames={detect_renames} copies={detect_copies} hide_deleted={hide_deleted}"
+            );
             // ...and the block really is above the patch, where git draws it.
             let first_stat = data
                 .lines
                 .iter()
                 .position(|l| l.kind == LineKind::Stat)
                 .expect("a stat block");
-            let first_patch = data
-                .lines
-                .iter()
-                .position(|l| l.kind == LineKind::FileMeta)
-                .expect("a patch");
-            assert!(
-                first_stat < first_patch,
-                "the block is drawn above the patch"
-            );
+            let first_patch = data.lines.iter().position(|l| l.kind == LineKind::FileMeta);
+            if let Some(first_patch) = first_patch {
+                assert!(
+                    first_stat < first_patch,
+                    "the block is drawn above the patch"
+                );
+            } else {
+                assert!(hide_deleted, "a patch exists unless every file was hidden");
+            }
         }
     }
 
@@ -4690,7 +4741,16 @@ pub mod tests {
             let mut opts = scoped_diff_opts(s, &scope.paths);
             let mut diff = source_diff(&repo, &scope, s, &mut opts).expect("diff");
             detect_similar(&mut diff, s);
-            parallel_delta_patches(&repo, &scope, s, BuildEnv::NONE, &diff, 2).is_some()
+            parallel_delta_patches(
+                &repo,
+                &scope,
+                s,
+                BuildEnv::NONE,
+                &diff,
+                &hidden_deletions(&diff, s),
+                2,
+            )
+            .is_some()
         };
         assert!(
             split(),
@@ -6081,8 +6141,13 @@ pub mod tests {
     #[test]
     fn commit_stats_agrees_with_the_panes_own_per_file_counts() {
         let (_d, repo, oid) = everything_repo();
-        for detect_renames in [false, true] {
-            let s = stats_settings(detect_renames);
+        for (detect_renames, hide_deleted) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let s = DiffSettings {
+                hide_deleted,
+                ..stats_settings(detect_renames)
+            };
             let got = commit_stats(
                 &repo,
                 &RowScope::new(DiffSource::Commit(oid)),
@@ -6103,9 +6168,109 @@ pub mod tests {
             assert_eq!(
                 got,
                 stats_from_data(&data),
-                "detect_renames = {detect_renames}"
+                "detect_renames = {detect_renames} hide_deleted = {hide_deleted}"
             );
         }
+    }
+
+    fn entry<'a>(d: &'a DiffData, path: &str) -> &'a FileEntry {
+        d.files.iter().find(|f| f.path == path).expect(path)
+    }
+
+    /// What both patch passes owe `everything_repo`'s `gone.txt` (rename detection on,
+    /// so `old.txt` is a rename and stays): listed, same counts, no row, and every other
+    /// file's body untouched.
+    fn assert_hides_only_gone(shown: &DiffData, hidden: &DiffData) {
+        let (was, now) = (entry(shown, "gone.txt"), entry(hidden, "gone.txt"));
+        assert!(was.diff_line_idx.is_some(), "control: shown, it has a body");
+        assert_eq!(now.diff_line_idx, None, "hidden: no body");
+        assert_eq!(
+            (now.additions, now.deletions),
+            (was.additions, was.deletions)
+        );
+        assert_eq!(now.deletions, 1, "its one line is still counted");
+        assert!(
+            !texts(hidden)
+                .iter()
+                .any(|l| l.contains("gone.txt") || l.ends_with("delete me")),
+            "no row of the hidden file survives"
+        );
+        assert_eq!(hidden.files.len(), shown.files.len());
+        for f in hidden.files.iter().filter(|f| f.path != "gone.txt") {
+            assert_eq!(
+                f.diff_line_idx.is_some(),
+                entry(shown, &f.path).diff_line_idx.is_some(),
+                "{} changed body state",
+                f.path
+            );
+        }
+    }
+
+    /// Both passes, because the split one keeps its counts in a worker's entry and the
+    /// merge used to copy them only for a delta that wrote rows — a hidden deletion's
+    /// would have come back zero on any commit large enough to split.
+    #[test]
+    fn both_patch_passes_hide_a_deletion_alike() {
+        let (_d, repo, oid) = everything_repo();
+        let scope = RowScope::new(DiffSource::Commit(oid));
+        let on = DiffSettings {
+            detect_renames: true,
+            hide_deleted: true,
+            ..base_settings()
+        };
+        let off = DiffSettings {
+            hide_deleted: false,
+            ..on
+        };
+        // A progress sink, because only a build somebody is waiting on splits.
+        let progress = DiffProgress::default();
+        for workers in [0, 2] {
+            let build = |s| {
+                with_parallel_patch_pass(workers, || {
+                    get_diff_data(&repo, &scope, s, BuildEnv::tracked(None, &progress))
+                })
+            };
+            assert_hides_only_gone(&build(off), &build(on));
+        }
+    }
+
+    /// libgit2 splits a typechange into a delete and an add on ONE path (gitkay never
+    /// sets `include_typechange`). Its delete half is not a deleted file, and hiding it
+    /// would make a file→symlink change read as a new file.
+    #[test]
+    fn a_typechange_is_not_a_deletion_to_hide() {
+        use crate::test_repo::{commit_file, commit_index, stage, temp_repo};
+        let (_d, repo) = temp_repo();
+        commit_file(&repo, "t.txt", "a file\n", "base");
+        let wd = repo.workdir().unwrap().to_path_buf();
+        std::fs::remove_file(wd.join("t.txt")).unwrap();
+        std::os::unix::fs::symlink("elsewhere", wd.join("t.txt")).unwrap();
+        stage(&repo, "t.txt");
+        let oid = {
+            let mut index = repo.index().unwrap();
+            commit_index(&repo, &mut index, "file becomes a symlink")
+        };
+        let s = DiffSettings {
+            hide_deleted: true,
+            ..base_settings()
+        };
+        let data = get_diff_data(
+            &repo,
+            &RowScope::new(DiffSource::Commit(oid)),
+            s,
+            BuildEnv::NONE,
+        );
+        let statuses: Vec<git2::Delta> = data.files.iter().map(|f| f.status).collect();
+        assert!(
+            statuses.len() == 2
+                && statuses.contains(&git2::Delta::Deleted)
+                && statuses.contains(&git2::Delta::Added),
+            "control: libgit2 split the typechange"
+        );
+        assert!(
+            data.files.iter().all(|f| f.diff_line_idx.is_some()),
+            "both halves keep their bodies"
+        );
     }
 
     /// The fast path must change only the WORK, never the answer: the delta
