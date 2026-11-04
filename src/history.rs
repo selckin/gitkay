@@ -4325,7 +4325,7 @@ mod tests {
         assert_eq!(real[0].parents, vec![c1]);
         // c1 is a root commit: no parents.
         assert_eq!(real[1].oid, c1);
-        assert!(real[1].parents.is_empty());
+        assert_eq!(real[1].parents, [] as [git2::Oid; 0]);
     }
 
     #[test]
@@ -4475,7 +4475,7 @@ mod tests {
         assert_eq!(rows[0].oid, c2);
         assert_eq!(rows[1].oid, c1);
         // No parents (flat, no lanes) and an @{n} selector chip.
-        assert!(rows[0].parents.is_empty());
+        assert_eq!(rows[0].parents, [] as [git2::Oid; 0]);
         assert_eq!(rows[0].refs[0].0, "HEAD@{0}");
         assert!(matches!(rows[0].refs[0].1, RefKind::Reflog));
     }

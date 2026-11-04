@@ -516,7 +516,7 @@ mod tests {
     fn classify_post_dashdash_are_paths_verbatim() {
         // even a deleted path (is_path=false) is accepted after `--`
         let (revs, paths) = classify(&[], Some(&v(&["gone.rs"])), |_| false, |_| false).unwrap();
-        assert!(revs.is_empty());
+        assert_eq!(revs, [] as [String; 0]);
         assert_eq!(paths, v(&["gone.rs"]));
     }
 
@@ -542,7 +542,7 @@ mod tests {
     fn parse_flags_reflog() {
         let r = parse_flags(v(&["--reflog"]).into_iter()).unwrap();
         assert!(r.reflog);
-        assert!(r.pre.is_empty());
+        assert_eq!(r.pre, [] as [String; 0]);
         // A ref after --reflog stays a positional, classified as a rev downstream.
         let r = parse_flags(v(&["--reflog", "main"]).into_iter()).unwrap();
         assert!(r.reflog);

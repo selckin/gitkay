@@ -803,7 +803,7 @@ mod tests {
         // Default → fixed mode, no explicit colors, no warnings.
         let (bg, warns) = resolve_diff_bg(&BandsSection::default());
         assert_eq!(bg, FIXED_DEFAULT_BANDS);
-        assert!(warns.is_empty());
+        assert_eq!(warns, [] as [String; 0]);
 
         // Theme mode.
         let (bg, warns) = resolve_diff_bg(&BandsSection {
@@ -811,7 +811,7 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(bg, DiffBg::Theme);
-        assert!(warns.is_empty());
+        assert_eq!(warns, [] as [String; 0]);
 
         // Explicit valid hex in fixed mode.
         let (bg, warns) = resolve_diff_bg(&BandsSection {
@@ -826,7 +826,7 @@ mod tests {
                 deleted: Some(egui::Color32::from_rgb(64, 12, 14)),
             }
         );
-        assert!(warns.is_empty());
+        assert_eq!(warns, [] as [String; 0]);
 
         // Invalid hex → ignored (None) + one warning. (An invalid `source` can't
         // reach here — it's a parse error; see invalid_band_source_*.)
@@ -1206,7 +1206,7 @@ mod tests {
         let (defs, warns) = build_fonts(&Config::default());
         assert!(!defs.font_data.contains_key("user_monospace"));
         assert!(!defs.font_data.contains_key("user_proportional"));
-        assert!(warns.is_empty());
+        assert_eq!(warns, [] as [String; 0]);
     }
 
     #[test]
@@ -1275,7 +1275,7 @@ mod tests {
         cfg.fonts.monospace_path = Some("/nonexistent/gitkay-test-font.ttf".to_owned());
         let (defs, warns) = build_fonts(&cfg);
         assert!(!defs.font_data.contains_key("user_monospace"));
-        assert!(!warns.is_empty());
+        assert_ne!(warns, [] as [String; 0]);
     }
 
     #[test]
@@ -1299,7 +1299,7 @@ mod tests {
         cfg.fonts.proportional_path = Some("/nonexistent/gitkay-test-prop-font.ttf".to_owned());
         let (defs, warns) = build_fonts(&cfg);
         assert!(!defs.font_data.contains_key("user_proportional"));
-        assert!(!warns.is_empty());
+        assert_ne!(warns, [] as [String; 0]);
     }
 
     #[test]

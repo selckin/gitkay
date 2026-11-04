@@ -857,9 +857,9 @@ mod tests {
 
         // …and it produces spans regardless, which is exactly why it went unnoticed.
         let mut state = hl.new_file_state("x.oml");
-        assert!(
-            !hl.tokenize_line(&mut state, "<terms>", &mut String::new())
-                .is_empty()
+        assert_ne!(
+            hl.tokenize_line(&mut state, "<terms>", &mut String::new()),
+            [] as [Span; 0]
         );
     }
 

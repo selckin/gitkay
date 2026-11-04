@@ -4235,7 +4235,7 @@ mod tests {
         coord.dispatch();
         assert!(coord.deferred.is_empty(), "all three handed out");
         assert_eq!(coord.heavy_outstanding.len(), 3);
-        assert!(coord.heavy_idle.is_empty());
+        assert_eq!(coord.heavy_idle, [] as [usize; 0]);
     }
 
     /// An idle lane admits any row, however large. Progress has to be guaranteed —

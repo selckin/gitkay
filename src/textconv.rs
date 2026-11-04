@@ -1843,7 +1843,7 @@ mod tests {
             )
             .bytes()
             .expect("an absent side converts to nothing");
-        assert!(out.is_empty());
+        assert_eq!(out, [] as [u8; 0]);
         assert!(
             !marker.exists(),
             "the driver must not run for an absent side"

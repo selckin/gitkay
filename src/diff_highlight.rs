@@ -1045,8 +1045,13 @@ mod tests {
             (9_000..9_010).collect::<Vec<_>>()
         );
         assert_eq!(crate::diff::views() - before, 10);
-        assert!(tokenize_range(&hl, &lines, &mut state, 10_005, 20_000).is_empty());
-        assert!(tokenize_range(&hl, &lines, &mut state, 50, 40).is_empty());
+        // A range past the end, and a reversed one, colour nothing.
+        let no_updates: [(usize, Vec<highlight::Span>); 0] = [];
+        assert_eq!(
+            tokenize_range(&hl, &lines, &mut state, 10_005, 20_000),
+            no_updates
+        );
+        assert_eq!(tokenize_range(&hl, &lines, &mut state, 50, 40), no_updates);
     }
 
     /// The service runs every pass it is given, in order, on one thread: a superseded
@@ -1428,7 +1433,10 @@ mod tests {
             0,
         );
 
-        assert!(pending_files(&lines, &spans, &files).is_empty());
+        assert_eq!(
+            pending_files(&lines, &spans, &files),
+            [] as [(usize, usize, usize); 0]
+        );
         assert_eq!(done.stopped, Stopped::Finished);
         assert_eq!(
             done.coloured,

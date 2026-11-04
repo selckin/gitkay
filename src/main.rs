@@ -12049,7 +12049,10 @@ mod tests {
         let mut spans = RowSpans::blank(lines.len());
         spans.set(2, vec![span()]);
         spans.set(3, vec![span()]);
-        assert!(pending_files(&lines, &spans, &files).is_empty());
+        assert_eq!(
+            pending_files(&lines, &spans, &files),
+            [] as [(usize, usize, usize); 0]
+        );
 
         // An unset code line *inside* the file range ⇒ still pending.
         let mut partial = RowSpans::blank(lines.len());
@@ -12097,7 +12100,7 @@ mod tests {
         };
         let dark = T::CatppuccinMocha;
         let mut c: DiffCache<DiffCacheKey, u32> = DiffCache::new(100);
-        assert!(c.insert(key(dark, true, true, 0), 1, 1).is_empty());
+        assert_eq!(c.insert(key(dark, true, true, 0), 1, 1), [] as [u32; 0]);
         assert_eq!(
             c.remove(&key(T::CatppuccinLatte, true, true, 0)),
             None,
@@ -12155,7 +12158,7 @@ mod tests {
             languages,
         };
         let mut c: DiffCache<DiffCacheKey, u32> = DiffCache::new(100);
-        assert!(c.insert(key(0), 1, 1).is_empty());
+        assert_eq!(c.insert(key(0), 1, 1), [] as [u32; 0]);
         assert_eq!(c.remove(&key(7)), None, "different language map ⇒ miss");
         assert_eq!(c.remove(&key(0)), Some(1), "same key ⇒ hit");
         assert!(
@@ -12211,7 +12214,7 @@ mod tests {
             languages: 0,
         };
         let mut c: DiffCache<DiffCacheKey, u32> = DiffCache::new(100);
-        assert!(c.insert(key(0), 1, 1).is_empty());
+        assert_eq!(c.insert(key(0), 1, 1), [] as [u32; 0]);
         assert_eq!(c.remove(&key(7)), None, "different drivers ⇒ miss");
         assert_eq!(c.remove(&key(0)), Some(1), "same key ⇒ hit");
         assert!(
@@ -12298,7 +12301,7 @@ mod tests {
             languages: 0,
         };
         let mut c: DiffCache<DiffCacheKey, u32> = DiffCache::new(100);
-        assert!(c.insert(key(false, false), 1, 1).is_empty());
+        assert_eq!(c.insert(key(false, false), 1, 1), [] as [u32; 0]);
         assert_eq!(
             c.remove(&key(true, false)),
             None,
@@ -12724,7 +12727,10 @@ mod tests {
                 }),
             );
         }
-        assert!(stats_targets(&commits, view.clone(), &known, want, None).is_empty());
+        assert_eq!(
+            stats_targets(&commits, view.clone(), &known, want, None),
+            [] as [git2::Oid; 0]
+        );
         let band = stats_targets(&commits, warm_band(&view), &known, want, None);
         assert_eq!(band.len(), 10, "band is 15 rows less the 5 already known");
         assert!(band.contains(&oid(15)), "one window above");
@@ -14985,7 +14991,7 @@ mod tests {
             drain_warms(&mut w),
             "gone, nothing delivered, still waiting"
         );
-        assert!(w.installed.is_empty());
+        assert_eq!(w.installed, [] as [u32; 0]);
 
         let mut gone = ScriptedWarm {
             claimed: false,
@@ -16235,7 +16241,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(h.app.commits.len(), rows, "nothing was appended");
-        assert!(h.app.search_matches.is_empty());
+        assert_eq!(h.app.search_matches, [] as [usize; 0]);
     }
 
     /// A commit at walk position `REVEAL_DEEP_POSITION` is more than a page past the

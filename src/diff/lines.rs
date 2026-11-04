@@ -634,7 +634,7 @@ mod tests {
     fn an_empty_diff_and_a_missing_side_summarise_to_zero() {
         let empty = DiffLines::default();
         assert_eq!(empty.max_linenos(), (0, 0));
-        assert!(empty.wrap_blocks().is_empty());
+        assert_eq!(empty.wrap_blocks(), [] as [u32; 0]);
         let adds = DiffLines::from(vec![DiffLine::with_linenos(
             "+a",
             LineKind::Add,
