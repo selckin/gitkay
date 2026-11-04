@@ -501,6 +501,9 @@ For the full startup and per-phase timing breakdown:
 RUST_LOG=gitkay=debug gitkay
 ```
 
+A `/text` suffix keeps only the lines containing that text —
+`RUST_LOG='gitkay=debug/patch pass'` — matched as a plain substring, not a regex.
+
 ## Install
 
 ### Prebuilt packages (easiest)

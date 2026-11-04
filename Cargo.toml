@@ -27,9 +27,9 @@ toml = "1.1.2"
 fontdb = "0.24.0"
 dirs = "7.0.0"
 memchr = "2.8"
-two-face = { version = "0.5.1", default-features = false, features = ["syntect-default-fancy"] }
+two-face = { version = "0.5.1", default-features = false, features = ["syntect-fancy"] }
 log = "0.4.33"
-env_logger = "0.11.10"
+env_logger = { version = "0.11.10", default-features = false, features = ["auto-color", "humantime"] }
 
 [dev-dependencies]
 tempfile = "3"

@@ -41,6 +41,9 @@ cp target/release/gitkay ~/.local/bin/   # install
 ```
 
 - Binary crate, not a lib: `cargo test --lib` fails — filter by test name instead.
+- `RUST_LOG`'s `/filter` suffix is a plain SUBSTRING match, not a regex: env_logger's
+  `regex` feature is off (`Cargo.toml`), so `RUST_LOG='gitkay=debug/patch pass'` works
+  and `…/perf: .*patch` matches nothing.
 - `cargo test` takes ONE filter: `cargo test foo bar` errors out. Use `cargo test foo` or a
   module (`cargo test apply::`).
 - **The two clippy gates differ and both must pass.** CI runs `cargo clippy -- -D warnings`
