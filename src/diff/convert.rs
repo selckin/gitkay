@@ -665,6 +665,48 @@ pub(super) mod tests {
         )
     }
 
+    /// A driven file's counts are its CONVERTED patch's (the diffstat says so), so a
+    /// hidden driven deletion still runs its driver — and then gives every row back.
+    #[test]
+    fn a_hidden_driven_deletion_converts_for_its_counts_and_keeps_no_rows() {
+        use crate::test_repo::commit_index;
+        let (_t, repo, _) = driven_repo(CONV);
+        commit_two_zips(&repo);
+        std::fs::remove_file(repo.workdir().unwrap().join("a.zip")).unwrap();
+        let gone = {
+            let mut index = repo.index().unwrap();
+            index.remove_path(std::path::Path::new("a.zip")).unwrap();
+            commit_index(&repo, &mut index, "drop the zip")
+        };
+        let tc = Textconv::new();
+        let shown = diff_of(&repo, gone, conv_settings(), Some(&tc));
+        let hidden = diff_of(
+            &repo,
+            gone,
+            DiffSettings {
+                hide_deleted: true,
+                ..conv_settings()
+            },
+            Some(&tc),
+        );
+        let (was, now) = (&shown.files[0], &hidden.files[0]);
+        assert!(
+            was.is_converted && was.diff_line_idx.is_some(),
+            "control: shown, the deletion is the converted patch"
+        );
+        assert!(texts(&shown).iter().any(|l| l.ends_with("CONVERTED a.zip")));
+        assert_eq!(now.diff_line_idx, None);
+        assert_eq!(
+            (now.additions, now.deletions),
+            (was.additions, was.deletions)
+        );
+        assert!(now.deletions > 0, "the converted lines were counted");
+        assert!(
+            !texts(&hidden).iter().any(|l| l.contains("a.zip")),
+            "no row of the hidden file survives"
+        );
+    }
+
     /// The feature, end to end: a file git calls binary renders as the driver's
     /// text. `is_binary` must come out FALSE — that is what unblocks highlighting,
     /// word-diff emphasis and the missing-grammar report for the file, and it fails

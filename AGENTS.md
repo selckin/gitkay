@@ -2253,6 +2253,11 @@ The invariants:
   store key, and the commit-list stats map is dropped with them. There is exactly ONE
   copy of that fingerprint (`GitkApp::store_drivers`, an `Arc<AtomicU64>` handed to
   `DiffStore::open`) — a mirror is the bug this replaced.
+- **A hidden driven deletion (`hide_deleted`) still runs its driver.** Its counts are
+  the converted patch's, which the diffstat and the sidebar promise, so the conversion is
+  bracketed by `DiffRows::mark`/`rewind` instead of skipped — in the print pass and the
+  sweep alike: the counts on its `FileEntry` survive, the rows, their text and their
+  width do not, and a swept one is not `move_to_end`ed, having written nothing.
 - **`cachetextconv` is honoured for READ only. gitkay never writes it** — doing so
   correctly means reimplementing `notes.c` (git fans the tree out as it grows, writes the
   ref once per run, and every ref write under `refs/` would trip our own watcher).

@@ -2299,11 +2299,18 @@ fn append_diff_body(
                 prefixes: (&prefixes.0, &prefixes.1),
             };
             // `diff_line_idx` is `emit_converted`'s to set and to take back — it means
-            // exactly "this call wrote rows", which only that function knows.
+            // exactly "this call wrote rows", which only that function knows. A hidden
+            // delta converts for its counts and gives its rows back, as in the print
+            // pass; it wrote nothing, so it is not moved to the end either.
+            let mark = hidden[fi].then(|| lines.mark());
             match emit_converted(lines, files, ctx, fi, &delta, header) {
-                Substitution::Done => swept.push(fi),
-                Substitution::Unconvertible => {}
+                Substitution::Done if mark.is_none() => swept.push(fi),
+                Substitution::Done | Substitution::Unconvertible => {}
                 Substitution::Failed => failed = true,
+            }
+            if let Some(mark) = mark {
+                lines.rewind(mark);
+                files[fi].diff_line_idx = None;
             }
         }
         move_to_end(files, &swept);
