@@ -77,11 +77,18 @@ pub struct StatsLedger {
     /// before it rebuilds. Cleared by an invalidation, or the comparison would find an
     /// unchanged list and never re-queue.
     submitted: Vec<git2::Oid>,
-    /// Bumped by an invalidation. Its ONLY job is stopping a row that outlived an
-    /// invalidation from writing stale numbers into the freshly cleared map. Don't
+    /// The stamp a job submitted now carries. Monotone; moved by anything that makes
+    /// a job already handed out answer a question that has since changed. Its ONLY job
+    /// is stopping such a result from writing stale numbers into the ledger. Don't
     /// remove it on the grounds that the queue is replaced: a row already handed to a
     /// worker is not in any queue to clear.
     epoch: u64,
+    /// A result stamped below this is stale for EVERY row: an invalidation's floor.
+    stale_before: u64,
+    /// A result for this row stamped below its entry is stale: a virtual row whose
+    /// content moved. Per row, so a worktree edit supersedes only the edited row's job
+    /// and not every real commit's in flight beside it.
+    row_stale_before: HashMap<git2::Oid, u64>,
     /// The content hash each virtual row's diff was last installed with — two entries
     /// at most. It is the only signal a worktree-only edit gives the app (nothing under
     /// `.git` changes, so the watcher stays quiet), and `pane_installed` turns a change
@@ -102,6 +109,8 @@ impl StatsLedger {
             answers: HashMap::new(),
             submitted: Vec::new(),
             epoch: 0,
+            stale_before: 0,
+            row_stale_before: HashMap::new(),
             virtual_content: HashMap::new(),
             counted_under: stats_relevant(settings),
             drivers,
@@ -209,8 +218,8 @@ impl StatsLedger {
 
     /// Install the stats results that landed this frame.
     ///
-    /// A result from before the last invalidation is dropped — and clears the
-    /// submitted list, so the next dispatch offers its row again: while that job ran,
+    /// A result stamped before the last invalidation, or before its own row's content
+    /// last moved, is dropped — and clears the submitted list, so the next dispatch offers its row again: while that job ran,
     /// the coordinator refused the row's fresh job as busy (`busy_stats` is per oid),
     /// and with the target list unchanged nothing else would re-offer it until the view
     /// moved.
@@ -224,7 +233,7 @@ impl StatsLedger {
         // Off, `line_count` is off too, so this is what the column asked last.
         let want = self.want.unwrap_or(StatsWant::FilesOnly);
         for StatsResult { epoch, oid, stats } in results {
-            if epoch != self.epoch {
+            if self.is_stale(oid, epoch) {
                 self.submitted.clear();
                 continue;
             }
@@ -291,9 +300,12 @@ impl StatsLedger {
     /// briefly on a context change (two diffs, and only while they're on screen) where
     /// the real commits don't.
     ///
-    /// **Known gap:** an eviction here doesn't bump the epoch, so a job already in
-    /// flight can still install its pre-edit value afterwards, and `dispatch` then never
-    /// re-queues the row. It needs two edits inside one job's lifetime.
+    /// An eviction also supersedes the row's job in flight, if there is one: it was
+    /// handed out for the content that just went, so its answer is raised a floor it
+    /// lands under (`row_stale_before`) — landing, it would put the pre-edit numbers
+    /// back, read as answered and never re-asked. And it re-opens the dispatch gate,
+    /// since the pool may last have been handed exactly this row: an edit seen in the
+    /// frame its job landed leaves the target list unchanged, and the row owed for good.
     pub fn pane_installed(
         &mut self,
         oid: git2::Oid,
@@ -310,6 +322,9 @@ impl StatsLedger {
             .is_some_and(|prev| prev != content_hash)
         {
             self.answers.remove(&oid);
+            self.epoch += 1;
+            self.row_stale_before.insert(oid, self.epoch);
+            self.submitted.clear();
         }
         if self.counts_match(built_under)
             && let Some(counts) = counts
@@ -367,7 +382,18 @@ impl StatsLedger {
         self.answers.clear();
         self.submitted.clear();
         self.epoch += 1;
+        self.stale_before = self.epoch;
         Invalidated(())
+    }
+
+    /// Does a result for `oid`, stamped `epoch`, answer a question that has since
+    /// changed?
+    fn is_stale(&self, oid: git2::Oid, epoch: u64) -> bool {
+        epoch < self.stale_before
+            || self
+                .row_stale_before
+                .get(&oid)
+                .is_some_and(|&floor| epoch < floor)
     }
 
     /// Was a diff built under `built_under` counted the way the column counts now?
@@ -1083,6 +1109,83 @@ mod tests {
             answered(&l, unc) && answered(&l, staged),
             "a repeat is not a change"
         );
+    }
+
+    /// A job computing a virtual row while its content moves answers for content that
+    /// is gone. Landing it would put pre-edit numbers back beside a pane showing the
+    /// edit — or over the post-edit numbers that pane's own install supplied — and,
+    /// answered, nothing would ask again.
+    #[test]
+    fn a_job_in_flight_across_a_worktree_edit_does_not_land() {
+        let row = oid_uncommitted();
+        let list = vec![ci(DiffSource::Uncommitted)];
+        let pre_edit = Some(counted(1, 1, 0));
+
+        let mut l = ledger();
+        l.pane_installed(row, 1, under(ds(), 0), None);
+        let job = l.dispatch(&list, 0..1, 0..0, None).unwrap();
+        l.pane_installed(row, 2, under(ds(), 0), None); // the edit
+        l.landed([StatsResult {
+            epoch: job.epoch,
+            oid: row,
+            stats: pre_edit,
+        }]);
+        assert_eq!(l.cell(row), None, "the pre-edit answer does not stand");
+        assert_eq!(
+            offered(&mut l, &list, 0..1),
+            vec![row],
+            "and the row is asked again"
+        );
+
+        // The same, with the pane's install having answered the edited content.
+        let mut l = ledger();
+        l.pane_installed(row, 1, under(ds(), 0), None);
+        let job = l.dispatch(&list, 0..1, 0..0, None).unwrap();
+        l.pane_installed(row, 2, under(ds(), 0), Some(counted(2, 2, 0)));
+        l.landed([StatsResult {
+            epoch: job.epoch,
+            oid: row,
+            stats: pre_edit,
+        }]);
+        assert_eq!(
+            l.cell(row),
+            Some(counted(2, 2, 0)),
+            "the edited content's numbers stand"
+        );
+
+        // A real commit's job in flight across the same edit still lands: only the
+        // edited row's question changed.
+        let mut l = ledger();
+        let list = commits([oid(1)]);
+        let job = l.dispatch(&list, 0..1, 0..0, None).unwrap();
+        l.pane_installed(row, 1, under(ds(), 0), None);
+        l.pane_installed(row, 2, under(ds(), 0), None);
+        l.landed([StatsResult {
+            epoch: job.epoch,
+            oid: oid(1),
+            stats: Some(counted(1, 1, 0)),
+        }]);
+        assert_eq!(l.cell(oid(1)), Some(counted(1, 1, 0)));
+    }
+
+    /// An edit seen after the row's job landed, before the next dispatch, evicts an
+    /// answer the pool was last handed the row for. The target list is then the one
+    /// last submitted, so without re-opening the gate the row is owed and never asked.
+    #[test]
+    fn an_edit_seen_after_its_job_landed_offers_the_row_again() {
+        let row = oid_uncommitted();
+        let list = vec![ci(DiffSource::Uncommitted)];
+        let mut l = ledger();
+        l.pane_installed(row, 1, under(ds(), 0), None);
+        let job = l.dispatch(&list, 0..1, 0..0, None).unwrap();
+        l.landed([StatsResult {
+            epoch: job.epoch,
+            oid: row,
+            stats: Some(counted(1, 1, 0)),
+        }]);
+        l.pane_installed(row, 2, under(ds(), 0), None); // the edit, same frame
+        assert_eq!(l.cell(row), None);
+        assert_eq!(offered(&mut l, &list, 0..1), vec![row]);
     }
 
     /// A `.git` write is precisely when a previously unreadable object may have become

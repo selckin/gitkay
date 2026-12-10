@@ -1480,6 +1480,14 @@ sorted drivers keep the same rows with the same rewritten parents.
   ambiguity resolves toward recomputing rather than toward a number that may be
   wrong forever. So the two virtual rows do blank briefly on a context change,
   unlike the real commits — two diffs, and only while those rows are visible.
+  **An eviction supersedes that row's job in flight, and that row's alone**: the epoch
+  is monotone with two floors — one an invalidation raises for every row, and one per
+  virtual row that an eviction raises — so a job handed out for the content that just
+  went lands under its row's floor and is dropped, where it used to put the pre-edit
+  numbers back, answered and never re-asked. A global bump would have dropped every
+  real commit's job in flight too, each time the reader looked at an edited row. The
+  eviction also clears the last submission, because an edit seen in the frame its
+  row's job landed otherwise leaves the target list unchanged and the row owed for good.
   **A virtual row's numbers come off the pane's own diff when there is one**:
   `pane_installed` — where the installed diff's content hash is recorded, and old
   numbers evicted if it moved — installs that diff's counts in the same step (when it was
