@@ -1481,13 +1481,16 @@ sorted drivers keep the same rows with the same rewritten parents.
   wrong forever. So the two virtual rows do blank briefly on a context change,
   unlike the real commits — two diffs, and only while those rows are visible.
   **An eviction supersedes that row's job in flight, and that row's alone**: the epoch
-  is monotone with two floors — one an invalidation raises for every row, and one per
-  virtual row that an eviction raises — so a job handed out for the content that just
-  went lands under its row's floor and is dropped, where it used to put the pre-edit
-  numbers back, answered and never re-asked. A global bump would have dropped every
-  real commit's job in flight too, each time the reader looked at an edited row. The
-  eviction also clears the last submission, because an edit seen in the frame its
-  row's job landed otherwise leaves the target list unchanged and the row owed for good.
+  is monotone with three floors — one an invalidation raises for every row, one a
+  `.git` reload (`StatsLedger::git_reloaded`) raises for every virtual row, and one per
+  virtual row that an eviction raises — so a job handed out for content that has since
+  moved lands under its floor and is dropped, where it used to put the old numbers
+  back, answered and never re-asked. A global bump would have dropped every real
+  commit's job in flight too, each time the reader looked at an edited row or anything
+  touched `.git`. Both evictions also clear the last submission, because a move seen in
+  the frame a row's job landed otherwise leaves the target list unchanged and the row
+  owed for good — which holds for a failure the reload retries as much as for a
+  virtual row.
   **A virtual row's numbers come off the pane's own diff when there is one**:
   `pane_installed` — where the installed diff's content hash is recorded, and old
   numbers evicted if it moved — installs that diff's counts in the same step (when it was

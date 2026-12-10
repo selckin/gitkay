@@ -85,6 +85,9 @@ pub struct StatsLedger {
     epoch: u64,
     /// A result stamped below this is stale for EVERY row: an invalidation's floor.
     stale_before: u64,
+    /// A result for any virtual row stamped below this is stale: a `.git` reload's
+    /// floor, since the reload moved every virtual row's content at once.
+    virtual_stale_before: u64,
     /// A result for this row stamped below its entry is stale: a virtual row whose
     /// content moved. Per row, so a worktree edit supersedes only the edited row's job
     /// and not every real commit's in flight beside it.
@@ -110,6 +113,7 @@ impl StatsLedger {
             submitted: Vec::new(),
             epoch: 0,
             stale_before: 0,
+            virtual_stale_before: 0,
             row_stale_before: HashMap::new(),
             virtual_content: HashMap::new(),
             counted_under: stats_relevant(settings),
@@ -366,7 +370,9 @@ impl StatsLedger {
     }
 
     /// Something under `.git` changed. The virtual rows' content moved with it, and
-    /// every real commit's answer stays valid, so exactly those two are dropped.
+    /// every real commit's answer stays valid, so exactly those are dropped — and, as
+    /// an edit does (`pane_installed`), their jobs in flight are superseded, and the
+    /// dispatch gate re-opens for the rows this drops.
     ///
     /// Failed rows are retried too: a `.git` write is precisely when a previously
     /// unreadable object may have become readable again — an NFS blip, a `git worktree`
@@ -375,6 +381,9 @@ impl StatsLedger {
     pub fn git_reloaded(&mut self) {
         self.answers
             .retain(|oid, answer| !CommitKind::of(*oid).is_virtual() && answer.is_some());
+        self.epoch += 1;
+        self.virtual_stale_before = self.epoch;
+        self.submitted.clear();
     }
 
     /// Drop every answer, release the submitted list and supersede every job in flight.
@@ -390,6 +399,7 @@ impl StatsLedger {
     /// changed?
     fn is_stale(&self, oid: git2::Oid, epoch: u64) -> bool {
         epoch < self.stale_before
+            || (CommitKind::of(oid).is_virtual() && epoch < self.virtual_stale_before)
             || self
                 .row_stale_before
                 .get(&oid)
@@ -1215,6 +1225,64 @@ mod tests {
             offered(&mut l, &list, 0..3),
             vec![oid_uncommitted(), oid(2)],
             "the failed row is retried, and the virtual row recomputed"
+        );
+    }
+
+    /// A `.git` reload moves the virtual rows' content as an edit does, so a virtual
+    /// row's job in flight across it answers for content that is gone. A real commit's
+    /// job in flight across the same reload still lands.
+    #[test]
+    fn a_job_in_flight_across_a_git_reload_does_not_land_for_a_virtual_row() {
+        let row = oid_uncommitted();
+        let list = vec![ci(DiffSource::Uncommitted), ci(DiffSource::Commit(oid(1)))];
+        let mut l = ledger();
+        let job = l.dispatch(&list, 0..2, 0..0, None).unwrap();
+        l.git_reloaded();
+        l.landed([
+            StatsResult {
+                epoch: job.epoch,
+                oid: row,
+                stats: Some(counted(1, 1, 0)),
+            },
+            StatsResult {
+                epoch: job.epoch,
+                oid: oid(1),
+                stats: Some(counted(2, 2, 0)),
+            },
+        ]);
+        assert_eq!(l.cell(row), None, "the pre-reload answer does not stand");
+        assert_eq!(
+            l.cell(oid(1)),
+            Some(counted(2, 2, 0)),
+            "a real commit's does"
+        );
+        assert_eq!(offered(&mut l, &list, 0..2), vec![row]);
+    }
+
+    /// A reload in the frame a job landed drops answers the pool was last handed those
+    /// rows for — a virtual row's, and a failure it retries. The target list is then
+    /// the one last submitted, so without re-opening the gate neither is asked again.
+    #[test]
+    fn a_git_reload_in_the_frame_its_jobs_landed_asks_again() {
+        let list = vec![ci(DiffSource::Uncommitted), ci(DiffSource::Commit(oid(1)))];
+        let mut l = ledger();
+        let job = l.dispatch(&list, 0..2, 0..0, None).unwrap();
+        l.landed([
+            StatsResult {
+                epoch: job.epoch,
+                oid: oid_uncommitted(),
+                stats: Some(counted(1, 1, 0)),
+            },
+            StatsResult {
+                epoch: job.epoch,
+                oid: oid(1),
+                stats: None,
+            },
+        ]);
+        l.git_reloaded();
+        assert_eq!(
+            offered(&mut l, &list, 0..2),
+            vec![oid_uncommitted(), oid(1)]
         );
     }
 
