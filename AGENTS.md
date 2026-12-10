@@ -8,7 +8,11 @@ documented behavior or architecture, update it in the same change. Edit and
 `git add` **`AGENTS.md`** — staging `CLAUDE.md` records an unchanged symlink and
 silently drops the change.
 
-**This file is the only tracked prose in the repo.** Three subsystems — the
+**This file and `GLOSSARY.md` are the only tracked prose in the repo.**
+`GLOSSARY.md` names the domain's parts and nothing else: no invariants, no
+implementation, no decisions. Those live here, beside what they govern; a rejected
+approach is recorded as an invariant in the section it belongs to, not as a separate
+decision record. Three subsystems — the
 startup path and its two work pools, textconv, and the write layer — had companion
 deep dives that went with them, and what survived is here: the invariants, without
 the measurements and the tried-and-failed approaches that justified them. So a
