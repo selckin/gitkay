@@ -3511,7 +3511,7 @@ pub struct CommitStats {
 /// have to tell it apart from a blank cell.
 ///
 /// The two blank states differ in whether anything is still OWED, which is what
-/// `stats_targets` reads. Collapsing them left a driven virtual row listed as
+/// the stats ledger reads. Collapsing them left a driven virtual row listed as
 /// unsatisfied forever: `dispatch_commit_stats` never reached its band-warm phase
 /// while that row was on screen, and re-submitted the row — a full index→workdir diff
 /// — every time any other row's numbers landed.
@@ -3526,7 +3526,7 @@ pub enum LineStats {
     /// `run_stats_job`'s driven-virtual arm is the one producer: the counts it could
     /// give are libgit2's raw ones (`+0 -0` on a binary change whose pane shows the
     /// converted patch). The row's real counts arrive only when the pane installs its
-    /// own diff (`sync_virtual_stats`), and a `Withheld` never overwrites them.
+    /// own diff (`StatsLedger::pane_installed`), and a `Withheld` never overwrites them.
     Withheld,
     /// `(additions, deletions)`.
     Counted(usize, usize),
@@ -3534,7 +3534,7 @@ pub enum LineStats {
 
 impl LineStats {
     /// How much this answer says: not asked < withheld < counted. A fresh result never
-    /// replaces a more informative one (`install_stats_result`). Not `Ord`, which would
+    /// replaces a more informative one (`StatsLedger`'s install rule). Not `Ord`, which would
     /// also rank one count against another by their numbers.
     pub const fn rank(self) -> u8 {
         match self {

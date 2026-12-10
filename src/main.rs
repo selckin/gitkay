@@ -32,6 +32,7 @@ mod history;
 mod mem;
 mod prefetch;
 mod reaper;
+mod stats_ledger;
 #[cfg(test)]
 mod test_repo;
 mod testcode;
@@ -42,11 +43,11 @@ mod workers;
 use config::{FileListLayout, Fonts, Role};
 use datefmt::{RELATIVE_DATE_SAMPLE, format_commit_time, format_relative_time};
 use diff::{
-    BuildEnv, CommitKind, CommitStats, DiffAnchor, DiffData, DiffLines, DiffPhase, DiffProgress,
+    BuildEnv, CommitKind, DiffAnchor, DiffData, DiffLines, DiffPhase, DiffProgress,
     DiffProgressReport, DiffSettings, DiffSource, FileEntry, LineKind, LineNoGutter, LineRef,
-    RowScope, StatsWant, capture_anchor, emphasize_rows, file_index_at_line,
-    file_index_at_line_opt, file_line_starts, get_diff_data, hash_diff_content, is_real_commit,
-    next_file_line, resolve_anchor,
+    RowScope, capture_anchor, emphasize_rows, file_index_at_line, file_index_at_line_opt,
+    file_line_starts, get_diff_data, hash_diff_content, is_real_commit, next_file_line,
+    resolve_anchor,
 };
 use diff_cache::DiffCache;
 use diff_highlight::{
@@ -66,6 +67,7 @@ use prefetch::{
     StatsResult, WarmResult, adopt_warm, is_claimed, lock_inflight, prefetch_anchor,
     prefetch_targets, spawn_prefetch_pool, unadopt_warm, view_moved_enough, warm_band,
 };
+use stats_ledger::{BuiltUnder, StatsLedger, Submission};
 use textconv::Textconv;
 use workers::{
     DiffLoadJob, DiffLoadResult, ForegroundJob, HistoryJob, HistoryJobKind, HistoryLoad,
@@ -517,6 +519,15 @@ struct DiffCacheKey {
     /// rows without invalidating anything, which is why the reload no longer clears
     /// the cache.
     languages: u64,
+}
+
+/// What `key`'s diff was built under, as far as its counts go — the facts the stats
+/// ledger asks of a diff before it lets it speak for a row.
+const fn built_under(key: &DiffCacheKey) -> BuiltUnder {
+    BuiltUnder {
+        settings: key.settings,
+        drivers: key.drivers,
+    }
 }
 
 impl DiffCacheKey {
@@ -1000,326 +1011,6 @@ fn build_file_rows(files: &[(&str, Option<&str>)], layout: FileListLayout) -> Ve
             push_files(&mut rows, root, "", false);
             rows
         }
-    }
-}
-
-/// The settings that can change a diffstat COUNT — deliberately not the whole
-/// `DiffSettings` comparison the config reload uses elsewhere.
-///
-/// `context` changes how much surrounding text a patch carries, never how many
-/// lines changed, and `show_stats` is presentation-only. Clearing the stats map
-/// on either would blank the entire column and recompute a screenful of diffs
-/// every time the toolbar's `+`/`-` buttons are clicked — visible flicker
-/// bought with real work. A field added to `DiffSettings` later gets classified
-/// here, in one place.
-///
-/// `textconv` IS in: the `+`/`-` on a driven row are counted off the CONVERTED
-/// lines, so turning it off changes them.
-///
-/// Destructured rather than field-picked, which is load-bearing rather than
-/// stylistic — the same discipline as `diff_store::entry_key` and
-/// `diff_menu_salt`. Naming the fields it wants compiles unchanged when another is
-/// added, so a count-affecting setting would silently stay out:
-/// `invalidate_stats_if_counts_changed` would never fire and `stats_harvestable`
-/// would wave the pre-toggle numbers through, leaving the column permanently
-/// disagreeing with the sidebar beside it.
-const fn stats_relevant(s: DiffSettings) -> (bool, bool, bool, bool, bool) {
-    let DiffSettings {
-        ignore_ws,
-        ignore_blank_lines,
-        detect_renames,
-        detect_copies,
-        textconv,
-        context: _,
-        show_stats: _,
-        // Out: a hidden deletion's lines are still counted, so the column's numbers
-        // do not move with it.
-        hide_deleted: _,
-    } = s;
-    (
-        ignore_ws,
-        ignore_blank_lines,
-        detect_renames,
-        detect_copies,
-        textconv,
-    )
-}
-
-/// Whether a row's recorded stats answer what the column asks for — the one rule both
-/// `stats_targets` (which rows are owed) and `drain_stats_results` (did a landed answer
-/// leave its row owed) apply, so the two cannot disagree.
-fn stats_satisfy(entry: Option<&Option<CommitStats>>, want: StatsWant) -> bool {
-    match entry {
-        // Never computed — it needs computing.
-        None => false,
-        // Recorded as failed: re-queueing it every frame is exactly what that
-        // record exists to prevent. `handle_git_reload` is what retries it.
-        Some(None) => true,
-        // Computed: enough only if it holds what is being asked for.
-        Some(Some(s)) => want == StatsWant::FilesOnly || s.lines.answered(),
-    }
-}
-
-/// Which visible rows still need their stats computed, for the `want` the
-/// column is currently asking for.
-///
-/// Answers for whatever range it is handed, clamped to the list. The caller decides
-/// which range: `dispatch_commit_stats` asks for the visible rows first and for
-/// `warm_band` only once those are all known, so the column fills where the user is
-/// looking before it warms where they might scroll.
-///
-/// A row is skipped only when what is already cached **satisfies `want`** —
-/// "known" is not a property of the map alone. A `FilesOnly` entry carries
-/// `LineStats::NotAsked`, so it answers a `FilesOnly` want and not a
-/// `FilesAndLines` one; without this the row would keep its file count and
-/// never grow line counts. `LineStats::Withheld` is the third state and the
-/// reason that enum is not an `Option`: the row was asked and has nothing more
-/// to give, so it must stop being offered — see `LineStats`. A failed row
-/// (`Some(None)`) is skipped whatever the want, which is what stops a broken
-/// object being re-queued every frame forever.
-///
-/// Keeping the want here rather than blanking the map when `line_count` is
-/// switched on is what lets the file counts stay on screen while the line
-/// counts fill in.
-///
-/// No in-flight parameter: a row being computed is not yet in `known`, so it reads as
-/// unknown and is re-offered. The coordinator drops it, in `SubmitStats` — not in
-/// `next_pool_job`, whose `busy_stats` check suppresses a queued copy only while the
-/// row is still busy and so lets it run the moment the oid is released.
-///
-/// Deduped by oid (first appearance wins, order otherwise preserved) — a `--reflog`
-/// view routinely shows the same oid at several visible indices (reset-and-back,
-/// amends; see `finish_resync`). Duplicates would otherwise put N jobs for one commit
-/// in the queue, where the claim makes all but one a wasted dequeue, and the returned
-/// list is also what `dispatch_commit_stats` compares against `stats_submitted` to
-/// decide whether anything changed — a list that varies with row *positions* rather
-/// than with content would resubmit on every scroll.
-///
-/// `supplied_by_pane` is a virtual row whose own diff the pane is loading right now:
-/// installing it hands the column its numbers (`sync_virtual_stats`), so a stats job for
-/// it would be a second full worktree diff built to say the same thing.
-fn stats_targets(
-    commits: &[CommitInfo],
-    view: std::ops::Range<usize>,
-    known: &HashMap<git2::Oid, Option<CommitStats>>,
-    want: StatsWant,
-    supplied_by_pane: Option<git2::Oid>,
-) -> Vec<git2::Oid> {
-    let satisfied = |oid: &git2::Oid| stats_satisfy(known.get(oid), want);
-    let mut seen = HashSet::new();
-    commits
-        .get(view.start.min(commits.len())..view.end.min(commits.len()))
-        .unwrap_or_default()
-        .iter()
-        .map(|c| c.oid)
-        .filter(|oid| !satisfied(oid) && Some(*oid) != supplied_by_pane)
-        .filter(|oid| seen.insert(*oid))
-        .collect()
-}
-
-/// Drop every cached stat and release every claim, then supersede the batch in
-/// flight. Free rather than a method so the regression test drives the real
-/// thing — the in-flight clear is the load-bearing line (see
-/// `GitkApp::invalidate_commit_stats`), and a test that reimplemented these
-/// three steps would stay green with it deleted.
-fn invalidate_stats_state(
-    known: &mut HashMap<git2::Oid, Option<CommitStats>>,
-    submitted: &mut Vec<git2::Oid>,
-    epoch: &Epoch,
-) {
-    known.clear();
-    submitted.clear();
-    epoch.bump();
-}
-
-/// Install the stats results that landed this frame. A result from before the last
-/// invalidation is dropped — and clears `submitted`, so the next dispatch offers its row
-/// again: while that job ran, the coordinator refused the row's fresh job as busy
-/// (`busy_stats` is per oid), and with the target list unchanged nothing else would
-/// re-offer it until the view moved.
-fn drain_stats_results(
-    known: &mut HashMap<git2::Oid, Option<CommitStats>>,
-    submitted: &mut Vec<git2::Oid>,
-    epoch: &Epoch,
-    want: StatsWant,
-    landed: impl IntoIterator<Item = StatsResult>,
-) {
-    for StatsResult {
-        epoch: at,
-        oid,
-        stats,
-    } in landed
-    {
-        if !epoch.is_current(at) {
-            submitted.clear();
-            continue;
-        }
-        // Answered less than is now asked (a FilesOnly job outran a switch to
-        // `line_count`): the row is still owed, and its fresh job was refused while the
-        // old one held the oid — so the unchanged target list must not hide it. Judged
-        // on the ANSWER, not the entry: a failure leaves an older FilesOnly entry
-        // standing, and re-opening on that would rebuild a failing diff every frame.
-        let short = stats.is_some_and(|s| !stats_satisfy(Some(&Some(s)), want));
-        install_stats_result(known, oid, stats);
-        if short {
-            submitted.clear();
-        }
-    }
-}
-
-/// Install one landed stats result. A `None` (failed) result must never clobber an
-/// existing `Some(_)`.
-///
-/// With per-row jobs and a claim per oid, one result per oid is the normal path and a
-/// `Some` always overwrites — `handle_git_reload` retrying a failed entry is the only
-/// way an oid legitimately gets a second one. The `None` guard is deliberately kept as
-/// defence rather than deleted as unreachable: the ordering that makes it matter (a
-/// failure landing after a success for the same row) is a property of how jobs are
-/// queued and claimed, and the cost of being wrong is a number silently replaced by a
-/// blank. Free rather than inline in `drain_commit_stats` so the regression test drives
-/// the real decision, not a model of it.
-fn install_stats_result(
-    known: &mut HashMap<git2::Oid, Option<CommitStats>>,
-    oid: git2::Oid,
-    stats: Option<CommitStats>,
-) {
-    match stats {
-        // A result that answered the `+`/`-` question always installs. One that did
-        // NOT must never overwrite one that did, and that is not defensive: the
-        // costly/driven deferral in `run_stats_job` sends a `FilesOnly` count — i.e.
-        // `LineStats::NotAsked` — and its whole premise is that the row's own diff
-        // supplies the numbers instead, so it can land AFTER `cache_diff` has
-        // harvested them. Downgrading is terminal: the deferral puts the oid in the
-        // coordinator's `measured`, so `SubmitStats` filters that row out of every
-        // later submission, while `stats_targets` reads `NotAsked` under a
-        // `FilesAndLines` want as "still owed" and re-lists it every frame — a cell
-        // blank for the session, and a band never warmed while the row is on screen.
-        //
-        // Nor may a `Withheld` overwrite real counts: `run_stats_job` withholds a driven
-        // virtual row's `+`/`-`, and the pane's own install of that row supplies them
-        // (`sync_virtual_stats`) — a job already running when the pane's diff landed
-        // would otherwise blank what the sidebar beside it shows. So: a fresh answer
-        // never replaces a more informative one (`LineStats::rank`).
-        Some(fresh) => {
-            let downgrade = known
-                .get(&oid)
-                .is_some_and(|had| had.is_some_and(|had| fresh.lines.rank() < had.lines.rank()));
-            if !downgrade {
-                known.insert(oid, Some(fresh));
-            }
-        }
-        None => {
-            known.entry(oid).or_insert(None);
-        }
-    }
-}
-
-/// Whether a diff may hand its numbers to the commit-list column.
-///
-/// Two conditions, and the second is the load-bearing one. Real commits only: the
-/// virtual rows are content-keyed, and their numbers are taken where their content is
-/// recorded (`sync_virtual_stats`), never off a diff that may predate an edit — this
-/// runs for the diff being REPLACED too. And only a diff
-/// built under settings whose COUNTS match the current ones: `stash_current_diff`
-/// reaches `cache_diff` with the **outgoing** diff, and the toolbar's rename/whitespace
-/// toggles run `invalidate_stats_if_counts_changed` and *then* `load_selected_diff` —
-/// so without the check the just-cleared map is immediately repopulated for that one
-/// oid with the pre-toggle numbers, `stats_targets` reads it as known, and the column
-/// disagrees with the pane beside it permanently.
-///
-/// The drivers are the same comparison for the same reason, and by the same route:
-/// `apply_driver_change` clears the map and calls `load_selected_diff`, whose
-/// `stash_current_diff` hands `cache_diff` the OUTGOING diff — built under the driver
-/// the reader has just edited away. Without this the column is repopulated with the
-/// pre-edit numbers (`+0 -0` for a zip the broken command could not convert) beside a
-/// sidebar showing the converted patch's, and `stats_targets` reads the entry as
-/// answered so nothing re-asks.
-///
-/// Free rather than inline in `cache_diff` so the regression test drives the real
-/// decision rather than a model of it (`GitkApp` needs a real
-/// `eframe::CreationContext`).
-fn stats_harvestable(key: &DiffCacheKey, current: DiffSettings, drivers: u64) -> bool {
-    is_real_commit(key.oid) && counts_match(key, current, drivers)
-}
-
-/// Was `key`'s diff built under the settings and drivers the column counts under now?
-/// `stats_harvestable`'s second condition, and the whole condition for a virtual row
-/// installing (`sync_virtual_stats`).
-fn counts_match(key: &DiffCacheKey, current: DiffSettings, drivers: u64) -> bool {
-    key.drivers == drivers && stats_relevant(key.settings) == stats_relevant(current)
-}
-
-/// Drop every failed stats entry, keeping successes untouched, so a reload
-/// retries them instead of leaving the row blank for the rest of the session.
-///
-/// Called from `handle_git_reload`: a `.git` write is precisely when a
-/// previously-unreadable object may have become readable again — an NFS
-/// blip, a `git worktree` shuffle, a path briefly moved. This cannot loop: a
-/// genuinely broken object simply re-fails once per reload, same as any
-/// other cache miss. Free rather than inline so it's testable without a
-/// `GitkApp` (constructing one needs a real `eframe::CreationContext`).
-fn retry_failed_stats(known: &mut HashMap<git2::Oid, Option<CommitStats>>) {
-    known.retain(|_, v| v.is_some());
-}
-
-/// Record the content hash a virtual row's freshly computed diff came back with,
-/// and drop that row's cached stats whenever it moved.
-///
-/// The stats map is keyed by oid alone, which is right for a real commit (its
-/// diff is immutable) and wrong for the two virtual rows: they keep one sentinel
-/// oid forever. `handle_git_reload` evicts them, but a worktree-only edit never
-/// touches `.git`, so that reload never fires and the column would keep pre-edit
-/// numbers while the pane — content-keyed via `finalize_diff_key`, so it
-/// recomputes every time — shows the edit. The hash is the one signal the app
-/// gets that the working tree moved; act on it and the ordinary dispatch path
-/// recomputes exactly that row.
-///
-/// Any move counts, including one that arrives alongside a settings change.
-/// Guarding on unchanged `DiffSettings` looks tempting — the same working tree
-/// laid out with more context hashes differently, and evicting for that alone is
-/// pure waste — but the two are indistinguishable from here, and one interleaving
-/// makes the guard unsafe: edit the file in an editor, then click the toolbar's
-/// context `+`. That click is what triggers the re-diff, so the install carries a
-/// new hash AND new settings at once; a guard would absorb it while still
-/// recording the post-edit hash, and no later install could ever detect that
-/// edit. An ambiguous hash change has to resolve toward recomputing — the
-/// alternative is keeping a number that may be wrong, forever. The price is that
-/// the two virtual rows blank briefly on a context change (two diffs, and only
-/// while they're on screen) where the real commits don't.
-///
-/// **Known gap:** this doesn't bump `stats_epoch`, so a batch already in flight
-/// can still install its pre-edit value afterwards, and `stats_targets` then
-/// never re-queues the row. It needs two edits inside one batch's lifetime, so
-/// it is left alone; the cheap fix if it ever bites is to record the evicted oid
-/// and have `drain_commit_stats` drop the next result for it.
-///
-/// **And it installs the row's numbers, `counts`, off the very diff whose content it
-/// just recorded** — `None` when that diff was built under settings the column does not
-/// count under (`counts_match`). One step, so the numbers can only ever be the recorded
-/// content's: that is what spares the uncommitted row a stats job of its own, a second
-/// full worktree diff built only to count what the pane just counted. It runs for an
-/// unchanged key too, so a reload that found the same content still answers the row.
-///
-/// Free rather than a method, and taking the two maps rather than `&mut self`,
-/// so the regression is pinned against the real function instead of a model of
-/// it — no repo, no worker, no `egui::Context`.
-fn sync_virtual_stats(
-    seen: &mut HashMap<git2::Oid, u64>,
-    known: &mut HashMap<git2::Oid, Option<CommitStats>>,
-    key: &DiffCacheKey,
-    counts: Option<CommitStats>,
-) {
-    if !CommitKind::of(key.oid).is_virtual() {
-        return;
-    }
-    if seen
-        .insert(key.oid, key.content)
-        .is_some_and(|prev| prev != key.content)
-    {
-        known.remove(&key.oid);
-    }
-    if let Some(counts) = counts {
-        install_stats_result(known, key.oid, Some(counts));
     }
 }
 
@@ -3925,32 +3616,9 @@ struct GitkApp {
     /// `have_highlighter` gate covers at startup.
     highlight_settled: bool,
     commit_view_range: std::ops::Range<usize>, // visible commit-list rows (set each frame)
-    /// Per-commit change counts for the commit-list column. `Some(None)` means
-    /// "computed and failed" — distinct from a missing key ("not asked yet"),
-    /// which is what stops a broken object being re-queued every frame.
-    /// A side map rather than a `CommitInfo` field: a history rebuild replaces
-    /// every `CommitInfo`, and these survive it, correctly — a real commit's
-    /// diff cannot change. The pathspec `commit_stats` diffs against
-    /// (`paths` — under `--follow`, `CommitInfo::follow_path`, recomputed on
-    /// every rebuild) is an input to the cached value but is part of neither
-    /// this map's key nor `stats_relevant`; a future scope-mutating feature
-    /// must classify that deliberately rather than inherit this guarantee.
-    commit_stats: HashMap<git2::Oid, Option<CommitStats>>,
-    /// The content hash each virtual row's diff was last computed with — two
-    /// entries at most. It is the only signal a worktree-only edit gives the app
-    /// (nothing under `.git` changes, so the watcher stays quiet), and
-    /// `sync_virtual_stats` turns a change in it into an eviction from
-    /// `commit_stats`.
-    virtual_diff_content: HashMap<git2::Oid, u64>,
-    /// The target list the pool was last handed, so a per-frame dispatch can compare
-    /// before it rebuilds. Cleared by an invalidation, or the comparison would find an
-    /// unchanged list and never re-queue.
-    stats_submitted: Vec<git2::Oid>,
-    /// Bumped by `invalidate_commit_stats`. Its ONLY job is stopping a row that
-    /// outlived an invalidation from writing stale numbers into the freshly
-    /// cleared map. Don't remove it on the grounds that the queue is replaced:
-    /// a row already handed to a worker is not in any queue to clear.
-    stats_epoch: Epoch,
+    /// Which commits the commit-list column has answered and which it still owes.
+    /// Every write to the column's numbers goes through it.
+    stats: StatsLedger,
     stats_tx: mpsc::Sender<StatsResult>,
     stats_rx: mpsc::Receiver<StatsResult>,
     /// `[commit_list]` — which counts to show, and whether to compute at all.
@@ -4900,6 +4568,8 @@ impl GitkApp {
             "perf: startup: GitkApp::new total {:?}",
             startup_t0.elapsed()
         );
+        let diff_settings = config_diff_settings(&cfg.diff, toolbar_diff);
+        let stats = StatsLedger::new(commit_list_cfg, diff_settings, Arc::clone(&diff_drivers));
         let mut app = Self {
             commits: Vec::new(),
             graph_rows,
@@ -4951,7 +4621,7 @@ impl GitkApp {
             branch_highlight: HashSet::new(),
             commit_panel_height,
             file_list_width,
-            diff_settings: config_diff_settings(&cfg.diff, toolbar_diff),
+            diff_settings,
             word_diff,
             file_list: cfg.diff.file_list,
             line_numbers,
@@ -5014,10 +4684,7 @@ impl GitkApp {
             // `PREFETCH_MAX` cap, 100+ wasted diffs without it. Costing one frame of
             // prefetch beats guessing; the panel fills this in on the very next.
             commit_view_range: 0..0,
-            commit_stats: HashMap::new(),
-            virtual_diff_content: HashMap::new(),
-            stats_submitted: Vec::new(),
-            stats_epoch: Epoch::default(),
+            stats,
             stats_tx,
             stats_rx,
             commit_list_cfg,
@@ -5689,16 +5356,17 @@ impl GitkApp {
     /// (pinned by `commit_stats_agrees_with_the_panes_own_per_file_counts`).
     ///
     /// It also **cancels the redundant job**: a row whose numbers land here stops being
-    /// a `stats_targets` target, so the next `dispatch_commit_stats` submits a shorter
+    /// owed, so the next `dispatch_commit_stats` submits a shorter
     /// list and `submit_stats` — which replaces the stats tiers rather than adding to
     /// them — drops any still-queued stats job for it. Whichever of the two finishes
     /// first wins and the other is dequeued. A diff too large to cache never reaches
     /// here, so its row keeps its own stats job, which is the correct outcome and needs
     /// no special case.
     ///
-    /// Which diffs may hand their numbers over is `stats_harvestable` — real commits
-    /// only, and only under settings whose counts match the current ones (the outgoing
-    /// diff `stash_current_diff` brings here need not).
+    /// Which diffs may hand their numbers over is the ledger's to decide
+    /// (`StatsLedger::diff_built`) — real commits only, and only under settings whose
+    /// counts match the current ones (the outgoing diff `stash_current_diff` brings here
+    /// need not).
     ///
     /// A diff whose **textconv failed** is not kept at all, for the reason
     /// `worth_persisting` already refuses to store one: the delta shows its raw body,
@@ -5715,7 +5383,7 @@ impl GitkApp {
         // driven row's file count and stops, on the promise that the row's own diff
         // supplies the line counts — and a driven row is exactly the one whose driver
         // can fail. Returning above this left those cells blank for the session AND
-        // left `stats_targets` reading the row as still owed (its `LineStats` never
+        // left the stats ledger reading the row as still owed (its `LineStats` never
         // moving off `NotAsked`), so `dispatch_commit_stats` never reached its
         // band-warm phase while the row was on screen: the failure `LineStats::Withheld`
         // was introduced to fix for virtual rows, arriving for real commits by another
@@ -5774,13 +5442,10 @@ impl GitkApp {
     /// Take the commit-list column's numbers off a built diff, when this diff may speak
     /// for that row.
     ///
-    /// One function rather than the same three-part rule (harvestable? → sum → install)
-    /// written at both sites that know a diff: `cache_diff`, for the diff being
-    /// replaced, and `apply_loaded_diff`, for the one arriving. `stats_harvestable`'s
-    /// argument list has already grown once — the drivers fingerprint joined the
-    /// settings — and a site left behind by the next such change fails silently and
-    /// terminally, since an `answered()` entry is never re-asked and would disagree with
-    /// the sidebar for the session.
+    /// One function for both sites that know a diff: `cache_diff`, for the diff being
+    /// replaced, and `apply_loaded_diff`, for the one arriving. Whether the diff may
+    /// speak for its row is `StatsLedger::diff_built`'s rule; this only reads off the
+    /// key what the diff was built under.
     ///
     /// Deliberately does NOT refuse a `textconv_failed` diff, and both callers rely on
     /// running it before their own refusal: `run_stats_job` sends a driven row's file
@@ -5790,11 +5455,8 @@ impl GitkApp {
     /// the sidebar either way. (`warm_row`'s two drop sites are a different mechanism —
     /// a channel, not this map — and deliberately send different values.)
     fn harvest_stats(&mut self, key: &DiffCacheKey, data: &DiffData) {
-        if stats_harvestable(key, self.diff_settings, self.drivers_fingerprint())
-            && let Some(stats) = diff::built_stats(data)
-        {
-            install_stats_result(&mut self.commit_stats, key.oid, Some(stats));
-        }
+        self.stats
+            .diff_built(key.oid, built_under(key), diff::built_stats(data));
     }
 
     /// True when `key` still matches the current settings/theme for its oid — the rule
@@ -6002,7 +5664,7 @@ impl GitkApp {
         // warms it either. `run_stats_job` defers a costly row on the promise that its
         // own diff supplies the line counts, so those cells stayed blank for as long as
         // the row stayed selected, filling only once the reader navigated away. Worse,
-        // the deferral leaves `LineStats::NotAsked`, which `stats_targets` reads as
+        // the deferral leaves `LineStats::NotAsked`, which the stats ledger reads as
         // still owed — so `dispatch_commit_stats` never advanced past its visible-rows
         // phase while that row was on screen and the band around it was never warmed.
         // Rare while only `total_blob_bytes` could defer a row; ordinary once `driven`
@@ -6071,15 +5733,11 @@ impl GitkApp {
         // edit becomes visible to the stats column. Before the early return: an
         // unchanged key is exactly the "content did not move" case, and it must
         // still be recorded as seen.
-        let counts = (CommitKind::of(key.oid).is_virtual()
-            && counts_match(&key, self.diff_settings, self.drivers_fingerprint()))
-        .then(|| diff::built_stats(&data))
-        .flatten();
-        sync_virtual_stats(
-            &mut self.virtual_diff_content,
-            &mut self.commit_stats,
-            &key,
-            counts,
+        self.stats.pane_installed(
+            key.oid,
+            key.content,
+            built_under(&key),
+            diff::built_stats(&data),
         );
         // Same key ⇒ same content (real commits are oid+settings-keyed; the range row
         // carries an endpoint hash, the working-tree rows a diff hash), so keep the
@@ -6719,141 +6377,37 @@ impl GitkApp {
     /// run `prefetch_worker_count()`-wide, ahead of every speculative diff, and a slow
     /// row costs one worker.
     ///
-    /// Called every frame, so it compares before it builds: `stats_targets` is a hash
-    /// lookup per row in the range, while `row_scope` clones a pathspec per row and the
-    /// submission allocates a job queue. On a settled view the comparison matches and
-    /// none of the second group happens.
-    ///
-    /// On a MOVING view it does, every frame the visible row set changes — and that is
-    /// deliberate, not an oversight. The list changed because rows the user is now
-    /// looking at have no numbers yet, which is precisely when the pool should be
-    /// re-aimed; `submit_stats` replaces the tier, so the newly visible rows go to the
-    /// front instead of queueing behind the ones being scrolled away from. The cost is
-    /// ~18 hash lookups and as many empty-`Vec` clones, and the alternative — a
-    /// `view_moved_enough`-style hysteresis, as the diff prefetch has — buys that back by
-    /// delaying the numbers where the reader is, which is the one place this column is
-    /// supposed to be prompt.
-    ///
-    /// A cheaper *precondition* in front of the comparison is the thing not to reach for.
-    /// It has to know every way the target list can change — the view, the commit list,
-    /// the map, the config — and missing one strands the column blank for the session
-    /// with nothing logged. That failure has been shipped twice already by two different
-    /// routes (`stats_inflight` as a batch gate, and a `stats_submitted` left uncleared
-    /// across an invalidation), which is why the comparison against a freshly built list
-    /// is the gate: it cannot be stale, because it is recomputed from the state it gates
-    /// on.
+    /// Called every frame, so the ledger compares before anything is built: deciding
+    /// the targets is a hash lookup per row in the range, while `row_scope` clones a
+    /// pathspec per row and the submission allocates a job queue. On a settled view the
+    /// ledger answers `None` and none of the second group happens. Why that comparison
+    /// and nothing cheaper is the gate is `StatsLedger::dispatch`'s to say.
     fn dispatch_commit_stats(&mut self, ctx: &egui::Context) {
-        if !self.commit_list_cfg.any() {
+        let pane_loading = self.diff_load.as_ref().map(|load| load.oid);
+        let Some(Submission { oids, want, epoch }) = self.stats.dispatch(
+            &self.commits,
+            self.commit_view_range.clone(),
+            warm_band(&self.commit_view_range),
+            pane_loading,
+        ) else {
             return;
-        }
-        let want = if self.commit_list_cfg.line_count {
-            StatsWant::FilesAndLines
-        } else {
-            StatsWant::FilesOnly
         };
-        // A virtual row whose own diff is loading gets its numbers from that diff.
-        let supplied_by_pane = self
-            .diff_load
-            .as_ref()
-            .map(|load| load.oid)
-            .filter(|oid| CommitKind::of(*oid).is_virtual());
-        // Visible rows first, the band only once those are all known — the column fills
-        // where the user is looking before it warms where they might scroll.
-        let targets = {
-            let visible = stats_targets(
-                &self.commits,
-                self.commit_view_range.clone(),
-                &self.commit_stats,
-                want,
-                supplied_by_pane,
-            );
-            if visible.is_empty() {
-                stats_targets(
-                    &self.commits,
-                    warm_band(&self.commit_view_range),
-                    &self.commit_stats,
-                    want,
-                    supplied_by_pane,
-                )
-            } else {
-                visible
-            }
-        };
-        if targets == self.stats_submitted {
-            return; // nothing has changed since the pool was last handed this list
-        }
-        let epoch = self.stats_epoch.current();
-        let jobs: VecDeque<StatsJob> = targets
-            .iter()
-            .map(|&oid| StatsJob {
+        let jobs: VecDeque<StatsJob> = oids
+            .into_iter()
+            .map(|oid| StatsJob {
                 scope: self.row_scope(oid),
                 settings: self.diff_settings,
                 want,
                 epoch,
             })
             .collect();
-        self.stats_submitted = targets;
         self.ensure_prefetch_pool(ctx).submit_stats(jobs);
     }
 
-    /// Install finished stats. A result queued before an invalidation is dropped: the
-    /// question it answers has changed.
-    ///
-    /// The map write goes through `install_stats_result` rather than a bare insert so a
-    /// failure can never clobber a success — with per-row jobs each oid reports once,
-    /// but a re-dispatch after `handle_git_reload` retries a failed row can put two
-    /// results in flight for it.
+    /// Hand the ledger the stats results that landed since the last frame.
     fn drain_commit_stats(&mut self) {
         let landed: Vec<StatsResult> = self.stats_rx.try_iter().collect();
-        let want = if self.commit_list_cfg.line_count {
-            StatsWant::FilesAndLines
-        } else {
-            StatsWant::FilesOnly
-        };
-        drain_stats_results(
-            &mut self.commit_stats,
-            &mut self.stats_submitted,
-            &self.stats_epoch,
-            want,
-            landed,
-        );
-    }
-
-    /// Drop every cached stat, because the question they answer changed.
-    ///
-    /// Also clears what the pool still has queued, and the record of what was last
-    /// submitted — otherwise the next dispatch would compare against a stale list, find
-    /// it unchanged, and never re-queue. A row already being computed has its claim
-    /// released on its own and its result discarded by the epoch check — and that
-    /// discard clears `stats_submitted` again (`drain_stats_results`), because the
-    /// coordinator refused the row's fresh job as busy while the old one ran.
-    ///
-    /// The steps live in `invalidate_stats_state` so the regression test drives the real
-    /// thing rather than a copy.
-    fn invalidate_commit_stats(&mut self) {
-        invalidate_stats_state(
-            &mut self.commit_stats,
-            &mut self.stats_submitted,
-            &self.stats_epoch,
-        );
-        if let Some(pool) = &self.prefetch_pool {
-            pool.clear_stats();
-        }
-    }
-
-    /// Drop the cached stats iff the settings change that just landed is one the
-    /// counts depend on (`stats_relevant`). Both places `diff_settings` moves —
-    /// the toolbar mutating it in place, a config reload assigning it — owe this
-    /// comparison, and neither may guess at it: the toolbar's `+`/`-` buttons
-    /// change `context` on nearly every click, and blanking the column for that
-    /// would recompute a screenful of diffs for numbers that cannot have moved.
-    ///
-    /// The `before` capture stays at the call site, since only the caller knows
-    /// where its own snapshot has to be taken.
-    fn invalidate_stats_if_counts_changed(&mut self, before: DiffSettings) {
-        if stats_relevant(before) != stats_relevant(self.diff_settings) {
-            self.invalidate_commit_stats();
-        }
+        self.stats.landed(landed);
     }
 
     /// Spawn the background prefetch pool over the rows in (and a full window past)
@@ -7852,9 +7406,9 @@ impl GitkApp {
     /// which.
     ///
     /// It does NOT make blank unambiguous. A row whose stats FAILED is recorded
-    /// as `Some(oid) -> None` (`install_stats_result`, so the dispatcher stops
-    /// re-queueing it) and renders identically blank, and unlike the pending case
-    /// it stays that way until a `.git` write runs `retry_failed_stats`. Telling
+    /// in the ledger (so the dispatcher stops re-queueing it) and renders
+    /// identically blank, and unlike the pending case it stays that way until a
+    /// `.git` write retries it (`StatsLedger::git_reloaded`). Telling
     /// those two apart needs a third rendering, not a fourth reading of a blank
     /// cell; the zero case is separated here because it is the common one.
     fn draw_stats_cells(
@@ -7870,7 +7424,7 @@ impl GitkApp {
             return end_x;
         }
         let start_x = end_x - cells as f32 * (cell_w + STATS_CELL_GAP);
-        let stats = self.commit_stats.get(&oid).copied().flatten();
+        let stats = self.stats.cell(oid);
         let font = self.fonts.font_id(Role::CommitMeta);
         let mut x = start_x;
         let mut cell = |text: Option<String>, color: egui::Color32| {
@@ -8614,7 +8168,9 @@ impl GitkApp {
             self.diff_context_scroll = 0.0;
         }
         if self.diff_settings != before {
-            self.invalidate_stats_if_counts_changed(before);
+            if let Some(invalidated) = self.stats.settings_changed(self.diff_settings) {
+                invalidated.clear_queue(self.prefetch_pool.as_ref());
+            }
             // A wheel step is one of a burst, and every step but the last names a
             // width the reader is scrolling past — so the patch is rebuilt once the
             // wheel stops (see `DIFF_LOAD_DEBOUNCE`). The number in the cell reads
@@ -8995,15 +8551,10 @@ impl GitkApp {
             // dropped instead of landing back in the cache this just emptied.
             reaper::dispose_all(self.diff_cache.retain_keys(|_| false));
             // The commit-list column is the third cache holding the old driver's
-            // answers, and `CommitStats` records nothing about which driver produced
-            // them: `cache_diff` harvests a driven row's `+`/`-` off its diff, so
-            // every row the band reached under the broken command sits in
-            // `commit_stats` as `+0 -0`. `stats_targets` skips an entry that has
-            // already `answered()`, so nothing re-queues them and they disagree with
-            // the sidebar for the session. Bumping the epoch and clearing
-            // `stats_submitted` (which `invalidate_commit_stats` does) is what makes
-            // the next dispatch re-ask.
-            self.invalidate_commit_stats();
+            // answers (see `StatsLedger::drivers_changed`).
+            self.stats
+                .drivers_changed()
+                .clear_queue(self.prefetch_pool.as_ref());
             if let Some(pool) = &self.prefetch_pool {
                 pool.drivers_changed();
             }
@@ -9130,16 +8681,9 @@ impl GitkApp {
                 self.diff_content_stale = true;
                 self.load_selected_diff();
             }
-            // The virtual rows' content moved; every real commit's stats
-            // stay valid, so drop exactly those rather than the map. Asked
-            // through `CommitKind::of`, the single oid → kind mapping —
-            // never by comparing the sentinel oids here.
-            self.commit_stats
-                .retain(|oid, _| !CommitKind::of(*oid).is_virtual());
-            // Retry failed rows: a reload is exactly when a previously
-            // unreadable object may have become readable again. See
-            // `retry_failed_stats`.
-            retry_failed_stats(&mut self.commit_stats);
+            // The virtual rows' content moved and failed rows may now be
+            // readable: the column's half of a reload is the ledger's.
+            self.stats.git_reloaded();
             // Rebuild on a worker (the walk stalls the frame loop on a
             // long-loaded history); the result lands in drain_history_results,
             // which re-anchors the selection and refreshes the diff.
@@ -9287,26 +8831,18 @@ impl GitkApp {
                 if let Some(store) = store_of(&self.diff_deps.store) {
                     store.set_min_build(std::time::Duration::from_millis(cfg.cache.min_build_ms));
                 }
-                let before_settings = self.diff_settings;
                 let new_settings =
                     config_diff_settings(&cfg.diff, ToolbarDiffSettings::of(self.diff_settings));
                 let reload_diff = new_settings != self.diff_settings;
                 self.diff_settings = new_settings;
-                self.invalidate_stats_if_counts_changed(before_settings);
-                // Config owns the column's shape. Switching it off entirely:
-                // nothing will read the map again, so there is no reason to hold
-                // the memory, and a later re-enable should recompute against
-                // whatever the settings are then rather than serve entries built
-                // under these.
-                //
-                // Switching line_count ON needs nothing here: `stats_targets`
-                // asks whether a cached entry satisfies the current `StatsWant`,
-                // so the FilesOnly entries re-queue themselves and the file
-                // counts stay on screen while the line counts fill in.
-                let stats_off = !cfg.commit_list.any();
+                if let Some(invalidated) = self.stats.settings_changed(new_settings) {
+                    invalidated.clear_queue(self.prefetch_pool.as_ref());
+                }
+                // Config owns the column's shape; what switching it off or turning
+                // `line_count` on means for the numbers is `StatsLedger::configure`'s.
                 self.commit_list_cfg = cfg.commit_list;
-                if stats_off {
-                    self.invalidate_commit_stats();
+                if let Some(invalidated) = self.stats.configure(cfg.commit_list) {
+                    invalidated.clear_queue(self.prefetch_pool.as_ref());
                 }
                 // The file-list layout is render-only: it decides the order files are
                 // read in, in both the sidebar and the pane, but changes no diff data
@@ -10657,7 +10193,7 @@ fn main() -> eframe::Result {
 mod tests {
 
     use super::*;
-    use crate::diff::{DiffLine, LineStats, RowSpans, oid_staged, oid_uncommitted};
+    use crate::diff::{DiffLine, RowSpans, oid_uncommitted};
     use crate::diff_highlight::{file_fully_highlighted, pending_files, pick_file, requeue_file};
     use crate::history::load_commits;
     use crate::test_repo::{
@@ -12523,245 +12059,6 @@ mod tests {
         assert!(view_moved_enough(&(0..0), &(1..1)));
     }
 
-    /// Only what can change a COUNT invalidates cached stats. `context` cannot
-    /// — clearing on it would blank the whole column and recompute a screenful
-    /// of diffs every time the toolbar's +/- buttons are clicked.
-    #[test]
-    fn stats_relevant_ignores_presentation_only_settings() {
-        let base = ds();
-        assert_eq!(
-            stats_relevant(base),
-            stats_relevant(DiffSettings {
-                context: 12,
-                ..base
-            }),
-            "context changes no count"
-        );
-        assert_eq!(
-            stats_relevant(base),
-            stats_relevant(DiffSettings {
-                show_stats: true,
-                ..base
-            }),
-            "show_stats is presentation-only"
-        );
-        assert_ne!(
-            stats_relevant(base),
-            stats_relevant(DiffSettings {
-                ignore_ws: true,
-                ..base
-            })
-        );
-        assert_ne!(
-            stats_relevant(base),
-            stats_relevant(DiffSettings {
-                ignore_blank_lines: true,
-                ..base
-            })
-        );
-        assert_ne!(
-            stats_relevant(base),
-            stats_relevant(DiffSettings {
-                detect_renames: true,
-                ..base
-            })
-        );
-        assert_ne!(
-            stats_relevant(base),
-            stats_relevant(DiffSettings {
-                detect_copies: true,
-                ..base
-            })
-        );
-        assert_ne!(
-            stats_relevant(base),
-            stats_relevant(DiffSettings {
-                textconv: true,
-                ..base
-            }),
-            "a driven row's counts are its CONVERTED lines, so this changes them"
-        );
-    }
-
-    /// A failed commit is recorded as `None` and must NOT be asked again: the
-    /// dispatcher would re-queue it every frame, busy-looping against a broken
-    /// object.
-    #[test]
-    fn stats_targets_skips_known_and_failed_rows() {
-        let commits = vec![
-            ci(DiffSource::Commit(oid(1))),
-            ci(DiffSource::Commit(oid(2))),
-            ci(DiffSource::Commit(oid(3))),
-            ci(DiffSource::Commit(oid(4))),
-        ];
-        let mut known: HashMap<git2::Oid, Option<CommitStats>> = HashMap::new();
-        known.insert(
-            oid(2),
-            Some(CommitStats {
-                files: 1,
-                lines: LineStats::Counted(1, 0),
-            }),
-        );
-        known.insert(oid(3), None); // tried, failed
-
-        let got = stats_targets(&commits, 0..4, &known, StatsWant::FilesAndLines, None);
-        assert_eq!(got, vec![oid(1), oid(4)]);
-        // A failed row stays skipped for the cheaper want too.
-        assert_eq!(
-            stats_targets(&commits, 0..4, &known, StatsWant::FilesOnly, None),
-            vec![oid(1), oid(4)]
-        );
-    }
-
-    /// A `FilesOnly` entry carries `lines: None`, which is "not asked for", not
-    /// "nothing changed". It satisfies a `FilesOnly` want and must NOT satisfy a
-    /// `FilesAndLines` one, or turning `line_count` on would leave every cached
-    /// row with a permanently blank `+`/`-` pair — the reason this used to be
-    /// patched over by blanking the whole map from the config reload.
-    #[test]
-    fn stats_targets_requeues_a_files_only_row_when_lines_are_wanted() {
-        let commits = vec![
-            ci(DiffSource::Commit(oid(1))),
-            ci(DiffSource::Commit(oid(2))),
-        ];
-        let mut known: HashMap<git2::Oid, Option<CommitStats>> = HashMap::new();
-        known.insert(
-            oid(1),
-            Some(CommitStats {
-                files: 3,
-                lines: LineStats::NotAsked, // computed under StatsWant::FilesOnly
-            }),
-        );
-        known.insert(
-            oid(2),
-            Some(CommitStats {
-                files: 3,
-                lines: LineStats::Counted(7, 2),
-            }),
-        );
-
-        assert_eq!(
-            stats_targets(&commits, 0..2, &known, StatsWant::FilesAndLines, None),
-            vec![oid(1)],
-            "the FilesOnly entry has no lines to show, so it must be recomputed"
-        );
-        assert!(
-            stats_targets(&commits, 0..2, &known, StatsWant::FilesOnly, None).is_empty(),
-            "and it fully answers a FilesOnly want — as does the richer entry"
-        );
-    }
-
-    /// `stats_targets` answers for whatever range it is handed and clamps to the
-    /// list; the two-phase dispatch (visible rows, then `warm_band`) is what turns
-    /// that into "visible first". Pinning the clamp here keeps a band that runs past
-    /// the end of a short list from panicking.
-    /// A virtual row whose own diff the pane is loading is not a target: the install
-    /// hands the column its numbers, and a stats job would build a second full worktree
-    /// diff to say the same thing.
-    #[test]
-    fn stats_targets_leaves_a_row_the_pane_is_loading_to_the_pane() {
-        let commits = vec![ci(DiffSource::Uncommitted), ci(DiffSource::Commit(oid(1)))];
-        let known = HashMap::new();
-        assert_eq!(
-            stats_targets(
-                &commits,
-                0..2,
-                &known,
-                StatsWant::FilesAndLines,
-                Some(oid_uncommitted())
-            ),
-            vec![oid(1)]
-        );
-        assert_eq!(
-            stats_targets(&commits, 0..2, &known, StatsWant::FilesAndLines, None),
-            vec![oid_uncommitted(), oid(1)]
-        );
-    }
-
-    #[test]
-    fn stats_targets_is_limited_to_the_range_it_is_given() {
-        let commits = vec![
-            ci(DiffSource::Commit(oid(1))),
-            ci(DiffSource::Commit(oid(2))),
-            ci(DiffSource::Commit(oid(3))),
-            ci(DiffSource::Commit(oid(4))),
-        ];
-        let known = HashMap::new();
-        assert_eq!(
-            stats_targets(&commits, 1..3, &known, StatsWant::FilesAndLines, None),
-            vec![oid(2), oid(3)]
-        );
-        // A range past the end must clamp, not panic.
-        assert_eq!(
-            stats_targets(&commits, 3..99, &known, StatsWant::FilesAndLines, None),
-            vec![oid(4)]
-        );
-    }
-
-    /// The two-phase rule the dispatcher implements: while any visible row is
-    /// unknown the batch is visible-only, and the band is asked for only once they
-    /// are all known. A single batch spanning both would leave the on-screen numbers
-    /// blank while the one-batch-at-a-time worker ground through rows nobody can see.
-    #[test]
-    fn stats_two_phase_prefers_visible_rows_over_the_band() {
-        let commits: Vec<CommitInfo> = (0..40).map(|n| ci(DiffSource::Commit(oid(n)))).collect();
-        let view = 20..25;
-        let want = StatsWant::FilesAndLines;
-        let mut known: HashMap<git2::Oid, Option<CommitStats>> = HashMap::new();
-
-        // Phase 1: nothing known ⇒ exactly the visible rows.
-        assert_eq!(
-            stats_targets(&commits, view.clone(), &known, want, None),
-            (20..25).map(oid).collect::<Vec<_>>(),
-            "visible rows only while any is unknown"
-        );
-
-        // Once every visible row is known, phase 1 comes back empty and the band is
-        // what remains to warm.
-        for n in 20..25 {
-            known.insert(
-                oid(n),
-                Some(CommitStats {
-                    files: 1,
-                    lines: LineStats::Counted(1, 1),
-                }),
-            );
-        }
-        assert_eq!(
-            stats_targets(&commits, view.clone(), &known, want, None),
-            [] as [git2::Oid; 0]
-        );
-        let band = stats_targets(&commits, warm_band(&view), &known, want, None);
-        assert_eq!(band.len(), 10, "band is 15 rows less the 5 already known");
-        assert!(band.contains(&oid(15)), "one window above");
-        assert!(band.contains(&oid(29)), "one window below");
-    }
-
-    /// A `--reflog` view shows the same oid at several visible indices
-    /// (reset-and-back, amends). `stats_targets` must yield exactly one
-    /// target per distinct oid, in first-appearance order — not one per row —
-    /// because a duplicated target would put N jobs for one commit in the pool's
-    /// queue, where all but one are a wasted dequeue at best —
-    /// and because the returned list is what `dispatch_commit_stats` compares
-    /// against `stats_submitted`, so a list varying with row *positions* rather
-    /// than content would resubmit on every scroll.
-    #[test]
-    fn stats_targets_dedupes_reflog_repeated_oids() {
-        // reset-and-back: oid(1) shows up again a couple of entries later.
-        let commits = vec![
-            ci(DiffSource::Commit(oid(1))),
-            ci(DiffSource::Commit(oid(2))),
-            ci(DiffSource::Commit(oid(1))),
-            ci(DiffSource::Commit(oid(3))),
-            ci(DiffSource::Commit(oid(1))),
-        ];
-        let known = HashMap::new();
-        assert_eq!(
-            stats_targets(&commits, 0..5, &known, StatsWant::FilesAndLines, None),
-            vec![oid(1), oid(2), oid(3)]
-        );
-    }
-
     /// The commit list's right-hand fields line up only because every row asks
     /// one `MetaCols` for its x positions. That arithmetic is pure — three widths
     /// and three gap constants — so it is pinned here rather than left to the eye
@@ -12858,440 +12155,6 @@ mod tests {
             stats_cell_count(config::CommitListSection::default()),
             3,
             "the default shows all three"
-        );
-    }
-
-    /// Invalidating while rows are in flight must clear the submitted list too.
-    ///
-    /// The old hazard was an unreleased CLAIM: the in-flight set doubled as the "a batch
-    /// is running" gate, so results discarded by the epoch check left claims nothing
-    /// could free, and the column died silently for the session. Pool-side RAII claims
-    /// made that unrepresentable. What replaces it is subtler and just as fatal:
-    /// `dispatch_commit_stats` submits only when the target list differs from
-    /// `stats_submitted`, so leaving that list behind makes the next dispatch compare an
-    /// unchanged list against a freshly cleared map and never re-queue — the same
-    /// silently-stuck column, reached a different way.
-    ///
-    /// Driven through the production function, so deleting its `submitted.clear()` turns
-    /// this red.
-    #[test]
-    fn invalidating_mid_flight_lets_the_dispatcher_requeue() {
-        let mut submitted: Vec<git2::Oid> = Vec::new();
-        let mut known: HashMap<git2::Oid, Option<CommitStats>> = HashMap::new();
-        let epoch = Epoch::default();
-        let batch = vec![oid(1), oid(2), oid(3)];
-
-        // Dispatch: the pool is handed this list under the current epoch.
-        let dispatched_epoch = epoch.current();
-        submitted.clone_from(&batch);
-
-        invalidate_stats_state(&mut known, &mut submitted, &epoch);
-
-        // The in-flight results land and are stale — the same `is_current` gate
-        // `drain_commit_stats` applies, over the same `Epoch`.
-        for o in &batch {
-            if !epoch.is_current(dispatched_epoch) {
-                continue;
-            }
-            known.insert(*o, None);
-        }
-
-        assert!(
-            known.is_empty(),
-            "stale results must not land in the freshly cleared map"
-        );
-        assert_ne!(
-            submitted, batch,
-            "the submitted list must not survive an invalidation, or the next dispatch \
-             finds it unchanged and never re-queues"
-        );
-    }
-
-    /// A `None` landing for an oid that already holds `Some(_)` must not clobber it.
-    ///
-    /// Pins `install_stats_result`'s guard, which is defence rather than a path the
-    /// current queueing reaches: with per-row jobs and a claim per oid, each row reports
-    /// once. The cost of being wrong is a number silently replaced by a blank, so the
-    /// guard stays and this holds it in place.
-    #[test]
-    fn a_none_result_does_not_clobber_an_already_succeeded_row() {
-        let stats = CommitStats {
-            files: 2,
-            lines: LineStats::Counted(3, 1),
-        };
-        let mut known: HashMap<git2::Oid, Option<CommitStats>> = HashMap::new();
-        known.insert(oid(1), Some(stats));
-
-        install_stats_result(&mut known, oid(1), None);
-
-        assert_eq!(
-            known.get(&oid(1)),
-            Some(&Some(stats)),
-            "a failure must not overwrite an already-succeeded row"
-        );
-    }
-
-    /// A `FilesOnly` answer landing on a row whose numbers are already in must not
-    /// take them back out — and unlike the `None` guard above, this one IS reachable.
-    ///
-    /// `run_stats_job`'s costly/driven branch sends the file count and stops, on the
-    /// premise that the row's own diff supplies the line counts instead; `cache_diff`
-    /// harvests them the moment that diff lands, which can be while the stats job is
-    /// still running. The downgrade is terminal, not merely a lost frame: that branch
-    /// puts the oid in the coordinator's `measured`, so `SubmitStats` filters the row
-    /// out of every later submission, while `stats_targets` reads `NotAsked` under a
-    /// `FilesAndLines` want as still owed and re-lists it every frame — a cell blank
-    /// for the session, and `dispatch_commit_stats` never reaching its band-warm phase
-    /// while the row is on screen.
-    #[test]
-    fn a_files_only_answer_does_not_take_back_line_counts_already_harvested() {
-        let counted = CommitStats {
-            files: 2,
-            lines: LineStats::Counted(3, 1),
-        };
-        let mut known: HashMap<git2::Oid, Option<CommitStats>> = HashMap::new();
-        known.insert(oid(1), Some(counted));
-
-        install_stats_result(
-            &mut known,
-            oid(1),
-            Some(CommitStats {
-                files: 2,
-                lines: LineStats::NotAsked,
-            }),
-        );
-        assert_eq!(
-            known.get(&oid(1)),
-            Some(&Some(counted)),
-            "the deferral's file count must not replace numbers the diff already gave"
-        );
-
-        // `Withheld` is an ANSWER — the job saying it has none to give — so it installs
-        // where there are no counts, and a later `Counted` replaces it. But it never
-        // takes counts back: a driven virtual row's stats job withholds, and the pane's
-        // install of that row harvests the real numbers — a job still running then would
-        // otherwise blank what the sidebar shows.
-        let withheld = CommitStats {
-            files: 2,
-            lines: LineStats::Withheld,
-        };
-        install_stats_result(&mut known, oid(1), Some(withheld));
-        assert_eq!(
-            known.get(&oid(1)),
-            Some(&Some(counted)),
-            "a withheld answer must not replace real counts"
-        );
-        let mut asked: HashMap<git2::Oid, Option<CommitStats>> = HashMap::new();
-        install_stats_result(&mut asked, oid(1), Some(withheld));
-        assert_eq!(asked.get(&oid(1)), Some(&Some(withheld)));
-        install_stats_result(&mut asked, oid(1), Some(counted));
-        assert_eq!(asked.get(&oid(1)), Some(&Some(counted)));
-
-        // And a row that has said nothing yet takes the file count, which is the
-        // whole point of sending it early.
-        let mut fresh: HashMap<git2::Oid, Option<CommitStats>> = HashMap::new();
-        let files_only = CommitStats {
-            files: 7,
-            lines: LineStats::NotAsked,
-        };
-        install_stats_result(&mut fresh, oid(2), Some(files_only));
-        assert_eq!(fresh.get(&oid(2)), Some(&Some(files_only)));
-    }
-
-    /// `cache_diff` harvests the column off a built diff, and the settings half of that
-    /// decision is not defensive — it is the only thing standing between the toolbar's
-    /// rename/whitespace toggles and a permanently wrong number.
-    ///
-    /// The sequence: the toggle runs `invalidate_stats_if_counts_changed` (clearing the
-    /// map), then `load_selected_diff`, whose `stash_current_diff` calls `cache_diff`
-    /// with the OUTGOING diff — built under the settings just toggled away from. Without
-    /// the check that pre-toggle count lands in the freshly cleared map, `stats_targets`
-    /// reads it as known, and the column disagrees with the pane beside it for good.
-    #[test]
-    fn a_diff_built_under_other_count_settings_may_not_feed_the_column() {
-        let k = |o: git2::Oid, settings| DiffCacheKey {
-            oid: o,
-            settings,
-            theme: highlight::EmbeddedThemeName::CatppuccinMocha,
-            enabled: true,
-            content: 0,
-            drivers: 7,
-            languages: 0,
-        };
-        let now = ds();
-        assert!(
-            stats_harvestable(&k(oid(1), now), now, 7),
-            "the ordinary path: same settings, same drivers, real commit"
-        );
-        // Not a count setting: a hidden deletion keeps its counts, so a diff built
-        // under the other `hide_deleted` still answers the column correctly.
-        assert!(
-            stats_harvestable(
-                &k(
-                    oid(1),
-                    DiffSettings {
-                        hide_deleted: !now.hide_deleted,
-                        ..now
-                    }
-                ),
-                now,
-                7
-            ),
-            "hide_deleted moves no count"
-        );
-        // The drivers travel the same route as the settings — `apply_driver_change`
-        // clears the map and reloads, and `stash_current_diff` hands the outgoing diff
-        // to `cache_diff` — and a driven file's counts move with the command, so a diff
-        // built under the edited-away driver may not repopulate the column either.
-        assert!(
-            !stats_harvestable(&k(oid(1), now), now, 8),
-            "a diff built under other textconv drivers counts differently"
-        );
-        // `context` reshapes the patch but cannot move a COUNT, so widening it must not
-        // cost the column an otherwise free harvest.
-        assert!(
-            stats_harvestable(&k(oid(1), DiffSettings { context: 9, ..now }), now, 7),
-            "context is not a count-relevant setting"
-        );
-        for (what, stale) in [
-            (
-                "detect_renames",
-                DiffSettings {
-                    detect_renames: !now.detect_renames,
-                    ..now
-                },
-            ),
-            (
-                "detect_copies",
-                DiffSettings {
-                    detect_copies: !now.detect_copies,
-                    ..now
-                },
-            ),
-            (
-                "textconv",
-                DiffSettings {
-                    textconv: !now.textconv,
-                    ..now
-                },
-            ),
-            (
-                "ignore_ws",
-                DiffSettings {
-                    ignore_ws: !now.ignore_ws,
-                    ..now
-                },
-            ),
-            (
-                "ignore_blank_lines",
-                DiffSettings {
-                    ignore_blank_lines: !now.ignore_blank_lines,
-                    ..now
-                },
-            ),
-        ] {
-            assert!(
-                !stats_harvestable(&k(oid(1), stale), now, 7),
-                "a diff built under a different {what} counts differently than the \
-                 column now does"
-            );
-        }
-        // Virtual rows never harvest here — this runs for the diff being REPLACED,
-        // which may predate an edit. Theirs come in `sync_virtual_stats`, where the
-        // installed content is recorded.
-        assert!(!stats_harvestable(&k(oid_uncommitted(), now), now, 7));
-        assert!(!stats_harvestable(&k(oid_staged(), now), now, 7));
-    }
-
-    /// The uncommitted row's numbers come off the diff the pane installs, in the same
-    /// step that records its content — so they are always that content's, a moved
-    /// content's old numbers are gone before the new ones land, and a reload that found
-    /// the same content still answers a row nothing else will count.
-    #[test]
-    fn installing_a_virtual_rows_diff_answers_its_stats_cell() {
-        let k = |content: u64| DiffCacheKey {
-            oid: oid_uncommitted(),
-            settings: ds(),
-            theme: highlight::EmbeddedThemeName::CatppuccinMocha,
-            enabled: true,
-            content,
-            drivers: 0,
-            languages: 0,
-        };
-        let st = |files| CommitStats {
-            files,
-            lines: LineStats::Counted(files, 0),
-        };
-        let mut seen: HashMap<git2::Oid, u64> = HashMap::new();
-        let mut known: HashMap<git2::Oid, Option<CommitStats>> = HashMap::new();
-
-        sync_virtual_stats(&mut seen, &mut known, &k(1), Some(st(2)));
-        assert_eq!(known.get(&oid_uncommitted()), Some(&Some(st(2))));
-
-        // Moved content: the new numbers, not the old ones.
-        sync_virtual_stats(&mut seen, &mut known, &k(2), Some(st(5)));
-        assert_eq!(known.get(&oid_uncommitted()), Some(&Some(st(5))));
-
-        // Same content, after something cleared the map (a `.git` reload does).
-        known.clear();
-        sync_virtual_stats(&mut seen, &mut known, &k(2), Some(st(5)));
-        assert_eq!(known.get(&oid_uncommitted()), Some(&Some(st(5))));
-
-        // Built under settings the column does not count under: no numbers, and
-        // moved content still evicts the old ones.
-        sync_virtual_stats(&mut seen, &mut known, &k(3), None);
-        assert_eq!(known.get(&oid_uncommitted()), None);
-    }
-
-    /// A worktree-only edit never touches `.git`, so the watcher's debounced
-    /// reload — the only other thing that evicts the virtual rows' stats — never
-    /// fires. The diff PANE stays correct regardless (a virtual key carries a
-    /// content hash, so it re-keys and recomputes), and without this the column
-    /// would sit beside it showing the pre-edit numbers: exactly the
-    /// column-vs-pane disagreement the feature exists to make impossible.
-    #[test]
-    fn a_worktree_edit_drops_the_edited_virtual_rows_stats() {
-        let k = |o: git2::Oid, content: u64| DiffCacheKey {
-            oid: o,
-            settings: ds(),
-            theme: highlight::EmbeddedThemeName::CatppuccinMocha,
-            enabled: true,
-            content,
-            drivers: 0,
-            languages: 0,
-        };
-        let st = |files| {
-            Some(CommitStats {
-                files,
-                lines: LineStats::Counted(1, 0),
-            })
-        };
-        let mut seen: HashMap<git2::Oid, u64> = HashMap::new();
-        let mut known: HashMap<git2::Oid, Option<CommitStats>> = HashMap::new();
-        known.insert(oid_uncommitted(), st(1));
-        known.insert(oid_staged(), st(2));
-        known.insert(oid(9), st(3));
-
-        // First sighting of each virtual diff: recorded, nothing evicted.
-        sync_virtual_stats(&mut seen, &mut known, &k(oid_uncommitted(), 10), None);
-        sync_virtual_stats(&mut seen, &mut known, &k(oid_staged(), 20), None);
-        assert_eq!(known.len(), 3, "a first sighting is not a change");
-
-        // The same content again — re-selecting the row, a debounced refresh,
-        // an apply that changed nothing. Must not evict, or the column would
-        // blank and recompute on every visit to a virtual row.
-        sync_virtual_stats(&mut seen, &mut known, &k(oid_uncommitted(), 10), None);
-        assert_eq!(
-            known.len(),
-            3,
-            "recomputing identical content is not a change"
-        );
-
-        // A real commit's diff is immutable; it can never invalidate anything.
-        sync_virtual_stats(&mut seen, &mut known, &k(oid(9), 99), None);
-        assert!(
-            known.contains_key(&oid(9)),
-            "a real commit is never evicted"
-        );
-
-        // The edit: same diff, new content hash.
-        sync_virtual_stats(&mut seen, &mut known, &k(oid_uncommitted(), 11), None);
-        assert!(
-            !known.contains_key(&oid_uncommitted()),
-            "the edited row must be recomputed, not left showing pre-edit numbers"
-        );
-        assert!(
-            known.contains_key(&oid_staged()),
-            "the other virtual row did not change"
-        );
-        assert!(
-            known.contains_key(&oid(9)),
-            "and neither did any real commit"
-        );
-
-        // Widening the toolbar's context re-hashes the SAME working tree (more
-        // context lines in the diff text), so this eviction is pure waste — and
-        // it is still the right answer, because the case below is the same
-        // install seen from here and absorbing it is permanent.
-        let wider = DiffCacheKey {
-            settings: DiffSettings { context: 9, ..ds() },
-            ..k(oid_staged(), 21)
-        };
-        sync_virtual_stats(&mut seen, &mut known, &wider, None);
-        assert!(
-            !known.contains_key(&oid_staged()),
-            "a moved hash always recomputes — settings changed or not"
-        );
-
-        // The interleaving that makes a settings guard unsafe: the user edits
-        // the file, THEN clicks the toolbar's context `+`. That click is the
-        // re-diff trigger, so one install carries both a new hash and new
-        // settings, and it is indistinguishable from the pure re-layout above.
-        // Absorbing it would leave the row permanently wrong: the post-edit
-        // hash is recorded either way, so no later install could detect it.
-        known.insert(oid_uncommitted(), st(1));
-        let edited_and_widened = DiffCacheKey {
-            settings: DiffSettings { context: 9, ..ds() },
-            ..k(oid_uncommitted(), 12)
-        };
-        sync_virtual_stats(&mut seen, &mut known, &edited_and_widened, None);
-        assert!(
-            !known.contains_key(&oid_uncommitted()),
-            "an edit arriving with a settings change must not be absorbed"
-        );
-
-        // Same for a re-theme, which doesn't even reshape the diff.
-        known.insert(oid_staged(), st(2));
-        let retimed = DiffCacheKey {
-            theme: highlight::EmbeddedThemeName::CatppuccinLatte,
-            settings: DiffSettings { context: 9, ..ds() },
-            ..k(oid_staged(), 22)
-        };
-        sync_virtual_stats(&mut seen, &mut known, &retimed, None);
-        assert!(
-            !known.contains_key(&oid_staged()),
-            "a re-theme must not mask a working-tree change"
-        );
-
-        // The only thing that holds an eviction back is an unmoved hash — so
-        // the last install of each row, repeated, still changes nothing.
-        known.insert(oid_uncommitted(), st(1));
-        known.insert(oid_staged(), st(2));
-        sync_virtual_stats(&mut seen, &mut known, &edited_and_widened, None);
-        sync_virtual_stats(&mut seen, &mut known, &retimed, None);
-        assert_eq!(
-            known.len(),
-            3,
-            "a repeat of the same content is not a change"
-        );
-    }
-
-    /// `handle_git_reload` retries failed stats rows through this, because a
-    /// `.git` write (an NFS blip clearing, a `git worktree` shuffle finishing,
-    /// a moved repo path coming back) is precisely when a previously
-    /// unreadable object may have become readable again. A succeeded row must
-    /// survive untouched — this is a retry, not a second `invalidate_commit_stats`.
-    #[test]
-    fn retry_failed_stats_drops_only_the_failures() {
-        let mut known: HashMap<git2::Oid, Option<CommitStats>> = HashMap::new();
-        known.insert(
-            oid(1),
-            Some(CommitStats {
-                files: 1,
-                lines: LineStats::Counted(2, 0),
-            }),
-        );
-        known.insert(oid(2), None); // previously failed
-
-        retry_failed_stats(&mut known);
-
-        assert!(
-            known.contains_key(&oid(1)),
-            "a succeeded row must survive a reload"
-        );
-        assert!(
-            !known.contains_key(&oid(2)),
-            "a failed row must be retried after a reload"
         );
     }
 
@@ -14684,116 +13547,6 @@ mod tests {
             !settled_after_install(false, false),
             "a pass already running keeps the band shut"
         );
-    }
-
-    /// A stats result dropped as stale (its job outlived an invalidation) must make the
-    /// next dispatch re-submit: while that job ran, the coordinator refused the row's
-    /// fresh job as busy, and an unchanged target list would never offer it again.
-    #[test]
-    fn a_stale_stats_result_forces_the_next_dispatch_to_resubmit() {
-        let epoch = Epoch::default();
-        let stale = epoch.current();
-        epoch.bump();
-        let mut known = HashMap::new();
-        let mut submitted = vec![oid(1)];
-        drain_stats_results(
-            &mut known,
-            &mut submitted,
-            &epoch,
-            StatsWant::FilesOnly,
-            [StatsResult {
-                epoch: stale,
-                oid: oid(1),
-                stats: None,
-            }],
-        );
-        assert!(known.is_empty(), "a stale result installs nothing");
-        assert!(submitted.is_empty(), "and the next dispatch submits again");
-        let mut submitted = vec![oid(1)];
-        drain_stats_results(
-            &mut known,
-            &mut submitted,
-            &epoch,
-            StatsWant::FilesOnly,
-            [StatsResult {
-                epoch: epoch.current(),
-                oid: oid(1),
-                stats: None,
-            }],
-        );
-        assert_eq!(
-            submitted,
-            vec![oid(1)],
-            "a current result leaves the gate alone"
-        );
-    }
-
-    /// A result that answers less than the column now asks for leaves its row owed —
-    /// and must make the next dispatch re-submit. The case: `line_count` switched on
-    /// while a `FilesOnly` job ran for the only owed row. The `FilesAndLines` job submitted
-    /// meanwhile was refused (the oid was busy), the `FilesOnly` answer then landed in the
-    /// current epoch, and with targets == submitted nothing ever offered the row again.
-    #[test]
-    fn a_result_that_leaves_its_row_owed_forces_a_resubmit() {
-        let epoch = Epoch::default();
-        let files_only = CommitStats {
-            files: 2,
-            lines: LineStats::NotAsked,
-        };
-        let counted = CommitStats {
-            files: 2,
-            lines: LineStats::Counted(3, 1),
-        };
-        let mut known = HashMap::new();
-        let mut submitted = vec![oid(1)];
-        drain_stats_results(
-            &mut known,
-            &mut submitted,
-            &epoch,
-            StatsWant::FilesAndLines,
-            [StatsResult {
-                epoch: epoch.current(),
-                oid: oid(1),
-                stats: Some(files_only),
-            }],
-        );
-        assert!(known.contains_key(&oid(1)), "the file count still installs");
-        assert!(
-            submitted.is_empty(),
-            "but the row is still owed, so offer it again"
-        );
-        let mut submitted = vec![oid(2)];
-        drain_stats_results(
-            &mut known,
-            &mut submitted,
-            &epoch,
-            StatsWant::FilesAndLines,
-            [StatsResult {
-                epoch: epoch.current(),
-                oid: oid(2),
-                stats: Some(counted),
-            }],
-        );
-        assert_eq!(
-            submitted,
-            vec![oid(2)],
-            "an answer that satisfies leaves the gate alone"
-        );
-        // A failure over a standing FilesOnly entry leaves the row owed, but must NOT
-        // re-open the gate: the retry would fail the same way, every frame.
-        let mut submitted = vec![oid(1)];
-        drain_stats_results(
-            &mut known,
-            &mut submitted,
-            &epoch,
-            StatsWant::FilesAndLines,
-            [StatsResult {
-                epoch: epoch.current(),
-                oid: oid(1),
-                stats: None,
-            }],
-        );
-        assert_eq!(submitted, vec![oid(1)], "a failure does not loop");
     }
 
     /// A diff's span fields follow a reload; what it was BUILT under does not. The

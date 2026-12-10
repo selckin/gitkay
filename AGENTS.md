@@ -428,6 +428,10 @@ sees it),
 unbounded channel to one long-lived thread that drops it, spawned on first use and never
 joined — process exit frees everything, and waiting would slow shutdown; a failed spawn or
 a thread that is gone means dropping inline, never a panic),
+`src/stats_ledger.rs` (`StatsLedger`, the commit-list column's numbers: which commits are
+answered and which are owed, the submitted list, the epoch, the virtual rows' content
+hashes, and every rule about when an answer stands. Pure — no egui, no pool: events go in,
+a `Submission` or an `Invalidated` comes out; see **Commit-list stats column**),
 `src/diffstat.rs` (the `--stat` block above a patch, formatted from the counts the
 build already has — a port of libgit2's own formatter, which exists so `Diff::stats`
 (a whole second pass over every blob, 38% of a build) never runs; see **Diffstat
@@ -1329,9 +1333,16 @@ sorted drivers keep the same rows with the same rewritten parents.
   never disagree with the sidebar and a new pipeline stage reaches both by
   construction. Computed on the **shared work
   pool** (`src/prefetch.rs`) as one
-  `Job::Stats` per row, and cached in
-  an oid-keyed map that survives history rebuilds because a real commit's diff is
-  immutable.
+  `Job::Stats` per row, and recorded in the **stats ledger** (`src/stats_ledger.rs`,
+  `StatsLedger`) — an oid-keyed map that survives history rebuilds because a real
+  commit's diff is immutable. **The ledger is the only writer of the column's numbers**:
+  a dispatch, a landed job, a harvest, a pane install, a settings, driver or config
+  change and a `.git` reload are each an event on it, and what it decides comes back as
+  a value the app carries out — a `Submission` to turn into jobs, a `#[must_use]`
+  `Invalidated` that empties the pool's stats queue. Every rule below was once a free
+  function handed `GitkApp`'s fields, and the column went blank for the session through
+  writers that reached the map without the rule; owning the state is what makes that
+  write impossible rather than remembered.
   They ride in the pool's **top tier**, ahead of every speculative diff: a blank cell is
   visible, a cold cache entry is not. This replaced a dedicated single-threaded
   `gitkay-stats` worker that took one batch at a time — a screenful went through one
@@ -1346,15 +1357,15 @@ sorted drivers keep the same rows with the same rewritten parents.
   that claim now (`busy_stats`), releasing it when the worker reports, and every job
   reports exactly once — a panicking one included — so neither the hazard nor its
   remedy exists. **Do not reintroduce a dispatch gate**: what stops
-  per-frame resubmission is comparing the target list against `stats_submitted`, which
-  is why `invalidate_commit_stats` must clear that list — leave it and the next dispatch
+  per-frame resubmission is comparing the target list against the ledger's last
+  submission, which is why an invalidation must clear that list — leave it and the next dispatch
   finds it unchanged against a cleared map and never re-queues, the same silently-stuck
   column by a different route. **A stats result dropped as stale clears it too**
-  (`drain_stats_results`): a job still running across an invalidation keeps its oid in
+  (`StatsLedger::landed`): a job still running across an invalidation keeps its oid in
   `busy_stats`, so the coordinator refuses the row's fresh job, and once the stale result
   is dropped an unchanged target list would never offer the row again until the view
   moved. **So does a current result that leaves its row still owed** (`stats_satisfy`,
-  shared with `stats_targets`): switching `line_count` on while a FilesOnly job runs for
+  shared with the ledger's `targets`): switching `line_count` on while a FilesOnly job runs for
   the only owed row had its FilesAndLines job refused as busy, and the FilesOnly answer
   then landed in the current epoch with the target list unchanged. A costly row's
   deliberate FilesOnly answer costs one extra submission, which `measured` refuses. It
@@ -1374,8 +1385,8 @@ sorted drivers keep the same rows with the same rewritten parents.
   hysteresis, as the diff prefetch has, would buy the ~18 hash lookups and empty-`Vec`
   clones back by delaying the numbers where the reader is — the one place this column is
   supposed to be prompt. On a settled view the comparison matches and none of it runs.
-  `dispatch_commit_stats` stays **two-phase**: `stats_targets` for the visible rows, and
-  for `warm_band` — the same band the diff prefetch warms — only once those are all
+  `StatsLedger::dispatch` stays **two-phase**: the visible rows first, and
+  `warm_band` — the same band the diff prefetch warms — only once those are all
   known, so the column fills where the user is looking before warming where they might
   scroll. Stats **are** derived from a built `DiffData` — `diff::stats_from_data`, called by
   `cache_diff` on every real commit it caches, which is what stops the same blobs being
@@ -1395,7 +1406,7 @@ sorted drivers keep the same rows with the same rewritten parents.
   change and a mode-only change, under both `detect_renames` settings. **An earlier
   version of this file claimed the two counts differ and refused the derivation on that
   basis. It was wrong, and that test was already in the tree disproving it.**
-  **That send bypasses `stats_harvestable`, so the epoch has to carry the same rule**:
+  **That send bypasses `StatsLedger::diff_built`'s gate, so the epoch has to carry the same rule**:
   a warm job is stamped with `Coordinator::band_stats_epoch`, the `stats_epoch` as it
   stood when the BAND was submitted, not the live one. The two must come from the same
   moment because the counts are summed off a diff built under the band's own
@@ -1414,24 +1425,28 @@ sorted drivers keep the same rows with the same rewritten parents.
   `textconv` (a `DiffSettings` field) its only invalidator — so recording that row's
   cost would also re-pin it to the heavy lane just after `note_settings` cleared the
   map to prevent exactly that.
-  Harvested only when the diff's `stats_relevant` settings match the CURRENT ones, and
-  that guard is load-bearing rather than defensive: `stash_current_diff` reaches
-  `cache_diff` with the **outgoing** diff, and the toolbar's rename/whitespace toggles
-  run `invalidate_stats_if_counts_changed` and *then* `load_selected_diff` — so without
-  it the just-cleared map is immediately repopulated for that one oid with the pre-toggle
-  numbers, `stats_targets` reads it as known, and the column disagrees with the pane
-  beside it permanently.
-  Harvesting there also cancels the redundant job: a row whose numbers land stops being a
-  `stats_targets` target, so the next dispatch submits a shorter list and `submit_stats` —
+  Harvested (`StatsLedger::diff_built`) only when the diff's `stats_relevant` settings
+  and drivers match the ones the ledger counts under, and that guard is load-bearing
+  rather than defensive: `stash_current_diff` reaches `cache_diff` with the **outgoing**
+  diff, built under the settings a toolbar toggle (or the drivers an edit) just moved
+  away from — so without it the just-cleared ledger is repopulated for that one oid with
+  the pre-toggle numbers, read as answered, and the column disagrees with the pane beside
+  it permanently. The ledger compares against the settings it was last told
+  (`settings_changed`) and reads the drivers off the app's one shared cell
+  (`GitkApp::diff_drivers`, never a copy), so **the order of the toggle and the harvest
+  does not matter**: told first, the ledger refuses the outgoing numbers; told after, it
+  clears them (`a_toggle_told_before_or_after_the_outgoing_harvest_leaves_the_same_ledger`).
+  Harvesting there also cancels the redundant job: a row whose numbers land stops being
+  **owed**, so the next dispatch submits a shorter list and `submit_stats` —
   which replaces the stats tiers rather than adding to them — drops any still-queued stats
   job for it. Whichever finishes first wins; the other is dequeued.
   **A job the harvest beat must not take the numbers back out**, which is
-  `install_stats_result`'s second rule: a result whose `LineStats` has not `answered()`
+  the ledger's install rule: a result whose `LineStats` has not `answered()`
   never replaces one that has. The deferral in `run_stats_job` sends a `FilesOnly`
   count — i.e. `NotAsked` — on the premise that the row's diff supplies the rest, and
   it can land after `cache_diff` already did. The downgrade is terminal rather than a
   lost frame: that branch puts the oid in the coordinator's `measured`, so
-  `SubmitStats` filters the row out of every later submission, while `stats_targets`
+  `SubmitStats` filters the row out of every later submission, while the ledger
   reads `NotAsked` under a `FilesAndLines` want as still owed and re-lists it every
   frame — a cell blank for the session, and the band around it never warmed while the
   row is on screen. `Withheld` is an answer and does install — but never over real
@@ -1447,18 +1462,18 @@ sorted drivers keep the same rows with the same rewritten parents.
   `diff_paths_for` scan under `--follow`, ~54 times a dispatch, to guard a state
   nothing can currently produce. A commit whose diff fails is recorded as
   failed, not left unknown —
-  otherwise the dispatcher re-queues it every frame. `invalidate_commit_stats`
-  clears the map and `stats_submitted`, bumps the epoch, and empties the pool's stats
-  queue; a job running across it keeps its own claim (`busy_stats`, released when it
-  reports) and its result is discarded as stale — which clears `stats_submitted` again
-  so the row is re-offered (see above). Invalidation is keyed on `stats_relevant` — `ignore_ws` /
+  otherwise the dispatcher re-queues it every frame. An invalidation clears the ledger
+  and its last submission and bumps the epoch, and the `Invalidated` it returns empties
+  the pool's stats queue; a job running across it keeps its own claim (`busy_stats`,
+  released when it reports) and its result is discarded as stale — which clears the last
+  submission again so the row is re-offered (see above). Invalidation is keyed on `stats_relevant` — `ignore_ws` /
   `ignore_blank_lines` / `detect_renames` / `detect_copies` / `textconv` — not the
   whole `DiffSettings`, so bumping the toolbar's context doesn't blank the column (nor
   `hide_deleted`, which keeps a hidden file's counts). The oid key is wrong for the two
   **virtual rows**, which keep one sentinel oid forever: a worktree-only edit
   never touches `.git`, so the watcher's reload (which does evict them) never
   fires, and they would show pre-edit numbers beside a pane that recomputed. Their
-  diff key carries a content hash, and `sync_virtual_stats` — called where a
+  diff key carries a content hash, and `StatsLedger::pane_installed` — told where a
   freshly computed diff installs — evicts a virtual row whose hash moved, **whatever
   else moved with it**. A hash change under changed `DiffSettings` is ambiguous (a
   re-layout, or an edit the toolbar click merely triggered the re-diff for), and
@@ -1466,14 +1481,14 @@ sorted drivers keep the same rows with the same rewritten parents.
   wrong forever. So the two virtual rows do blank briefly on a context change,
   unlike the real commits — two diffs, and only while those rows are visible.
   **A virtual row's numbers come off the pane's own diff when there is one**:
-  `sync_virtual_stats` — where the installed diff's content hash is recorded, and old
+  `pane_installed` — where the installed diff's content hash is recorded, and old
   numbers evicted if it moved — installs that diff's counts in the same step (when it was
   built under settings and drivers the column counts under, `counts_match`), so the
   numbers are always the recorded content's, and a reload that found the same content
-  still answers the row. `stats_harvestable` stays real-commits-only: it also runs for
+  still answers the row. `diff_built` stays real-commits-only: it also runs for
   the diff being REPLACED (`cache_diff`), which may predate an edit. And while the pane
-  is loading a virtual row — `DiffLoadState::oid` — `stats_targets` leaves it out
-  (`supplied_by_pane`): its stats job would be a second full worktree diff built only to
+  is loading a virtual row — `DiffLoadState::oid` — the dispatch leaves it out
+  (`pane_loading`): its stats job would be a second full worktree diff built only to
   count what the install is about to count.
   A row the pane never shows still gets its stats job, as before.
   Rendering is `draw_stats_cells`: fixed-width cells (`STATS_CELL_CHARS`)
@@ -1501,12 +1516,12 @@ sorted drivers keep the same rows with the same rewritten parents.
   this column (+0.3ms and +1.3ms respectively), so it is not the lever it looks
   like either.
   "Already computed" is therefore relative to the `StatsWant` being asked for,
-  and `stats_targets` is where that lives: it skips a cached entry only when that
+  and the ledger's `targets` is where that lives: it skips a cached entry only when that
   entry *satisfies* the want (`LineStats::NotAsked` is exactly "only `FilesOnly` was
   asked for"), so switching `line_count` on re-queues the rows
   instead of blanking the map — the file counts stay on screen while the line
-  counts fill in. Switching the whole column OFF still clears the map, since
-  nothing will read it again.
+  counts fill in. Switching the whole column OFF still clears the ledger
+  (`StatsLedger::configure`), since nothing will read it again.
   `LineStats` has a **third** state for the row that was asked and has nothing to
   give — `Withheld`, produced only by the driven-virtual arm of `run_stats_job` (see
   **Textconv**); the row's real counts arrive when the pane installs its own diff. It is not an `Option` because "not asked" and "asked, none to give"
@@ -1606,7 +1621,7 @@ sorted drivers keep the same rows with the same rewritten parents.
   ignore-whitespace/ignore-blank-lines and hide-deleted checkboxes mutate `self.diff_settings` directly,
   and whether anything moved is decided by comparing the **whole struct** against a
   snapshot taken before the widgets ran — not by a flag each widget sets. A control
-  added there that forgot such a flag would mutate the settings and skip both `invalidate_stats_if_counts_changed`
+  added there that forgot such a flag would mutate the settings and skip both telling the stats ledger (`StatsLedger::settings_changed`)
   and `load_selected_diff`, leaving the pane on the old shape and the column on counts
   from settings that no longer apply; and the omission would read as deliberate, since
   `word_diff` beside them legitimately triggers no reload. The comparison is also more
@@ -2500,7 +2515,13 @@ there ends at the same chunk count), and an over-long row cut on a char boundary
 holds the summary to a brute-force recount from the text over about two and a half
 blocks of every row shape and over a `gather`ed permutation of them, and `tab_count` to
 the true count of a saturated row,
-`diff_cache` (LRU eviction, and what `insert`/`retain_keys` hand back: the
+`stats_ledger` (driven through its events alone, never its fields: the two-phase offer,
+the reflog dedupe, the pane leaving its own virtual row out, an invalidation re-opening the
+gate before anything lands, a stale or short result re-opening it and a failure not, the
+install rule's refusals, the harvest refusing a diff counted another way — the shared
+driver cell read live — and the cross-writer orders: a toggle told before or after the
+outgoing harvest giving the same ledger, and a stale result, a harvest and a deferred
+`FilesOnly` landing in turn), `diff_cache` (LRU eviction, and what `insert`/`retain_keys` hand back: the
 overwritten value, the LRU victims in order, the purged values), `reaper` (a disposed
 value is dropped on `gitkay-drop`, not the caller's thread; with no thread, or one that
 is gone, it is dropped inline), `diff_store`
@@ -2861,4 +2882,4 @@ env XDG_CACHE_HOME=(mktemp -d) XDG_DATA_HOME=(mktemp -d) BENCH_REPO=… BENCH_RE
 - The uncommitted/staged/combined-range rows are "virtual": each has a fixed sentinel oid (`oid_uncommitted`/`oid_staged`/`oid_range`) — which the graph layout needs as a node id — but is classified by `CommitKind::of(oid)`, the single place that maps oid → `Real`/`Uncommitted`/`Staged`/`Range`. `get_diff_data` classifies from the oid it was already given and dispatches on the `CommitKind` (exhaustive — a new kind can't fall through to the commit path), and the "virtual ⇒ content-keyed cache entry" rule lives only in `finalize_diff_key`. Don't re-derive virtual-ness by comparing sentinel oids at call sites; ask `CommitKind::of` (or `is_real_commit`, which delegates to it).
   The **range** row is virtual for the same reason the other two are: its sentinel is fixed while its endpoints move with `HEAD`, so content keying and every existing eviction path cover it without a second rule. Its endpoints ride on its own `CommitInfo::source` (a `DiffSource::Range`, resolved by `range_ends`), the way `--follow`'s per-commit path rides on `follow_path` — per-row scope data recomputed on every rebuild, never held beside the list it describes.
   **The endpoints live inside the variant, not beside the kind.** `DiffSource` is `Commit(oid) | Uncommitted | Staged | Range(RangeEnds)`, and it is what `get_diff_data`, `commit_stats` and `ApplyRequest` all receive. They used to receive an oid plus a loose `Option<RangeEnds>`, which made `Range` with no endpoints representable at three layer boundaries — and each invented its own answer for a state none of them could produce: an empty diff, a synthetic `git2::Error`, and an `Unsupported` refusal, none compiler-checked. `CommitInfo` stores a source and derives its `oid` field from it (`DiffSource::oid`, cached because the row render, the graph layout and the per-keystroke search all read it), so the two cannot disagree and nothing downstream has anything left to check. `CommitKind` remains the *payload-free* question — classify from an oid alone, no row lookup — which is what the row tint, `ApplyAction::of` and the cache-key rules want; `DiffSource::kind` bridges the two.
-  **Which** value gets keyed in is a separate question from virtual-ness, and `CommitKind::content_hashed_after_diff` is where it lives. `DiffCacheKey::content` exists to pin what a row shows; a real commit's oid pins it (so `content` stays 0), the range row's ENDPOINTS pin it (two fixed oids naming two immutable trees — `hash_range_ends`, mixed in by `GitkApp::diff_cache_key` *before* the diff exists), and only the uncommitted/staged rows have nothing but their diff text to pin them, so `finalize_diff_key` hashes theirs afterwards. That split is what lets the range row take the synchronous cache hit: revisiting it would otherwise regenerate a patch for every file the range touched, every time. Virtual-ness is still the eviction question and still answers "yes" for all three — `sync_virtual_stats` and `stash_current_diff`'s `retain_keys` read `content` moving, which under endpoint keying happens exactly when the endpoints do. (Adoption of an in-flight worker and caching a superseded result stay gated on `is_real_commit`; the range row could join both now, but they are optimisations for the common navigation case, not correctness.) It carries **no parents**: it contains the head commit rather than descending from it, so a lane down to it would draw the opposite. It cannot co-occur with the uncommitted/staged rows, because `show_local` needs `scope.all || scope.revs.is_empty()` and a range scope has revs — which is what makes its index-0 position unambiguous
+  **Which** value gets keyed in is a separate question from virtual-ness, and `CommitKind::content_hashed_after_diff` is where it lives. `DiffCacheKey::content` exists to pin what a row shows; a real commit's oid pins it (so `content` stays 0), the range row's ENDPOINTS pin it (two fixed oids naming two immutable trees — `hash_range_ends`, mixed in by `GitkApp::diff_cache_key` *before* the diff exists), and only the uncommitted/staged rows have nothing but their diff text to pin them, so `finalize_diff_key` hashes theirs afterwards. That split is what lets the range row take the synchronous cache hit: revisiting it would otherwise regenerate a patch for every file the range touched, every time. Virtual-ness is still the eviction question and still answers "yes" for all three — `StatsLedger::pane_installed` and `stash_current_diff`'s `retain_keys` read `content` moving, which under endpoint keying happens exactly when the endpoints do. (Adoption of an in-flight worker and caching a superseded result stay gated on `is_real_commit`; the range row could join both now, but they are optimisations for the common navigation case, not correctness.) It carries **no parents**: it contains the head commit rather than descending from it, so a lane down to it would draw the opposite. It cannot co-occur with the uncommitted/staged rows, because `show_local` needs `scope.all || scope.revs.is_empty()` and a range scope has revs — which is what makes its index-0 position unambiguous

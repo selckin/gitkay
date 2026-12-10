@@ -172,7 +172,7 @@ pub enum WarmDepth {
 /// coverage as scrolling down, for nothing.
 ///
 /// Clamping to the loaded list is the caller's job (`prefetch_targets` indexes
-/// through `get`, `stats_targets` clamps with `min`), so this may return a range
+/// through `get`, `StatsLedger::dispatch` clamps with `min`), so this may return a range
 /// past the end of the list.
 pub fn warm_band(view: &std::ops::Range<usize>) -> std::ops::Range<usize> {
     let window = view.len();
@@ -1011,7 +1011,7 @@ struct Coordinator {
     /// and a row claimed after that would send pre-toggle counts under the current
     /// epoch — installed, `answered()`, and never re-asked, so the column disagrees
     /// with the pane beside it for the session. `cache_diff` refuses exactly that
-    /// through `stats_harvestable`; this is the same rule for the route that bypasses
+    /// through `StatsLedger::diff_built`; this is the same rule for the route that bypasses
     /// it.
     ///
     /// Stamping the BAND is only sound while every queued target belongs to it, which
@@ -1068,7 +1068,7 @@ impl Coordinator {
                     self.note_settings(job.settings);
                 }
                 // Replaced, not extended: a costly row reads as "unknown" to
-                // `stats_targets` until its line counts land, so every scroll
+                // the stats ledger until its line counts land, so every scroll
                 // re-offers it and an extend would stack a duplicate each time.
                 //
                 // A row already measured costly gets NO stats job. Its line counts
@@ -1481,7 +1481,7 @@ impl Coordinator {
     /// nothing more: the job carries its claim, so dropping the returned job releases
     /// it. The stats oid is the one that silently kills a cell for the session —
     /// `next_pool_job` put it in `busy_stats`, and nothing else would ever take it out,
-    /// so the coordinator would refuse to hand that row out again while `stats_targets`
+    /// so the coordinator would refuse to hand that row out again while the stats ledger
     /// re-offered it forever. Reachable without any thread dying mid-run: a worker whose
     /// `Repository::discover` failed exits immediately, and every send to it fails.
     fn send(&mut self, id: usize, job: Job) -> bool {
@@ -2139,7 +2139,7 @@ fn run_stats_job(ctx: &WorkerCtx, repo: &Repository, job: &StatsJob) -> Outcome 
     // **The store FIRST, ahead of the probe.** An entry there is this row's whole diff,
     // and its counts are exactly what `cache_diff` would harvest off the pane —
     // `entry_key` folds in the whole `DiffSettings` plus the driver fingerprint, so a
-    // hit is strictly stronger than `stats_harvestable`'s rule and the column cannot
+    // hit is strictly stronger than `StatsLedger::diff_built`'s rule and the column cannot
     // disagree with the pane. Always a miss for the virtual rows, whose sources
     // `entry_key` refuses.
     //
@@ -2192,7 +2192,7 @@ fn run_stats_job(ctx: &WorkerCtx, repo: &Repository, job: &StatsJob) -> Outcome 
         // and only a real commit's diff does. A prefetch never warms a virtual row (its
         // key is content-hashed only after the diff exists), the harvests off cached and
         // warmed diffs (`cache_diff`, `warm_row`) guard on `is_real_commit`, and the one
-        // that does take a virtual row's numbers — `sync_virtual_stats`, off the diff the
+        // that does take a virtual row's numbers — `StatsLedger::pane_installed`, off the diff the
         // pane installs — runs only for a row somebody selected. Deferring one would
         // record its SENTINEL oid in the coordinator's `measured` map, which then filters
         // that row out of every future stats submission — so the uncommitted/staged/range
@@ -2232,14 +2232,14 @@ fn run_stats_job(ctx: &WorkerCtx, repo: &Repository, job: &StatsJob) -> Outcome 
         // `Bin 13 -> 20 bytes` counts as `+0 -0` where the pane, built with the driver,
         // shows the converted patch's numbers. Only the pane corrects that, when the row
         // is selected and its installed diff hands the column the converted counts
-        // (`sync_virtual_stats`) — a row nobody selects is never corrected. So the column
+        // (`StatsLedger::pane_installed`) — a row nobody selects is never corrected. So the column
         // shows the one number no conversion can change rather than a `+`/`-` pair that
         // contradicts the sidebar beside it.
         //
         // It is reported as `Withheld`, not as the `NotAsked` a `FilesOnly` job would
         // produce, and the difference is the whole reason `LineStats` has three states:
         // under a `FilesAndLines` want, `NotAsked` reads as "still owed", so this row
-        // stayed on `stats_targets`' visible list forever — `dispatch_commit_stats`
+        // stayed on the ledger's visible offer forever — `dispatch_commit_stats`
         // never reached its band-warm phase while it was on screen, and re-submitted
         // its full index→workdir diff every time another row's numbers landed.
         //
@@ -2268,7 +2268,7 @@ fn run_stats_job(ctx: &WorkerCtx, repo: &Repository, job: &StatsJob) -> Outcome 
         // CONVERTED ones the pane shows. The two are unreachable together today — a
         // driven virtual row never keys into the store and a driven real one deferred
         // above. (Real counts from the pane's install can race this result, which is why
-        // `install_stats_result` never lets a `Withheld` replace a `Counted`.)
+        // the ledger never lets a `Withheld` replace a `Counted`.)
         let stats = measured
             .stats(want)
             .inspect_err(|e| log::debug!("stats: {oid} failed: {e}"))
@@ -2495,12 +2495,12 @@ fn warm_row(
         // the sidebar shows; this one's is the RAW fallback the failed driver left
         // behind — `+0 -0` on a binary change whose pane, once the conversion succeeds,
         // shows the converted patch. And it is not a lost frame but a permanent wrong
-        // answer: `Counted` has `answered()`, so `stats_targets` never re-asks, while
+        // answer: `Counted` has `answered()`, so the stats ledger never re-asks, while
         // `unconverted` keeps the row from being re-warmed and `handle_git_reload`
         // retains every real commit's stats — so a single transient `EAGAIN` pinned
         // `+0 -0` beside a correct pane for the rest of the session. `Withheld` is an
         // answer too (the row stops being re-listed, which is what it is for), but it
-        // is the one that cannot contradict the sidebar. `invalidate_commit_stats`
+        // is the one that cannot contradict the sidebar. `StatsLedger::drivers_changed`
         // still re-asks it when the drivers move, which is when the verdict can change.
         if is_real_commit(oid) {
             // Built directly rather than through `stats_from_data`, whose whole job is
@@ -2643,7 +2643,7 @@ fn warm_row(
 mod tests {
     use super::*;
     use crate::diff::{DiffSource, LineStats};
-    use crate::stats_targets;
+    use crate::stats_ledger::StatsLedger;
     use crate::test_repo::temp_repo;
     use crate::tests::{ci, memory_reading, oid, probe_settings};
     use crate::{highlight, textconv::Textconv};
@@ -4160,7 +4160,7 @@ mod tests {
     /// epoch; stamped at claim time, the pre-toggle counts would then install under the
     /// current epoch, read as `answered()`, and never be re-asked — the column
     /// disagreeing with the pane for the session, which is exactly what
-    /// `stats_harvestable` refuses on `cache_diff`'s side.
+    /// `StatsLedger::diff_built` refuses on `cache_diff`'s side.
     #[test]
     fn a_warm_job_keeps_the_epoch_its_band_was_submitted_under() {
         // One pool worker, so the band's row stays queued while the toggle lands.
@@ -4805,7 +4805,7 @@ mod tests {
     ///
     /// **It answers `Withheld`, and the difference from `NotAsked` is the second half
     /// of the rule.** Under a `FilesAndLines` want, `NotAsked` reads as "still owed":
-    /// `stats_targets` kept listing this row, so `dispatch_commit_stats` never reached
+    /// the stats ledger kept listing this row, so `dispatch_commit_stats` never reached
     /// its band-warm phase while it was on screen and re-submitted the row — a full
     /// index→workdir diff — every time any other row's numbers landed. The last
     /// assertion here is what fails if the two states are collapsed again.
@@ -4870,10 +4870,23 @@ mod tests {
             LineStats::Withheld,
             "no `+`/`-` rather than the raw ones the pane disagrees with"
         );
-        // …and the dispatcher must read that as an ANSWER. `stats_targets` re-offering
+        // …and the dispatcher must read that as an ANSWER. The stats ledger re-offering
         // it is what pinned `dispatch_commit_stats` in its visible-rows phase and
         // re-ran this row's whole worktree diff on every landing result.
-        let known = HashMap::from([(scope.source.oid(), Some(sent))]);
+        let mut ledger = StatsLedger::new(
+            crate::config::CommitListSection {
+                file_count: true,
+                line_count: true,
+                ..Default::default()
+            },
+            job(true).settings,
+            Arc::default(),
+        );
+        ledger.landed([StatsResult {
+            epoch: ledger.stamp(),
+            oid: scope.source.oid(),
+            stats: Some(sent),
+        }]);
         let commits = vec![CommitInfo::new(
             DiffSource::Uncommitted,
             "Uncommitted changes".to_owned(),
@@ -4884,8 +4897,9 @@ mod tests {
             Vec::new(),
             None,
         )];
-        assert!(
-            stats_targets(&commits, 0..1, &known, StatsWant::FilesAndLines, None).is_empty(),
+        assert_eq!(
+            ledger.dispatch(&commits, 0..1, 0..1, None),
+            None,
             "a withheld row must stop being offered, or the band phase is never reached"
         );
         // And the pane's own numbers for that row really are the converted ones, which
