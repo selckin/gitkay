@@ -1609,11 +1609,9 @@ does not implement textconv** — there is no option to turn on, so honouring it
 running the command ourselves. This is the **only** place gitkay runs an external
 program.
 
-**> The hazards here are not obvious from the code, and no longer written up
-anywhere. Take the invariants below as the whole of it before changing driver
-resolution, the conversion memo, or the caches in front of them.**
-
-The invariants:
+**> The hazards here are not obvious from the code. Take the invariants below as the
+whole of it before changing driver resolution, the conversion memo, or the caches in
+front of them.**
 
 - **The switch is `[diff] textconv` (default on) and lives on `DiffSettings`** — so it
   joins `DiffCacheKey` and the config-reload comparison with no second edit site, and
@@ -1658,6 +1656,7 @@ The invariants:
   must read `delta_is_binary` (which sniffs blobs), never the displayed flag — and a
   converted file's hunk clicks are refused as `TextconvNotApplicable`, its coordinates
   naming text that exists in no blob.
+
 ### Write actions (`src/apply.rs`)
 Right-click in the diff pane or file sidebar to act on a hunk or a file. The verb comes
 from the row kind via `ApplyAction::of` → `CommitKind::of` (uncommitted ⇒ Stage, staged ⇒
@@ -1666,11 +1665,10 @@ prompts. Applies run on a `gitkay-apply` worker, one at a time, and arm the same
 reload the git watcher arms — that armed reload is the *only* post-write refresh, on the
 failure branch too.
 
-**> This code can destroy uncommitted work, and each guard below exists because of
-a specific libgit2 behaviour rather than out of caution. Which behaviour forces
-which guard is not written up anywhere, so the guard's own test — every one has a
-test demonstrated to fail without it — is the only place that argument survives.
-Read the test before removing a guard.**
+**> This code can destroy uncommitted work, and each guard below exists because of a
+specific libgit2 behaviour rather than out of caution. The guard's own test — each one
+demonstrated to fail without it — is where that argument survives. Read the test before
+removing a guard.**
 
 The invariants:
 
@@ -1697,100 +1695,78 @@ The invariants:
   filename used as a pathspec matches nothing and the write reports success having done
   nothing. That is what makes the crate **unix-only** (`compile_error!` in `main.rs`).
 - **A patch is never generated through an option that HIDES content.**
-  `DiffSettings::showing_all_content` — ignore-whitespace and ignore-blank-lines — is
-  cleared for every action diff, because a diff that hides real changes does not
-  describe the file and cannot be written to it. That is also the whole of `hunk_fit`'s
-  correctness argument: those are the ONLY options that diverge from the display, and
-  hiding a change can only ever make the generated hunk WIDER (a hidden change reads as
-  context, which splits the display into narrower hunks and can never merge it), so an
-  overlapping-but-wider hunk is never "more of what the reader clicked". Such a click is
-  refused as `HiddenByOption`, carrying the toggle's own name from `hiding_options` —
-  diagnosed by regenerating the diff **as shown** and asking whether the clicked hunk
-  fits there, since `Exceeds` alone cannot tell "the toggle hid this" from "the file
-  moved on". One list in one place: an option added to `diff_opts` but not to those two
-  methods silently makes both the write and the refusal wrong.
-  `hide_deleted` is deliberately NOT on that list: it drops a file's ROWS from the pane,
-  never a delta from a `git2::Diff`, and every action diff is a raw `git2::Diff` built
-  from `diff_opts`, which never reads it. `showing_all_content` passes it through and
-  `hiding_options` skips it — listed, it would make `hiding_label` answer with it alone
-  ticked, for a refusal no hidden file can cause.
-  **WHICH option is named is asked, not guessed.** With both toggles on, "the first that
-  is on" blamed whitespace for a hunk that blank-line hiding had merged, and the reader
-  unticked it, retried and was refused again naming the other. `hiding_options` pairs each
-  option that is ON with `self` carrying *just that one* cleared, and the refusal path
-  clears each in turn: the one whose absence stops the clicked hunk fitting is the one
-  holding the wider hunk together, and the only one whose name makes "turn it off" true.
-  Every probe is an `as_shown_diff`, so this costs nothing outside a refusal.
-  **The clearing is `action_diff`'s own, not a flag it takes**, and the diagnosis diff is
-  a second entry point (`as_shown_diff`) that hands back the diff ALONE — no
-  `ActionTarget`, which is what a diff is applied THROUGH, so the one shape forbidden
-  above is unapplyable rather than merely commented as unused. As a fourth parameter it
-  was a bare `bool` beside `reversed`: a later write route passing `true`, or swapping
-  the two, compiled and wrote a patch the reader never saw.
+  `DiffSettings::showing_all_content` clears ignore-whitespace and ignore-blank-lines for
+  every action diff: a diff that hides real changes does not describe the file. That is
+  the whole of `hunk_fit`'s correctness argument — those are the ONLY options that
+  diverge from the display, and hiding a change can only make the generated hunk WIDER
+  (a hidden change reads as context, splitting the display's hunks, never merging
+  them), so an overlapping-but-wider hunk is never "more of what the reader clicked".
+  - Such a click is refused as `HiddenByOption`, diagnosed by regenerating the diff
+    **as shown** and asking whether the clicked hunk fits there — `Exceeds` alone cannot
+    tell "the toggle hid this" from "the file moved on". One list in one place
+    (`showing_all_content`, `hiding_options`): an option added to `diff_opts` but not
+    there makes both the write and the refusal wrong.
+  - `hide_deleted` is NOT on that list: it drops ROWS, never a delta from the raw
+    `git2::Diff` every action diff is, so listed it would name a refusal no hidden file
+    can cause.
+  - **Which option is named is asked, not guessed**: `hiding_options` pairs each option
+    that is ON with `self` carrying just that one cleared, and the refusal names the one
+    whose absence stops the hunk fitting ("the first that is on" blamed the wrong one).
+    Every probe is an `as_shown_diff`, so this costs nothing outside a refusal.
+  - **The clearing is `action_diff`'s own, not a flag it takes**, and the diagnosis diff
+    is a second entry point (`as_shown_diff`) returning the diff ALONE, with no
+    `ActionTarget` to apply it through — so the forbidden shape is unapplyable, where a
+    `bool` parameter beside `reversed` could be passed `true` or swapped.
 - **Refusals name an action that works, and exist because the alternative is a
   permanently false reason**: `RenameNeedsWholeFile`, `CopyNeedsWholeFile`,
   `TextconvNotApplicable`, `HiddenByOption`, and symlinks/gitlinks on the worktree
   routes. Modes are read
   from the **trees** via `TreeEntry::filemode` — `DiffFile::mode()` `panic!`s outside
   git2's canonical seven and a tree-to-tree diff carries the tree's mode verbatim.
-- **The uncommitted row lists UNTRACKED files** (`worktree_git_diff` — the one
-  definition the pane, the stats column and the cost probe share; ignored files, nested
-  repositories and anything but files and symlinks stay out, and a repository with
-  `status.showUntrackedFiles = no` gets none, as it asked), **under a budget**:
-  `MAX_UNTRACKED_FILES` (1000) and `MAX_UNTRACKED_BYTES` (16 MB). Past either, EVERY
-  untracked file is withheld — the tracked changes still show — and the pane's header
-  says so (`UntrackedTally::notice`), because a stray build tree or `node_modules/`
-  nobody gitignored would otherwise be read whole and listed row by row in a sidebar that
-  is not virtualized.
-  **libgit2 is never asked to walk untracked files, because nothing about how it does so
-  can be bounded or scoped**, and each way it was asked has already been a bug. Its
-  recursion into a new directory has no budget. Without recursion it lists the directory
-  as ONE entry (`fresh/`) and matches a pathspec against that entry — so `-- fresh/dir`,
-  and a Stage (whose action diff is scoped to the one file), found nothing inside it. And
-  deciding whether a new directory is wholly ignored scans it, unbounded, unless
-  `enable_fast_untracked_dirs` is set. So `worktree_diff_reporting` is: an UNSCOPED
-  listing (`worktree_listing` — untracked entries, no content, no recursion, fast dirs);
-  `tally_untracked`, OUR walk of the new directories under the budget, applying the
-  user pathspec itself through libgit2's own `Pathspec` matcher (`path_matcher`),
-  pruning directories it cannot reach, skipping ignored entries and nested repositories,
-  and stopping at the first file past a limit — or past `MAX_UNTRACKED_WALK` entries
-  LOOKED AT, ignored ones included, since those cost an ignore lookup each and never
-  count toward the file budget (the notice's counts are lower bounds). **Running out of
-  walk is "over" only once a file has been found**: a walk that met nothing but ignored
-  entries found nothing, and treating it as over put a row and a notice on a clean
-  worktree whose only novelty was a big gitignored build tree. **The listing is the ONE
-  walk of the worktree** — what any worktree diff costs, `git status`'s own cost — and the
-  diff is then taken over EXACTLY the changed tracked paths the pathspec covers (read off
-  the listing, filtered by the same matcher) plus the untracked files found, which
-  libgit2 reaches by path rather than by walking. The listing cannot be that diff itself
-  — a new directory is one entry there and its untracked files carry no content — and a
-  `git2::Diff` has no way to drop entries, so reusing it would mean a second full walk
-  to rebuild the tracked half. An empty pathspec means everything, so "no paths" is answered with an
-  empty diff rather than spelled; an unfiltered view with nothing untracked takes the
-  listing as it is. `source_diff` therefore takes the settings: the worktree arm builds
-  its own options rather than using the pipeline's. The Stage write's action diff is
-  tracked-only (`worktree_tracked_diff`), an untracked target never reaching it.
-  The row's EXISTENCE asks `worktree_has_changes` (the listing plus a tally that stops
-  at the first file), not the
-  diff, so an over-budget tree alone still gets the row, and its pane is where the
-  withheld files are explained — which is also why `build_diff_data` takes its header as
-  a closure, built after the diff. Whole-file Stage needs nothing new (`index.add_path`),
-  but **a hunk click on one cannot go through `repo.apply`**, which wants an index
-  preimage for an `Untracked` delta and refuses ("index does not contain …"). Its one
-  hunk is the whole file, and nothing about the hunk can say whether the file still holds
-  what was shown: `hunk_fit` reads the display's OLD side, which a new file has none of,
-  and the header (`@@ -0,0 +1,N @@`) is only a line count. So the check is the CONTENT —
-  `FileEntry::new_blob`, the displayed blob id, recorded at print time because libgit2
-  only knows an untracked file's id once it has read it. `stage_untracked_as_shown`
-  stages through `add_path` — `git add`'s own clean filters, `core.fileMode` and symlink
-  rules, which the displayed id was computed under too, where hashing and staging the
-  raw bytes disagreed with both and refused every click on a filtered file — then reads
-  the id back off the entry it just staged and writes the index only if it matches,
-  re-reading it from disk otherwise, so what is checked is what gets written
-  (`staging_an_untracked_files_hunk_refuses_content_changed_since_it_was_shown`,
-  including a same-line-count rewrite, and `…_follows_git_adds_rules`). The cost probe
-  charges any side whose blob is not in the odb — the worktree side of every
-  uncommitted delta, modified or untracked — at its `stat` size.
+- **The uncommitted row lists UNTRACKED files** (`worktree_git_diff`, shared by the pane,
+  the stats column and the cost probe; ignored files, nested repositories and anything
+  but files and symlinks stay out, and `status.showUntrackedFiles = no` gets none),
+  **under a budget**: `MAX_UNTRACKED_FILES` (1000) and `MAX_UNTRACKED_BYTES` (16 MB).
+  Past either, EVERY untracked file is withheld — the tracked changes still show — and the
+  pane's header says so (`UntrackedTally::notice`), or an unignored `node_modules/` is
+  read whole into a sidebar that is not virtualized.
+  - **libgit2 is never asked to walk untracked files**: its recursion has no budget;
+    without recursion a new directory is ONE entry (`fresh/`) that a pathspec — and a
+    Stage's one-file action diff — matches nothing inside; and deciding a new directory
+    is wholly ignored scans it unless `enable_fast_untracked_dirs` is set.
+  - So `worktree_diff_reporting` is an UNSCOPED listing (`worktree_listing`: no content,
+    no recursion, fast dirs), then `tally_untracked`, OUR walk of the new directories:
+    the user pathspec applied through libgit2's own `Pathspec` matcher (`path_matcher`),
+    unreachable directories pruned, ignored entries and nested repos skipped, stopping at
+    the first file past a limit or past `MAX_UNTRACKED_WALK` entries LOOKED AT (ignored
+    ones included; the notice's counts are lower bounds). **Running out of walk is
+    "over" only once a file has been found**, or a big gitignored tree puts a row on a
+    clean worktree.
+  - **The listing is the ONE walk of the worktree** (`git status`'s own cost); the diff is
+    then taken over exactly the changed tracked paths the pathspec covers plus the
+    untracked files found, reached by path. The listing cannot be the diff (a new
+    directory is one entry with no content, and a `git2::Diff` cannot drop entries). An
+    empty pathspec means everything, so "no paths" is answered with an empty diff; an
+    unfiltered view with nothing untracked takes the listing as it is. `source_diff`
+    therefore takes the settings. The Stage write's action diff is tracked-only
+    (`worktree_tracked_diff`).
+  - **The row's EXISTENCE asks `worktree_has_changes`** (the listing plus a tally that
+    stops at the first file), so an over-budget tree still gets the row and its pane
+    explains the withheld files — hence `build_diff_data`'s header is a closure, built
+    after the diff.
+  - **A hunk click on an untracked file cannot go through `repo.apply`** (it wants an
+    index preimage), and nothing in the hunk says whether the file still holds what was
+    shown (`hunk_fit` reads the absent OLD side; the header is a line count). So the
+    check is the CONTENT: `FileEntry::new_blob`, the displayed id, recorded at print
+    time. `stage_untracked_as_shown` stages through `add_path` (`git add`'s filters,
+    `core.fileMode` and symlink rules, which the displayed id was computed under), reads
+    the id back off the staged entry and writes the index only if it matches, re-reading
+    from disk otherwise
+    (`staging_an_untracked_files_hunk_refuses_content_changed_since_it_was_shown`, a
+    same-line-count rewrite included, and `…_follows_git_adds_rules`). Whole-file Stage
+    is `index.add_path`.
+  - The cost probe charges any side whose blob is not in the odb — the worktree side of
+    every uncommitted delta — at its `stat` size.
 - **The context menu takes its oid from the diff on screen (`PaneLoader::shown`), never `selected_oid()`**, and
   is pinned to the diff it was opened over by `diff_menu_salt` — otherwise an open menu
   survives the diff being replaced and writes a file the user never right-clicked.
