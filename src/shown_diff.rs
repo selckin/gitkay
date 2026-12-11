@@ -197,11 +197,6 @@ impl ShownDiff {
         self.data.max_chars
     }
 
-    /// The diff fell back to raw content for a file whose textconv driver failed.
-    pub fn outcome(&self) -> crate::diff::BuildOutcome {
-        self.data.outcome()
-    }
-
     /// The sidebar's rows.
     pub fn rows(&self) -> &[FileListRow] {
         &self.rows

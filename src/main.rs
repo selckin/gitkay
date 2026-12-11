@@ -5864,23 +5864,12 @@ impl GitkApp {
                 pool.retry_unconverted();
             }
             // And the same latch has a counterpart on SCREEN, which nothing else
-            // reaches. The displayed diff may be the raw fallback one overrun of
+            // reaches: the displayed diff may be the raw fallback one overrun of
             // `TEXTCONV_TIMEOUT` produced, and the build's outcome is not part of
-            // `DiffCacheKey` — so the closing `load_selected_diff` takes its
-            // identical-key early return, and an identical-key install would drop
-            // the result even if it did not. Meanwhile the band re-warms that row
-            // successfully, so the cache ends up holding the converted patch while
-            // the pane keeps `Binary files … differ` until the reader navigates
-            // away and back. Dropping the displayed key states what is true — the
-            // content on screen is not a valid answer for it — which is what
-            // `apply_driver_change` gets for free from the fingerprint moving.
-            let stale = match self.shown.outcome() {
-                BuildOutcome::Incomplete => true,
-                // A failed build is never shown (`arrival` clears the pane instead).
-                BuildOutcome::Faithful | BuildOutcome::Failed => false,
-            };
-            if stale {
-                self.pane.mark_shown_stale();
+            // `DiffCacheKey`. Left alone, the band re-warms that row successfully
+            // and the cache holds the converted patch while the pane keeps
+            // `Binary files … differ` until the reader navigates away and back.
+            if self.pane.git_reloaded() {
                 self.load_selected_diff();
             }
             // The virtual rows' content moved and failed rows may now be
@@ -9217,12 +9206,16 @@ mod tests {
         app.set_selected(row);
         let key = app.key_basis().key(tip);
         app.install(&key, built_diff(&repo, app, tip).incomplete());
-        assert_eq!(app.shown.outcome(), BuildOutcome::Incomplete, "control");
+        assert_eq!(
+            app.shown.data().outcome(),
+            BuildOutcome::Incomplete,
+            "control"
+        );
         app.reload_armed_at = std::time::Instant::now().checked_sub(RELOAD_DEBOUNCE * 2);
         app.handle_git_reload(&egui::Context::default());
         assert!(app.pane.shown() == Some(&key));
         assert_eq!(
-            app.shown.outcome(),
+            app.shown.data().outcome(),
             BuildOutcome::Faithful,
             "rebuilt, synchronously with no worker"
         );

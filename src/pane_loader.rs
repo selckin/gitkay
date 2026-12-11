@@ -19,7 +19,7 @@ use std::time::Instant;
 use git2::Oid;
 
 use crate::claims::{ClaimKind, ClaimMap, InflightClaim};
-use crate::diff::{CommitKind, DiffData, DiffProgress, is_real_commit};
+use crate::diff::{BuildOutcome, CommitKind, DiffData, DiffProgress, is_real_commit};
 use crate::diff_key::{
     DiffCacheKey, KeyBasis, finalize_diff_key, respan, spans_alone_moved, spans_outlived,
 };
@@ -256,6 +256,12 @@ pub struct PaneLoader {
     ///
     /// Cleared whenever `shown` is set or emptied.
     shown_stale: bool,
+    /// The content on screen fell back (`BuildOutcome::Incomplete`): a textconv driver
+    /// could not be run, so what a `.git` reload re-arms may make a rebuild faithful
+    /// (`git_reloaded`). Recorded off the diff each install puts on screen, kept by a
+    /// re-key of the same content (`respan_shown`), and cleared whenever `shown` is
+    /// emptied.
+    shown_incomplete: bool,
     /// The wait, while one is armed.
     wait: Option<Wait>,
     /// The foreground loads running right now, each with the progress handle its worker
@@ -283,6 +289,7 @@ impl PaneLoader {
         Self {
             shown: None,
             shown_stale: false,
+            shown_incomplete: false,
             wait: None,
             inflight: HashMap::new(),
             adopted: None,
@@ -333,6 +340,7 @@ impl PaneLoader {
             self.epoch.bump();
             self.end_wait(None);
             self.shown_stale = false;
+            self.shown_incomplete = false;
             return Select::Cleared {
                 outgoing: self.shown.take(),
             };
@@ -503,11 +511,13 @@ impl PaneLoader {
             reaper::dispose(data.spans.take_all());
         }
         self.epoch.bump();
-        self.place(fresh)
+        self.place(fresh, data.outcome() == BuildOutcome::Incomplete)
     }
 
     /// `key` goes on screen, as it is: the half of `install` after the re-key.
-    fn place(&mut self, key: DiffCacheKey) -> Installed {
+    /// `incomplete` is whether its content fell back, recorded only if it replaces
+    /// what is shown — a kept copy keeps its own.
+    fn place(&mut self, key: DiffCacheKey, incomplete: bool) -> Installed {
         if self.shows_current(&key) {
             self.end_wait(Some(&key));
             return Installed::Kept { key };
@@ -522,6 +532,7 @@ impl PaneLoader {
             });
         self.end_wait(Some(&key));
         self.shown_stale = false;
+        self.shown_incomplete = incomplete;
         let outgoing = self.shown.replace(key.clone());
         Installed::Replaces {
             key,
@@ -538,6 +549,7 @@ impl PaneLoader {
     pub fn fail(&mut self) -> Option<DiffCacheKey> {
         self.end_wait(None);
         self.shown_stale = false;
+        self.shown_incomplete = false;
         self.shown.take()
     }
 
@@ -608,10 +620,21 @@ impl PaneLoader {
             .map(|key| respan(&key, &basis.key(key.oid)));
     }
 
-    /// The content on screen is no longer a valid answer for its key (see
-    /// `shown_stale`), so the next selection of its row rebuilds it.
-    pub const fn mark_shown_stale(&mut self) {
-        self.shown_stale = true;
+    /// The `.git` reload re-armed the textconv latch; `true` when the content on screen
+    /// fell back and must be rebuilt.
+    ///
+    /// A fallback is not an answer once the latch is re-armed: the driver may run now.
+    /// The build's outcome is not part of `DiffCacheKey`, so without this the next
+    /// selection's identical-key return, and an identical-key install, would keep the
+    /// fallback on screen while the band caches the converted patch. So the content is
+    /// marked stale (`shown_stale`) and the next selection of its row rebuilds it, as a
+    /// same-row rebuild. A failed build is never shown (`arrival` clears the pane), so a
+    /// faithful diff is the only other content on screen, and it stands.
+    pub const fn git_reloaded(&mut self) -> bool {
+        if self.shown_incomplete {
+            self.shown_stale = true;
+        }
+        self.shown_incomplete
     }
 
     /// The pane shows `key`'s diff, and it is still right for it.
@@ -1174,20 +1197,48 @@ mod tests {
         );
     }
 
-    /// Content on screen marked stale is rebuilt by the next selection of its row, as a
-    /// same-row rebuild (anchored), and is not kept by an identical-key install either.
+    /// A diff with rows, faithful unless `incomplete` — what a driver that could not run
+    /// leaves behind (`BuildOutcome::Incomplete`).
+    fn rows(incomplete: bool) -> DiffData {
+        let data = DiffData::new(
+            vec![crate::diff::DiffLine::new(
+                "commit",
+                crate::diff::LineKind::Meta,
+            )],
+            Vec::new(),
+        );
+        if incomplete { data.incomplete() } else { data }
+    }
+
+    /// A `.git` reload stales the content on screen only when it is a fallback: that is
+    /// rebuilt by the next selection of its row, as a same-row rebuild (anchored), and
+    /// is not kept by an identical-key install either. A faithful diff, or the rebuild's
+    /// own faithful result, stays the answer.
     #[test]
-    fn a_stale_diff_on_screen_is_rebuilt_in_place() {
+    fn a_git_reload_stales_only_a_fallback_on_screen() {
         let b = basis();
         let mut l = loader();
-        show(&mut l, &b, oid(1));
-        l.mark_shown_stale();
-        let Select::Load { plan, .. } = l.select(Some(oid(1)), &b) else {
-            panic!("a stale diff is not shown");
-        };
-        assert_eq!(plan, ScrollPlan::Anchor);
-        show(&mut l, &b, oid(1));
+        let installed = l.install(&b.key(oid(1)), &mut rows(false), &b);
+        assert!(matches!(installed, Installed::Replaces { .. }), "control");
+        assert!(!l.git_reloaded(), "a faithful diff is still right");
         assert!(matches!(l.select(Some(oid(1)), &b), Select::Shown));
+
+        let installed = l.install(&b.key(oid(2)), &mut rows(true), &b);
+        assert!(matches!(installed, Installed::Replaces { .. }), "control");
+        assert!(l.git_reloaded(), "a fallback must be rebuilt");
+        let Select::Load { key, plan, .. } = l.select(Some(oid(2)), &b) else {
+            panic!("a stale fallback is not shown");
+        };
+        assert!(key == b.key(oid(2)));
+        assert_eq!(plan, ScrollPlan::Anchor);
+
+        let installed = l.install(&key, &mut rows(false), &b);
+        assert!(
+            matches!(installed, Installed::Replaces { .. }),
+            "the rebuild replaces the stale copy"
+        );
+        assert!(!l.git_reloaded(), "the rebuild's faithful result stands");
+        assert!(matches!(l.select(Some(oid(2)), &b), Select::Shown));
     }
 
     /// The pane's half of an install: an identical key already on screen keeps that

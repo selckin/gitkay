@@ -460,12 +460,14 @@ own module beside it, so what remains in `main.rs` is the UI and the wiring.
   `PanePosition` — and frees nothing on the frame loop. `SidebarCache` keys on the layout
   generation.
 - **`src/pane_loader.rs`** — `PaneLoader`, the pane's wait: which diff is shown (and
-  whether it is still right — `mark_shown_stale`), which one it waits for (`Wait`: start
-  instant, progress handle, rebuild flag, row, adopted), the foreground loads running per
-  key, the adopted warm's key, and the epoch. Events in (`select`, `dispatch`/`queued`,
+  whether it is still right — `git_reloaded` stales a fallback on screen, which the
+  loader recorded at its install), which one it waits for (`Wait`: start instant,
+  progress handle, rebuild flag, row, adopted), the foreground loads running per key,
+  the adopted warm's key, and the epoch. Events in (`select`, `dispatch`/`queued`,
   `arrive`, `install`, `fail`, `abandon`, `open_warm_drain`/`close_warm_drain`,
-  `respan_shown`); values out (`Select`, `Dispatch`/`Ticket`, `Arrival`, `Installed`). It
-  names WHICH diff; the app moves the bytes, the scroll and the colour. The rules:
+  `respan_shown`, `git_reloaded`); values out (`Select`, `Dispatch`/`Ticket`, `Arrival`,
+  `Installed`). It names WHICH diff; the app moves the bytes, the scroll and the colour.
+  The rules:
   - **A click adopts an adoptable warm instead of building the diff twice**: `dispatch`,
     after checking for a foreground load of the key still running, calls `ClaimMap::adopt`
     for a real commit and, if it adopts, arms an adopted wait with a fresh progress
