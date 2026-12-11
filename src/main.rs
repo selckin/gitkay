@@ -2048,7 +2048,7 @@ enum StartupWalk {
 }
 
 impl StartupWalk {
-    /// The walk is over: it landed, or something newer replaced it. The one way it
+    /// The walk is over: it landed, something newer replaced it, or the walker died. The one way it
     /// ends, so the real and provisional receivers can never be retired apart.
     fn retire(&mut self) {
         *self = Self::Landed;
@@ -9126,6 +9126,10 @@ mod tests {
         assert!(
             app.pane.shown() == Some(&app.key_basis().key(tip)),
             "the dispatched key"
+        );
+        assert!(
+            !app.inflight_diffs.is_claimed(&app.key_basis().key(tip)),
+            "the claim was released"
         );
     }
 

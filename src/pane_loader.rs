@@ -803,7 +803,8 @@ struct ArrivalFacts {
     source: ArrivalSource,
     /// Rows arrived (a warm always has them; a foreground `None` is a bail or failure).
     has_data: bool,
-    /// `DiffData::build_failed` on the rows that arrived.
+    /// `DiffData::outcome() == BuildOutcome::Failed` on the rows that arrived, computed
+    /// by `arrive`.
     build_failed: bool,
     /// The reader is waiting on exactly this row, modulo span fields (`PaneLoader::awaiting`).
     awaited: bool,
@@ -950,6 +951,7 @@ mod tests {
     fn data() -> DiffData {
         DiffData::empty()
     }
+
     /// `oid`'s diff, put on screen under `b` as an install from any drain would.
     fn show(l: &mut PaneLoader, b: &KeyBasis, o: Oid) {
         let installed = l.install(&b.key(o), &mut data(), b, |_| false);

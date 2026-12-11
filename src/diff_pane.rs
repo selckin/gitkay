@@ -1,6 +1,7 @@
 //! The **diff pane**'s state, joined: the shown diff (`ShownDiff`), the reading
 //! position over it (`PanePosition`) and its colour pass (`PaneColour`). The app holds
-//! the three only inside `DiffPane`, and `DiffPane` lends no `&mut` to any of them.
+//! the three only inside `DiffPane`, and `DiffPane` lends no `&mut` to any of the three modules
+//! (`colour_parts()` lends only `&mut RowSpans`).
 //!
 //! The three were always driven together, and only `GitkApp` joined them: a content
 //! change was a three-call fan-out written at two sites, a stash a pair, and about ten

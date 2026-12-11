@@ -431,9 +431,12 @@ own module beside it, so what remains in `main.rs` is the UI and the wiring.
     `gitkay-colour-{k}` — because fancy-regex keeps its caches per thread-id slot for
     the life of the process, ~30 MiB per extra tokenizing thread. The foreground
     pre-highlight (≤ `PREHIGHLIGHT_CEILING`, on every same-oid rebuild) still tokenizes
-    on `gitkay-fg-*`.
+    on `gitkay-fg-*` — or, with no foreground worker at all, inline on the frame loop
+    (`dispatch_diff_load` runs `workers::diff_load_job` itself).
   - The UI thread tokenizes only as the last fallback (the highlight thread gone and a
-    thread of its own refused), under the line budget and a frame loop's clock
+    thread of its own refused; or no foreground worker, where the inline
+    `diff_load_job` pre-highlights ≤ `PREHIGHLIGHT_CEILING` and may split the patch pass
+    as `BuildFor::Reader`), under the line budget and a frame loop's clock
     (`FRAME_LOOP_HIGHLIGHT_BUDGET`, 50ms) from the file in view. What it does not reach is
     left PENDING, not sliced across frames — a resumed file restarts from its first line,
     so one longer than a frame would never finish — and a later pass finds it through
@@ -452,7 +455,8 @@ own module beside it, so what remains in `main.rs` is the UI and the wiring.
 **The diff pane's state** — pure; the app carries out what they answer.
 
 - **`src/diff_pane.rs`** — `DiffPane`, the one owner of the next two and of
-  `PaneColour`, held privately and lending no `&mut` to any of them: the app has no
+  `PaneColour`, held privately and lending no `&mut` to any of the three modules (`colour_parts()`
+  lends only `&mut RowSpans`): the app has no
   other way to reach them, so it is their only caller. They were always driven
   together and only the app joined them. Now every event that crosses them is one
   method here, and each reads the pane's OWN rows as they stand when it is told. That

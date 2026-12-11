@@ -3,9 +3,10 @@
 //!
 //! What lives here is what every builder shares and none may own: the store slot
 //! (published once the repo is fingerprinted), the textconv drivers, and the write
-//! policy (`worth_persisting`). The prefetch pool, the foreground workers and the
-//! frame loop's fallback all depend downward on it, where they used to import it from
-//! the crate root.
+//! policy (`worth_persisting`). The prefetch pool and the foreground workers depend
+//! downward on it, where they used to import it from the crate root; the frame loop's
+//! no-worker fallback reaches it through the foreground's own job,
+//! `workers::diff_load_job`.
 
 use std::sync::Arc;
 
