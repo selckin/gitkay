@@ -1776,244 +1776,61 @@ The invariants:
 
 ## Tests
 
-Each module carries its own `#[cfg(test)]` suite: `config` (TOML parsing +
-clamping), `highlight` (theme/palette resolution), `cli` (rev-vs-path
-classification + pathspec/title helpers), `cost` (the probe reporting blobs and not patches, totals across files, one-sided
-and driven deltas, the worktree side of an uncommitted delta charged at its `stat` size,
-the built sizes agreeing with the probe's, and measuring a row not moving its numbers), `worktree` (untracked files listed whole and ignored ones skipped, a path filter
-reaching into a new directory off one listing, a nested repository, both budgets and
-the walk limit, ignored-only directories, `status.showUntrackedFiles = no`), `emphasis` (word-diff laziness by window, block alignment and its
-fallback to pairs, the pass budget), `diff` (line/file lookups, content hashing, the progress a build reports as it goes — a
-control asserting the sink is untouched beforehand, since a `BuildEnv` dropped
-anywhere in the pipeline would leave the placeholder frozen at its defaults rather
-than fail — and the textconv substitution over real temp
-repos: the delta boundary a typechange breaks, the sweep — its synthesized header and
-the entry re-ordering that follows it — the two mode sources, the unmerged path
-that used to switch textconv off for the pane, the conflicted path whose null old oid
-used to fail the whole diff, the rename across a driver boundary that used to run
-the wrong converter, the converted output holding a NUL that libgit2 re-sniffed as
-binary, and — as a pure unit over a hand-built list, since the shape is about order
-alone — the scroll anchor's rung 4 against the swept entry the sweep leaves at the
-tail; and, likewise as pure units, `order_files`: the re-lay that moves the lines and
-the entries together, the bodyless entry that moves without rows, the idempotence
-every install rests on, the non-permutation refused whole rather than
-half-applied, the re-lay sharing the very same text arena chunk for chunk (it moves
-rows, never text), and a held copy — the highlight worker's `Arc` — keeping its old
-order across the re-lay; and the row container itself: `heap_bytes` held to exactly
-the row buffer at 20 B a slot plus the chunks' bytes and the summary's blocks over a real build (no dead
-text), rows of no text needing no chunk, a build that runs out of `u16` chunk
-indices failing rather than wrapping — at `DiffRows`, and through a real build under
-shrunk limits (`tests::with_build_limits`, a thread-local override `build_limits` reads
-on the building thread): `build_diff_data` returning the failed diff on both patch
-passes, and a split worker abandoning the split — and the split pass's merge measuring
-exactly what pushing the same rows does, both with the parts' text copied and with their
-chunks adopted; and `LineNoGutter`: the widths taken over a whole diff, the side no
-row carries being dropped whole, and every patch row filling exactly the width
-`chars()` promises — the two halves the pane reserves and draws with, which is
-what stops them drifting; and `wrap`, whose two mappings are checked against a
-brute-force layout over widths that straddle the boundary in both directions, plus
-the boundary itself — a line exactly as wide as its column takes one row and one
-byte more takes two — the slices tiling a line exactly, a multi-byte line slicing on
-character boundaries, the over-cap build falling back to the identity, and the two
-things TAB costs: no row of a tab-indented line drawing past the pane's columns
-(measured against an independent column count, and demonstrated to fail under a byte
-measure), and the block skip — agreeing with the per-line measure over blocks either
-side of the narrowest body and exactly on it, with tabs, a saturated count, the gutter
-on and off and the floor width, that narrowest body being the minimum over every
-`LineKind`, and the measure reading the text of only the lines it walks; and `side`,
-whose subject is a MAPPING rather than a filter — `Both`
-being the identity, each mode keeping exactly the other side's lines, a hidden line
-resolving to its run's collapse point, the runs strictly increasing in view row (the
-invariant both binary searches rest on), a run at the very start and a diff hidden
-entirely, `lines_of_rows` spanning the hidden lines it covers, an over-cap build
-falling back to the identity, and the composition with a real `WrapIndex` where the
-hidden run wraps too, so what it removes is its ROWS and not its lines; and `arena`,
-whose oracle is a `Vec<String>` that cannot get an offset wrong, driven by random
-pushes, reserved rows filled by `set`, nested marks and rewinds, and split-pass parts
-(built the same way, one level of their own parts included) appended anywhere — inside
-a mark later rewound too — under every `adopt_min` either side of 8-to-100-BYTE caps — runs of one-row parts
-alternating adopted and copied chunks among them, each append whose copies fit held to
-keeping the tail it found —
-so the shapes a 64 MiB cap meets on a huge diff happen within a few rows, and every row's
-tab count is held to a recount of the model's TEXT (runs of tabs either side of the `u8`
-saturating included); it also holds
-`heap_bytes` to exactly the rows' text, the one check that sees dead text a rewind left
-behind — plus pins for the first chunk growing and the tail allocated whole after the
-first seal — a rewound one included, checked after every write the oracle makes into the tail (a push, a `set`, a merge's copies) too —
-`with_capacity`, `finish` shrinking the rows, a row over the cap getting its
-own exactly-sized chunk while the tail keeps its slot, a rewind across a seal and one
-onto an empty tail (which starts a fresh tail rather than reviving the chunk pushed past
-it), a merge alternating adopted and copied parts filling ONE tail under one whole-cap
-reservation, a split part reading back
-the same adopted or copied (and adopted chunks moved, not copied), running out of `u16`
-chunk indices failing rather than wrapping — and staying failed across a rewind — the
-merge copying instead of adopting near that limit (pinned by allocation, since adopting
-there ends at the same chunk count), and an over-long row cut on a char boundary, counting the tabs it kept). `lines`' suite
-holds the summary to a brute-force recount from the text over about two and a half
-blocks of every row shape and over a `gather`ed permutation of them, and `tab_count` to
-the true count of a saturated row,
-`diff`'s `a_built_diff_answers_one_question` (the three outcomes and the precedence —
-no rows is `Failed` whatever else was recorded), with each consumer's reaction to them
-pinned where it lives — the LRU (`the_diff_cache_keeps_only_a_faithful_build`), the store,
-the warm (a `Failed` build not latched as unconverted), the arrival of a failed warm and
-the git reload's rebuild of an incomplete diff on screen — each demonstrated caught by
-breaking it; `config_reload` (one row per config key, each moving exactly the field it feeds, to the
-value the new config means, and back; a reformatted save, an unchanged unresolvable value
-and spelt-out defaults planning nothing; toolbar-owned settings never the config's; and a
-warning raised by the save that changed its source and not the saves after it — each rule
-demonstrated caught by breaking it), `commit_list` (fake oids, no repository: a rebuild keeping the selected commit and
-falling back to row 0 (and an empty list selecting nothing), a rebuilt reflog keeping the
-POSITION where by oid it would land on another entry for the same commit, the real list
-keeping the reader's choice off a provisional one but neither the app's own pick nor a
-choice off a real one, `--combined` at startup, an append extending the matches and the
-graph exactly as a whole install would and keeping the cursor, an append that cannot resume
-laying out again and keeping the selection, `select` reporting only a real move, matches
-stepping and wrapping, a query typed before the list arrived, and the `Rows` the history
-loader reads — each rule demonstrated caught by breaking it; plus the index maps, the branch
-highlight and the startup pick, moved with it),
-`shown_diff` (a hand-built diff in delta order: a replace laying the pane out in the
-sidebar's order with the rows renumbered and the line ranges and test flags derived from
-the laid-out files, `take` handing back the laid-out rows, colour and flags and leaving
-no layout behind, a re-lay reporting only rows that moved and dropping their emphasis,
-every rebuild of the rows moving the layout generation, and the span writers — each rule
-demonstrated caught by breaking it; plus the file-list builder's suite, moved with it),
-`pane_colour` (driven through its events alone, with hand-built rows and the test
-highlighter: one pass per change and only the current pass's end settling, nothing to
-colour settling at once, an install unsettling only a diff awaiting its pass, the pass
-seeded from the file in view, syntax off handing no job the highlighter it keeps, the
-band waiting for a highlighter, the first diff and the pane's pass and re-aiming on a new
-diff or a moved view, and the prewarm polled or replaced — each rule demonstrated caught by
-breaking it), `pane_loader` (driven through its events alone, over a real claim map and no repository:
-the row on screen not loaded again and an abandoned wait superseded, the pane cleared to
-nothing, the scroll plan, a bounce-back waiting on the foreground load still running —
-its progress included — and one that bailed redispatched, an unqueued or virtual load
-never waited on, the wait's clock kept across a burst, a wait surviving a span-only
-reload, a respanned or stale diff on screen, the install's two outcomes and its
-supersession, adoption — leaving and returning, a span-only key move keeping it, an
-install of another diff or of the key on screen ending it — the warm drain's frame order
-(a warm that sends and releases mid-drain installed, never rebuilt; one released without
-sending falling back), and `arrival`'s table row by row — each row a baseline with its one
-deciding fact flipped, every drop with its reason, the precedence where two rows match,
-and the retired `warm_disposition` truth table ported whole),
-`history_loader` (driven through its events alone, with fake oids: the four gates, both
-routes, the answers given without a load, an absent prefix answering its extensions and
-backspacing while a capped one and a rebuilt history are not remembered, a walk kept
-while the query extends it and abandoned otherwise, waiting behind a load in flight, a
-lost load retried once, a miss standing until the history could have changed it, a hash
-typed before the list, and the next page's gates and end — each rule demonstrated
-caught by breaking it), `pane_position` (driven through its events alone, with hand-built rows and no
-repository: a switch restoring both panes and an unvisited commit opening at the top, a
-rebuild's anchor resolving and moving the remembered line with it, an anchor dropped by
-another row's install and by a kept one, every selection dropping the pending targets,
-the sidebar's restore held back mid-load and the follow not undoing it, the page keys
-yielding to a pending target, replaced or re-laid content rebuilding both indices, and
-the four index/target transitions on their own — each rule demonstrated caught by
-breaking it), `stats_ledger` (driven through its events alone, never its fields: the two-phase offer,
-the reflog dedupe, the pane leaving its own virtual row out, an invalidation re-opening the
-gate before anything lands, a stale or short result re-opening it and a failure not, the
-install rule's refusals, the harvest refusing a diff counted another way — the shared
-driver cell read live — and the cross-writer orders: a toggle told before or after the
-outgoing harvest giving the same ledger, and a stale result, a harvest and a deferred
-`FilesOnly` landing in turn), `diff_provider` (the store written only for a slow, faithful build and read back, the
-speculative path alone capped, no store still building, and the drivers a build runs
-being the ones its own settings ask for), `diff_cache` (LRU eviction, and what `insert`/`retain_keys` hand back: the
-overwritten value, the LRU victims in order, the purged values), `reaper` (a disposed
-value is dropped on `gitkay-drop`, not the caller's thread; with no thread, or one that
-is gone, it is dropped inline), `diff_store`
-(codec round trips including a non-UTF-8 path, every tag and a diff `order_files`
-re-laid into a non-identity order, key derivation, load/save
-over real temp repos, the entry cap from both sides (the measured 76.5M-line shape
-refused from its line count alone, and a few enormous lines refused only after
-encoding), the VERSION 8 decode's refusals (a text block claimed past one chunk,
-refused before anything is sized by it; a row split inside a code point; lengths that
-do not sum to the block; trailing bytes; and the two that would panic on render rather
-than in decode — an Add/Del row with no one-byte marker for `LineRef::body`'s `[1..]`
-(empty, or a first character wider than a byte), and a file whose `diff_line_idx` is
-past the rows), each decoded row's tab count against a recount of its text (the one
-pass over the block handing every row exactly its share), VERSION 6 and 7 entries
-missing and being deleted through both `load` and `load_stats`, and the pruner's
-eviction + temp sweep),
-`word_diff` (LCS word
-alignment), `testcode` (test-path classification per convention, including the
-negatives a looser rule would catch — a test-SUPPORT package under `src/main/`, a
-directory merely containing `test`, an API `spec/` — and the Maven directory parse),
-`claims` (a duplicate claim refused and released on drop, a panicking holder
-included, only an adoptable warm adopted, and unadopting keeping the claim), `prefetch` (the coordinator's scheduling decisions, driven through its message
-protocol rather than by reaching into its fields: the heavy lane's two admission
-bounds and the stampede a whole dispatch would otherwise commit, the deferral round
-trip — and the band boundary it must not cross, the one way a superseded target can
-reach the live band — the conversion charge that keeps a driven row from being admitted
-as free, stats claiming, a warm claim's lifetime (held by its job, handed back to `finish`
-by a bookkeeping outcome and released only after the record, freed by a failed send), the
-every way a handed-off warm is delivered by the pool — coloured by the tokenizer (on its
-own channel, so an inline send cannot pass for it), left in the channel by an exiting
-tokenizer, or coloured inline when it is gone — each releasing the claim only after its
-send; an adopted warm delivered at once and uncoloured by the worker, and an adopted oversized or unconverted one sent uncacheable before its
-claim goes back (the unadopted control still dropped on the worker), and a warm the reader
-left unadopted — still claimed, adoptable again),
-`tokenizer` (the queue nearest the CURRENT anchor first — the `aim` the pool publishes
-— re-ranked when it moves and evicting the farthest, a warm evicted through `accept` or
-left in the queue by an exiting tokenizer delivered uncoloured and unclaimed, and an
-adopted warm delivered at once or ahead of the next pass), `commitgraph` (the file format, over fixtures this suite writes itself so it depends
-on no `git` binary: both on-disk shapes, a zeroed generation refused as the
-pre-2.19 marker it is, a chunk whose claimed end is past the real end of the file,
-and a chain naming anything but a hash — the file names the files to open and a
-repository is untrusted input; then the changed-path filters, where the hazard is that
-a writer and a reader sharing a WRONG hash agree perfectly, so the hash is pinned
-against vectors from a separate implementation — murmur3's own published ones, and
-git's two Bloom seeds over paths — and the rest asserts what a filter must never do:
-rule out a path the commit changed, or read a "too large" filter as anything but
-"maybe". **The check those cannot make is against git's own filters**, which needs a
-`git` binary and so cannot live here: it was run by hand over two repositories whose
-graphs git wrote with `--changed-paths` (13,424 and 4,336 commits, both hash versions),
-asserting across 223,910 changed paths that not one was ruled out — re-run that, not
-just the suite, before trusting a change to the hashing), `topo` (the walk: a brute-force topological oracle,
-the merge-grouping property a reader actually sees, a deliberately stale graph, the
-ancestry-closure guard, and `--first-parent`; each of the three mechanisms was
-demonstrated to fail a specific test when removed — and the parity that matters most
-is not in the suite at all, being a comparison against `git rev-list --topo-order`
-itself on the kernel, which is what any change here should re-run),
-`history` (the walk over real temp repos: the tail extension against a full walk,
-the provisional walk's agreement with the real one and the two orderings that break
-it, the path filter's parent rewriting, `--first-parent`, `--follow`, the reflog and
-the range endpoints, and `scope_notice` over every shortfall it names — driven
-through a whole `load_commits_inner` (`walk_notice`), so the `TipPaths` under test is
-the one the loader really computed, and each with a control asserting what the list
-still holds, since a notice that fires on a healthy view is the failure worth
-catching — sharing `main`'s
-`scope`/`summaries`/`real_commits` fixtures rather than keeping copies that drift), `textconv` (driver resolution and its re-resolution after `invalidate`, the
-runner's argument shape, its two bounds and the fork that used to defeat them, the
-hung-driver latch and the reload that re-arms it, the reported driver CHANGE that lets
-the two caches be dropped — including one carried by a key only libgit2 reads, which
-the map-based fingerprint missed, and one carried by `.gitattributes` alone, which a
-config-only fingerprint missed — the two independent file offsets that keep a late-writing
-grandchild out of the output, the conversion memo — including the basename and the
-script stamp that keep two paths and two script versions apart (a same-length re-save
-inside one mtime second included), the worktree the
-stamp of a relative command is resolved against and the bare command word that is not
-stamped against it at all — the temp copy's
-permissions, and the notes cache
-read out of fixtures written in git's own layout, flat and fanned out — every driver
-fixture a `/bin/sh` script, so the suite depends on nothing else), `apply` (the largest suite — hunk matching and error phrasing
-as pure units, then stage/unstage/revert end-to-end over real temp repos: renames,
-binaries, symlinks, modes, and every refusal the write layer owes the user), and `main` (graph
-layout, diff integration over temp repos, and UI helpers — including
-`loading_diff_text`, whose cases (three phases, and an adopted warm building in the
-background) are each a sentence the reader will stare at while they wait;
-the synchronous fallback's result decided like a worker's (a
-failed build not installed, a successful one unsettling colour); and
-the soft-wrap seam: a wrapped line's rows tiling it under one gutter,
-the spans rebased to the window each row draws, and — headless, through
-`show_virtualized_diff` itself — the pane laying out VISUAL rows while reporting
-LINES, with a `wrap: None` control that pins the default as the identity). The graph-layout suite uses fake
-OIDs via `oid(n)` — no real repo needed — and pins the layout invariants (lane
-stability, merge diagonals, convergence, out-of-scope-parent continuation
-lines; `grep 'fn test_' src/graph.rs` for the list), plus
-`layout_resume_matches_full_layout`, which pins the append contract. Change
-`layout_graph` only with that suite green. Its two fixtures — `oid(n)` and
-`commit(id, parents)` — stay in `main.rs`'s own suite, which is the larger user of
-both, and are `pub` so the graph suite can share them rather than keep a copy that
-drifts.
+Each module carries its own `#[cfg(test)]` suite; `cargo test -- --list` is the catalogue,
+and the test names say what each pins. What the names cannot say:
+
+- **The pure state modules' suites drive them through their events alone**, never their
+  fields — `commit_list`, `shown_diff`, `pane_colour`, `pane_loader` (over a real
+  `ClaimMap`), `history_loader`, `pane_position`, `stats_ledger`, `config_reload` — with
+  fake oids or hand-built rows and no repository, and **each rule there was demonstrated
+  caught by breaking it**. `pane_loader`'s `arrival` table is tested row by row, each row
+  a baseline with its one deciding fact flipped; `config_reload` has one row per config
+  key, moving exactly the field it feeds.
+- **Oracles, where an independent answer exists**:
+  - `arena` against a `Vec<String>` model driven by random pushes, `set`s, nested
+    marks/rewinds and split-pass parts, under 8-to-100-BYTE caps so the shapes a 64 MiB
+    cap meets happen within a few rows; `heap_bytes` held to exactly the rows' text (the
+    one check that sees dead text a rewind left behind), and each row's tab count to a
+    recount of the model's text.
+  - `lines`' summary against a brute-force recount, including over a `gather`ed
+    permutation.
+  - `wrap` against a brute-force layout over widths straddling the boundary, the TAB
+    case against an independent column count (demonstrated to fail under a byte
+    measure), and the block skip against the per-line measure.
+  - `side` composed with a real `WrapIndex` where the hidden run wraps too.
+  - `diffstat` against libgit2's `Diff::stats().to_buf()`, byte for byte, with a control
+    that the fixture really makes a copy.
+  - `datefmt` against real git `%ar` output.
+  - `topo` against a brute-force topological order — **but the parity that matters is
+    against `git rev-list --topo-order` on the kernel, outside the suite**; re-run it
+    for any change to the walk (see **The commit order**).
+  - `commitgraph` writes its own fixtures (no `git` binary), and pins the Bloom hash
+    against murmur3's published vectors and git's seeds, since a writer and reader
+    sharing a WRONG hash agree perfectly. **The check against git's own filters needs a
+    `git` binary and lives outside the suite**: run by hand over two repos git wrote with
+    `--changed-paths` (13,424 and 4,336 commits, both hash versions), asserting no
+    changed path of 223,910 was ruled out. Re-run it before trusting a hashing change.
+- **A control beside each assertion whose failure would be silent**: the progress sink
+  untouched before a build (a `BuildEnv` dropped mid-pipeline leaves the placeholder
+  frozen rather than failing); each `scope_notice` case asserting what the list still
+  holds (a notice firing on a healthy view is the failure worth catching), driven
+  through a whole `load_commits_inner` so its `TipPaths` is the loader's own; the soft
+  wrap seam's `wrap: None` pinning the default as the identity.
+- **Build limits can be shrunk** (`tests::with_build_limits`, a thread-local
+  `build_limits` reads on the building thread), so running out of `u16` chunk indices is
+  tested through a real build on both patch passes and a split worker.
+- **Each `BuildOutcome` reaction is pinned where it lives** — the LRU
+  (`the_diff_cache_keeps_only_a_faithful_build`), the store, the warm, a failed warm's
+  arrival, the git reload — and `a_built_diff_answers_one_question` pins the precedence.
+- **`history`'s suite shares `main`'s `scope`/`summaries`/`real_commits` fixtures**, and
+  the graph suite shares `main`'s `oid(n)` and `commit(id, parents)` (`pub` there), rather
+  than keeping copies that drift. The graph-layout suite runs on fake oids and pins lane
+  stability, merge diagonals, convergence and out-of-scope-parent continuation lines,
+  plus `layout_resume_matches_full_layout` for the append contract. **Change
+  `layout_graph` only with that suite green.**
+- `textconv`'s every driver fixture is a `/bin/sh` script, so the suite depends on
+  nothing else; its notes cache is read out of fixtures in git's own layout, flat and
+  fanned out.
 
 **A test that needs a real `egui::Ui` goes through `run_headless`, never a bare
 `ctx.run_ui`.** epaint `debug_assert!`s in `TexturesDelta::drop` that a frame's
@@ -2087,47 +1904,35 @@ naming it ties the fixture to `temp_repo`'s choice, and `set_head` on a branch t
 does not have succeeds (attached-unborn HEAD) only for the following `checkout_head` to
 panic on `GIT_EUNBORNBRANCH`.
 
-For the history: a developer's own `[diff "archive"]` used to be enough to turn a
-symlink fixture binary and a whitespace-only fixture into one with a patch body (a
-repo-local `diff.<name>.textconv` does not shadow a global `diff.<name>.binary`), and
-their `*.zip diff=archive` was enough to fail
-`a_repo_with_no_drivers_still_resolves_to_an_empty_map` outright. The same machine's
-`diff.noprefix` is why `header_prefixes` exists rather than a hardcoded `a/` — that one
-is a real-world case the app must handle, not merely a test hazard.
+The same machine's `diff.noprefix` is why `header_prefixes` exists rather than a
+hardcoded `a/` — a real-world case the app must handle, not merely a test hazard.
 
-`src/test_repo.rs` (`#[cfg(test)]`, so nothing lands in the binary) holds the temp-repo
-helpers the `apply`, `diff_store` and `main` suites share — `temp_repo` and
-`open_repo`/`confine_config_to_the_repo` (the isolation above),
-`write_file`/`stage`/
-`commit_index`/`commit_file`/`commit_bytes`/`commit_rename` to build history,
-`rename_file` to move a worktree file (its own helper rather than folded into
-`commit_rename`, because several tests edit the file *between* the move and the
-commit), `stage_gitlink`/`write_conflict_stages` to build the two index shapes that
-need a hand-rolled `git2::IndexEntry` — a submodule entry and a path left unmerged at
-stages 1/2/3 — `commit_at`/`commit_file_at` to state a commit's TIME and parents explicitly — the
-other helpers inherit `now()`, which stamps every commit in a test with the same
-second, so an ordering derived from time (the provisional heap walk sorts on exactly
-that field, and the shapes that break it are a parent dated newer than its child, or
-a merge base newer than the side branch below it) is unreachable without them —
-`remove_loose_object`/`corrupt_head` to break a repo the way a pruned odb or a bad HEAD
-does (the failure-to-read guards need them), `write_attributes` to change a fixed
-commit's diff without touching the commit (libgit2 reads `.gitattributes` from the
-working tree — the diff store's key depends on it), `set_config`/`write_driver` plus
-`driver_script` to stand up a whole textconv fixture (a `[diff "<name>"]` section, the
-`.gitattributes` line that selects it, and a `/bin/sh` script to run),
-`write_commit_graph` / `write_commit_graph_exact` /
-`write_commit_graph_with_changed_paths` / `write_commit_graph_with_bad_parent` to put a
-commit-graph beside a real repository
-— every column filled from the real commit, because **libgit2 reads this file** and a
-fixture that lies about a commit's parents corrupts `git2`'s own revwalk (measured:
-truncated to one commit); `_exact` deliberately writes an ancestry-UNCLOSED file, which
-the walk no longer refuses but merely stops at (see **The commit order**), and
-`_with_bad_parent` writes a position past the end of the chain, which it does refuse —
-that one is usable **only where nothing afterwards walks the repository through
-libgit2**, which does not truncate on a bad position but HANGS — and
-`read_file`/`index_blob`
-to assert on the worktree vs. the index separately. Add fixtures there rather than
-re-rolling them per module.
+`src/test_repo.rs` (`#[cfg(test)]`) holds the temp-repo helpers the suites share. Add
+fixtures there rather than re-rolling them per module:
+
+- `temp_repo`, `open_repo`, `confine_config_to_the_repo` — the isolation above.
+- `write_file`, `stage`, `commit_index`, `commit_file`, `commit_bytes`, `commit_rename`
+  build history; `rename_file` moves a worktree file (separate, because tests edit
+  between the move and the commit).
+- `commit_at`/`commit_file_at` state a commit's TIME and parents: the others stamp every
+  commit with the same `now()` second, which makes the time-ordered shapes that break
+  the provisional heap walk (a parent newer than its child, a merge base newer than the
+  side branch) unreachable.
+- `stage_gitlink`/`write_conflict_stages` hand-roll the two `git2::IndexEntry` shapes: a
+  submodule entry and a path unmerged at stages 1/2/3.
+- `remove_loose_object`/`corrupt_head` break a repo as a pruned odb or bad HEAD does,
+  for the failure-to-read guards.
+- `write_attributes` changes a fixed commit's diff without touching the commit (libgit2
+  reads `.gitattributes` from the worktree; the store key depends on it).
+- `set_config`, `write_driver`, `driver_script` stand up a textconv fixture: the
+  `[diff "<name>"]` section, the attributes line, a `/bin/sh` script.
+- `write_commit_graph`, `_exact`, `_with_changed_paths`, `_with_bad_parent` put a
+  commit-graph beside a real repo, every column filled from the real commit — **libgit2
+  reads this file**, and a lying one truncated `git2`'s own revwalk to one commit.
+  `_exact` writes an ancestry-UNCLOSED file (the walk stops at it); `_with_bad_parent`
+  writes a position past the chain (the walk refuses it), usable **only where nothing
+  afterwards walks the repo through libgit2**, which HANGS on it.
+- `read_file`/`index_blob` assert on the worktree and the index separately.
 
 The same rule covers the `DiffSettings` baselines, which are **two values, not five**:
 `diff::tests::base_settings` (every toggle off) and `crate::tests::probe_settings`
@@ -2143,11 +1948,10 @@ nothing, a whole-file revert keeping a later change to the same file). Keep that
 a new guard without a test proven to catch its removal is not covered.
 
 Assert through a **reopened** `Repository` when the thing under test is that a mutation
-reached `.git/index`. `repo.index()` returns the repo's cached in-memory index — the very
-object `stage_file`/`unstage_file` just mutated — so a test that reads it back passes with
-or without the `index.write()`. That blind spot is why the whole-file routes went
-unpinned; `stage_file_persists_to_the_index_file_on_disk` and its unstage twin are the
-ones that actually fail when the write is removed.
+reached `.git/index`: `repo.index()` is the cached in-memory index the write just
+mutated, so reading it back passes with or without the `index.write()`.
+`stage_file_persists_to_the_index_file_on_disk` and its unstage twin are the ones that
+fail when the write is removed.
 
 `bench_frame_after_install` (in `src/main.rs`, `#[ignore]`) times the UI frame that
 installs a big diff and the 20 after it, headless: a real `GitkApp` driven through
