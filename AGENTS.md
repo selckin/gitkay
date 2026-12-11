@@ -738,334 +738,217 @@ the handful of `DiffLine`s a builder assembles itself (header, file-name rows) o
   shape, which does not exist.
 
 ### Data Layer (`src/history.rs` + `src/diff.rs`)
-- `load_commits()` — **two walks, one order**. The plain scope and `--all` go through
-  `topo::TopoWalk` when the repo has a commit-graph it can use (`topo_oids`):
-  generation numbers make a lazy topological walk exact, so 200 rows off a
-  1.47M-commit kernel clone cost 1.0s instead of 45s, and 423ms instead of 44.8s
-  under `--all` (which git itself answers in 3.1s). Every other scope, every repo
-  without the file, and every graph the walk refuses, falls back to the `git2`
-  revwalk. **Whether the lazy path was taken is only knowable from inside that
-  choice** — a graph existing does not mean the walk accepted it — so nothing
-  predicts it from the side; see the provisional walk under **Startup & timing**. Both produce `git log
-  --graph`'s order — see **The commit order** below. Precomputed ref map either way
-- **A path filter is its own walk on top of that one** (`filtered_walk`, driven by
-  `lazy_filtered_walk` then `sorted_filtered_walk`): keep the commits whose diff
-  against their FIRST parent touches the pathspec, then rewrite each survivor's parents
-  to its nearest surviving ancestor, or every kept commit lands on its own lane. The
-  two drivers differ only in where the oids come from, so the kept rows are the same
-  subsequence either way — which is what makes the lazy one a speed change and nothing
-  else. **That rule is neither of git's**, and the plan this came from said it was:
-  `--full-history` keeps a commit differing from ANY parent (so it keeps a merge whose
-  conflict resolution took the mainline's side, which gitkay drops), and the default
-  simplification drops a merge treesame to any parent (so it drops a merge that brought
-  a change in, which gitkay keeps). Both checked against git on fixtures built for the
-  two shapes. gitkay's rule is the one that matches the DIFF PANE: every row in a
-  filtered view has a non-empty diff under that pathspec, and no row is listed whose
-  pane would be blank. The lazy driver **runs to completion**, and used to be bounded:
-  a filter, unlike every other scope, need not stop early, and the lazy walk once cost
-  more per commit than the sorted one, so past a share of the repository being wrong the
-  slow way was cheaper. Reading parents from `CDAT` inverted that — the per-commit work
-  is now the same code on both drivers, and what differs is a fixed cost each pays once
-  (the walk's own traversal, 5.5s over 191k commits and 13.3s over all 1.465M, against
-  libgit2's 59.8–72.4s ordering pass). On a kernel clone the lazy filter is 9.5s against
-  89.6s on a real path, 31.1s against 86.0s without changed-path filters, and — the row
-  the budget existed for — **43.1s against 170.3s on a mistyped path that walks
-  everything**. See `lazy_filtered_walk` for the table.
-  A ruled-out commit's object is **never read**: the loop needs only its parents, for
-  the rewrite to chain through, and the lazy walk hands those over with the oid
-  (`TopoWalk::next`) having read them once to build the indegree. On the kernel clone
-  that is 190,618 of 191,485 commits. The sorted driver has none to offer and pays
-  nothing for it, libgit2's ordering pass having already parsed every commit.
-  Both drivers consult the **changed-path Bloom filters** when the repo has them
-  (`PathBloom` → `commitgraph::ChangedPaths`), which is what turns the per-commit tree
-  comparison into a few bits: on that clone, 190,618 of 191,485 commits ruled out and
-  the touch test down from 7.0s to 1.2s. Its keys are built once, so `--follow` (whose
-  path moves) and a glob (which git never hashed) decline; a graph without `BIDX`/`BDAT`
-  — what `git gc` writes — declines too
-- `load_commits_tail()` — incremental extension for the plain (no path filter,
-  non-reflog) scope: re-runs the same deterministic walk (`history_revwalk` is the
-  single walk config — both walks must order identically for the resume to be sound),
-  skips the loaded prefix cheaply (oid iteration only, anchored on the last loaded
-  real commit's oid), and builds only the new tail. Returns `None` for scopes whose
-  parent rewrite / `@{n}` numbering are whole-list computations, or when the anchor
-  moved (repo changed) — callers then do a full walk
-- `build_ref_map()` — single pass over all refs, O(refs) instead of O(commits × refs)
-- `get_diff_data()` — diff lines with syntax classification + file list with per-file stats and line offsets.
-  **What a finished build is worth is ONE question, `DiffData::outcome()`, with three
-  answers (`BuildOutcome`):** `Faithful`; `Failed` — a git error returned
-  `DiffData::empty()`, no rows where a real build always has its header; and `Incomplete` —
-  rows, but a textconv driver could not be run or looked up, or an unreadable blob cut the
-  patch pass short. Every consumer matches all three with no `_` arm — `cache_diff`,
-  `worth_persisting`, `warm_row`, `built_stats`, the two arrival call sites and the git
-  reload — so a fourth kind does not compile until each decides what it means there; and
-  both caches log a refusal in one wording, `BuildOutcome::reason`. It was a public field
-  read in some places and a method in others, and adding the second kind meant finding
-  every site by hand. Two reactions differ on purpose, each stated on its arm:
-  `built_stats` counts a `Incomplete` diff (the sidebar beside the cell shows the same
-  fallback), and `warm_row` latches only a `Incomplete` row as unconverted (a `Failed` one
-  is a transient error with nothing to say about the next try). A failed build is kept
-  out of the LRU (`cache_diff`), the persistent store (`worth_persisting`) and every stats
-  harvest (`diff::built_stats`): served from any of them, a transient error (EMFILE, a pack
-  replaced under `git gc`) became a blank pane on every revisit and a "0 files" cell that
-  stood as a real answer. **Nor is one installed**: a failed build the reader is waiting
-  on clears the pane (`arrival`, rows 2 and 8). Installed, the empty diff became the key
-  on screen, and `load_selected_diff`'s identical-key return then refused every retry.
+- **`load_commits` — two walks, one order.** The plain scope and `--all` go through
+  `topo::TopoWalk` when the repo has a commit-graph it can use (`topo_oids`): 200 rows
+  off a 1.47M-commit kernel clone in 1.0s instead of 45s. Every other scope, every repo
+  without the file, and every graph the walk refuses falls back to the `git2` revwalk.
+  **Whether the lazy path was taken is only knowable from inside that choice** — a graph
+  existing does not mean the walk accepted it. Both produce `git log --graph`'s order
+  (see **The commit order**), with a precomputed ref map (`build_ref_map`, one pass over
+  all refs).
+- **A path filter is its own walk on top** (`filtered_walk`, driven by
+  `lazy_filtered_walk` then `sorted_filtered_walk`): keep the commits whose diff against
+  their FIRST parent touches the pathspec, then rewrite each survivor's parents to its
+  nearest surviving ancestor, or every kept commit lands on its own lane. The two drivers
+  differ only in where the oids come from, so they keep the same rows.
+  - **The keep rule is neither of git's**: `--full-history` keeps a commit differing from
+    ANY parent, the default simplification drops a merge treesame to any parent (both
+    checked against git). gitkay's rule matches the DIFF PANE: every row in a filtered
+    view has a non-empty diff under that pathspec.
+  - The lazy driver runs to completion: with parents read from `CDAT` its per-commit work
+    equals the sorted driver's, and it skips libgit2's ordering pass (on the kernel
+    clone, 9.5s against 89.6s on a real path, 43.1s against 170.3s on a mistyped one; see
+    `lazy_filtered_walk` for the table).
+  - A ruled-out commit's object is **never read**: the lazy walk hands its parents over
+    with the oid (`TopoWalk::next`).
+  - Both drivers consult the **changed-path Bloom filters** where the repo has them
+    (`PathBloom` → `commitgraph::ChangedPaths`; on the kernel clone, 190,618 of 191,485
+    commits ruled out). Keys are built once, so `--follow` and a glob decline, and so does
+    a graph without `BIDX`/`BDAT` (what plain `git gc` writes).
+- **`load_commits_tail` — the incremental extension** for the plain scope (no path
+  filter, not reflog): re-runs the same walk (`history_revwalk` is the single walk
+  config), skips the loaded prefix by oid anchored on the last loaded real commit, and
+  builds only the tail. `None` for scopes whose parent rewrite or `@{n}` numbering is a
+  whole-list computation, or when the anchor moved — callers then walk in full.
+- **What a finished build is worth is ONE question, `DiffData::outcome()`**
+  (`BuildOutcome`): `Faithful`; `Failed` — a git error returned `DiffData::empty()`, no
+  rows; `Incomplete` — rows, but a textconv driver could not be run or looked up, or an
+  unreadable blob cut the patch pass short. Every consumer matches all three with no `_`
+  arm (`cache_diff`, `worth_persisting`, `warm_row`, `built_stats`, the two arrival
+  sites, the git reload), so a fourth kind does not compile until each decides; both
+  caches log a refusal in one wording, `BuildOutcome::reason`.
+  - A failed build is kept out of the LRU, the persistent store and every stats harvest
+    — served from any of them, a transient error (EMFILE, a pack replaced under
+    `git gc`) became a blank pane on every revisit and a "0 files" cell. **Nor is one
+    installed**: a failed build the reader waits on clears the pane (`arrival`, rows 2
+    and 8), or `load_selected_diff`'s identical-key return would refuse every retry.
+  - Two reactions differ on purpose: `built_stats` counts an `Incomplete` diff (the
+    sidebar shows the same fallback), and `warm_row` latches only an `Incomplete` row as
+    unconverted (a `Failed` one says nothing about the next try).
 - **`hide_deleted` (toolbar) drops a fully deleted file's ROWS, never its entry.**
-  `hidden_deletions` answers once per build — `Deleted`, and no other delta on its path,
-  since libgit2 splits a typechange into a delete and an add sharing one (gitkay sets no
-  `include_typechange`) — and every emit site applies it through one `DeltaEmit`
-  (`src/diff/patch.rs`): the sequential print, a split worker and the textconv sweep each
-  open a delta through it, and a hidden one counts its lines (`count_patch_line`) without
-  keeping them — converted rows included, written and given back (`DeltaEmit::write`) —
-  leaving the bodyless entry (`diff_line_idx: None`) `ignore_ws` already produces, its
-  counts intact. So the sidebar's `-N`, the diffstat block and the stats column do not
-  move with the toggle. **The two generators stay two**: the sequential pass streams
-  `Diff::print`, where `Patch::from_diff` — what a split worker must use, one delta at a
-  time — holds every line of its delta in libgit2 before printing one, ~60 B a line on a
-  single-delta diff that cannot split anyway. **The merge takes a worker's entry through
-  `FileEntry::absorb_patch`, which destructures it exhaustively**, so a field added to
-  `FileEntry` does not compile until it is classified there; it was three assignments by
-  name, and its counts were once gated on a non-empty part, which brought every hidden
-  deletion back `-0` on any commit large enough to split.
-  **With rename detection off, a rename's old half IS hidden** — deliberately: git
-  itself then shows a rename as a delete and an add on two paths, and only a SHARED
-  path (the typechange split) is spared.
-  `both_patch_passes_hide_a_deletion_alike` pins both passes; note it builds with
-  `BuildEnv::SPLITTABLE`, because without `may_split` `parallel_patch_workers` declines
-  and the "split" iteration silently runs the sequential pass.
+  `hidden_deletions` answers once per build — `Deleted`, with no other delta on its path
+  (libgit2 splits a typechange into a delete and an add sharing one) — and every emit
+  site applies it through one `DeltaEmit` (`src/diff/patch.rs`): the sequential print, a
+  split worker and the textconv sweep. A hidden delta counts its lines without keeping
+  them, leaving the bodyless entry `ignore_ws` already produces, so the sidebar's `-N`,
+  the diffstat block and the stats column do not move with the toggle.
+  - **The two generators stay two**: the sequential pass streams `Diff::print`, where
+    `Patch::from_diff` (what a split worker must use) holds a delta's every line in
+    libgit2 first.
+  - **The merge takes a worker's entry through `FileEntry::absorb_patch`, which
+    destructures it exhaustively**, so a new `FileEntry` field does not compile until it
+    is classified there.
+  - With rename detection off a rename's old half IS hidden, as git shows it: only a
+    SHARED path is spared.
+  - `both_patch_passes_hide_a_deletion_alike` builds with `BuildEnv::SPLITTABLE`; without
+    `may_split` the "split" iteration silently runs the sequential pass.
 
 ### Startup & timing
-Startup work is structured so the window paints as soon as possible; the heavy/IO-bound
-parts run off the window-creation critical path. Threads: `gitkay-history` (+
-`gitkay-history-quick`, `gitkay-slow-walk`), `gitkay-probes`, `gitkay-fonts`,
-`gitkay-prewarm`, `gitkay-highlight` (one, long-lived; `gitkay-highlight-pass` only as its fallback),
-`gitkay-fg-{i}`, `gitkay-prefetch-coord` / `-{i}` / `-heavy-{k}`, `gitkay-colour-{k}`, `gitkay-cache-prune`,
-`gitkay-drop` (one, long-lived, spawned on first use; see `src/reaper.rs`).
+The window paints as soon as possible; heavy and IO-bound work runs off the
+window-creation path. Threads: `gitkay-history` (+ `gitkay-history-quick`,
+`gitkay-slow-walk`), `gitkay-probes`, `gitkay-fonts`, `gitkay-prewarm`,
+`gitkay-highlight` (one, long-lived; `gitkay-highlight-pass` only as its fallback),
+`gitkay-fg-{i}`, `gitkay-prefetch-coord` / `-{i}` / `-heavy-{k}`, `gitkay-colour-{k}`,
+`gitkay-cache-prune`, `gitkay-drop`.
 
 **> Most of what follows was found by MEASUREMENT, and several plausible
-"simplifications" have already been tried and were wrong. The measurements and the
-failed attempts are not written down anywhere — so treat each invariant below as
-the whole of the evidence, and change the startup path, either work pool or the
-diff store only with a fresh measurement in hand rather than on an argument that
-one of these could be simpler.**
+"simplifications" have already been tried and were wrong. Treat each invariant below as
+the whole of the evidence, and change the startup path, either work pool or the diff
+store only with a fresh measurement in hand.**
 
-The invariants:
+**The history walk**
 
-- **No IO runs inline in `GitkApp::new`** — window creation blocks until the creator
-  returns. Everything expensive is prefetched on a thread or deferred to a later frame
+- **No IO runs inline in `GitkApp::new`** — window creation blocks until it returns.
+  Everything expensive is prefetched on a thread or deferred to a later frame
   (`pending_fonts` / `apply_pending_history` / `StartupDiff`).
-- **The FALLBACK history walk is not cheap and must never be awaited.** *Any* sorted
-  libgit2 revwalk parses the whole history before yielding row one — 1.6s on a
-  67k-commit repo, **45s and 1.79GB of peak RSS on a 1.47M-commit one**, regardless of
-  the row limit. Do not "simplify" the deferred install back to a blocking `recv()`.
-  The lazy walk is fast, but it does not cover every scope and needs a file the repo
-  may not have, so the deferral protects the case that still happens.
-- **libgit2 cannot be made lazy, and a commit-graph does not help it ORDER.** Measured
-  45.1s without the file and 45.3s with it, on the same repo and query. Nothing in
-  `git2` exposes the format either. That is why `commitgraph.rs` parses it and
-  `topo.rs` walks with it, rather than either being a flag passed to libgit2. **It does
-  read the file for parents**, though — a hand-written test fixture whose parent columns
-  said "no parent" truncated `git2`'s own revwalk to one commit — so a fixture graph
-  must describe its commits truthfully or the walk a test compares against is the wrong
-  one (`test_repo::write_graph_of` fills every column from the real commit).
-- **gitkay does not write a commit-graph, and keeps no generation cache of its own** —
-  it says the file is absent and names the command (`commit_graph_advice`, its own
-  `warn` line under its own latch, `GRAPH_ADVICE_REPORTED`). **That line quotes no
-  measurement**: the reader cannot act on a file size, and a line of figures about
-  somebody else's clone reads as diagnostics about gitkay rather than as a suggestion
-  about their repository. It says what the thing IS — a standard git file, which `git
-  gc` writes unasked, so a fresh clone has simply not got one yet — because "no
-  commit-graph" is not a fault the reader caused. The numbers stay in that function's
-  doc, which is where they justify the advice rather than deliver it; the two claims
-  about git's own behaviour there were verified against git 2.55.0, not read off the
-  documentation. That gitkay writes none is a measurement, not a preference: traversing the kernel's history through `git2` to compute generations
-  costs **62.8s** against the 45s walk it would replace, because `find_commit` parses
-  every commit object out of the pack — the exact cost the format exists to eliminate,
-  and what lets `git commit-graph write --reachable` do the same job in 35s. So a cache
-  would make the FIRST open of a graph-less repository slower than doing nothing, and
-  only pay from the second launch — which is when one `git` command would also have
-  paid, faster, and to every other tool's benefit. There are **four cases**, because a
-  path filter also wants the changed-path index, which only `--changed-paths` writes, so
-  a repository whose graph lacks one is worth a word — but only when a pathspec is what
-  was slow. **Each half is gated by the code that would do the gaining, and neither
-  gate is re-derived from the scope.** `topo_scope` gates the LAZINESS — naming a fix
-  for a scope that would ignore the file is a false promise, which is why the line did
-  not exist before the lazy walk did. `PathBloom::applicable` gates the INDEX, and it
-  is a wider scope but not every scope: `sorted_filtered_walk` opens the filters for a
-  range as readily as for the plain one, so a range saves the same tree comparisons
-  whether or not a graph exists — but `--follow` moves its path as the walk descends
-  and a glob is not a path git ever hashed, and `PathBloom::of` builds keys for
-  neither. Both were being offered `--changed-paths` — minutes of writing for a file
-  their walk declines — while `commit_graph_advice` asked the *scope* about the index
-  instead of asking `PathBloom`; that predicate is `applicable` precisely so the two
-  cannot drift, and a fourth decline reason added to `PathBloom` reaches the advice by
-  construction. So a filtered scope gets an answer whether or not it would walk lazily
-  and whether or not a graph exists, but only where something would read the file, and
-  the sentence it gets promises exactly the halves its own walk would gain. Same lesson
-  as `WalkCost::of` below: the fact belongs to the code that acts on it.
-- **A slow walk says so WHILE it runs, not only once it is over** — the end-of-walk
-  report arrives 57s after the window on a 1.47M-commit clone, by which time the wait it
-  explains is finished. `arm_slow_walk_notice` is a thread the two slow branches arm
+- **The FALLBACK history walk must never be awaited.** Any sorted libgit2 revwalk parses
+  the whole history before yielding row one — 1.6s on 67k commits, **45s and 1.79GB peak
+  RSS on 1.47M**, whatever the row limit. Do not turn the deferred install back into a
+  blocking `recv()`.
+- **libgit2 cannot be made lazy, and a commit-graph does not help it ORDER** (45.1s
+  without the file, 45.3s with). Hence `commitgraph.rs` parses it and `topo.rs` walks
+  with it. **libgit2 does read the file for parents**, so a test fixture graph must
+  describe its commits truthfully (`test_repo::write_graph_of` fills every column from
+  the real commit; a lying one truncated `git2`'s own revwalk to one commit).
+- **`Sort::NONE` is WRONG — do not retry it.** ~150× faster, and it emits parents before
+  children on git.git past row 252. Test any ordering change against git.git at 700+
+  rows, checking parent-before-child.
+- **gitkay writes no commit-graph and keeps no generation cache** — it says the file is
+  absent and names the command (`commit_graph_advice`, its own `warn` under its own latch,
+  `GRAPH_ADVICE_REPORTED`). A cache would make the first open of a graph-less repo slower
+  than doing nothing (computing generations through `git2` is 62.8s against the 45s walk,
+  `find_commit` parsing every object), and pay only from the second launch, when one
+  `git commit-graph write` would have paid faster and for every tool.
+  - The line quotes no measurement and says what the file IS (standard, written by
+    `git gc` unasked), because "no commit-graph" is not a fault the reader caused. The
+    figures stay in that function's doc.
+  - **Each half of the advice is gated by the code that would gain**: `topo_scope` gates
+    the laziness, `PathBloom::applicable` the changed-path index (`--changed-paths`). A
+    range uses the filters as readily as the plain scope; `--follow` and a glob use
+    neither. Neither gate is re-derived from the scope, so a fourth decline reason in
+    `PathBloom` reaches the advice by construction.
+- **A slow walk says so WHILE it runs**: the end-of-walk report lands 57s after the
+  window on the kernel clone. `arm_slow_walk_notice` is a thread the two slow branches arm
   (`SLOW_ORDERING_NOTICE`, `SLOW_FILTER_NOTICE`) that waits out `SLOW_HISTORY_WALK` and
-  speaks only if the walk is still going; the walk's own stack frame owns the sender, so
-  every exit path — panic included — cancels it, and nothing is ever sent through the
-  channel. It cannot be predicted, only timed: the same branch is 17ms at 13k commits.
-  The advice goes to whichever reporter gets there first, which is why it has a latch of
-  its own, taken only when there is something to print — latching on a scope with no
-  advice would silence the next scope that has some.
-  **No early sentence may describe the window**: the notice fires at
-  `SLOW_HISTORY_WALK` and a stand-in lands at `PROVISIONAL_HISTORY_DELAY`, 300ms
-  earlier, while a watcher rebuild leaves the PREVIOUS list up for the whole walk — and
-  the thread reporting knows neither. It shipped saying "before the first row can be
-  drawn" over a list that was already on screen. What each sentence names is the work,
-  plus the stand-in where one was arranged.
-  **Which sentence, and whether there is one at all, is the WALK KIND's answer rather
-  than the branch's.** A branch declares a `WalkKind` where it begins; that arms the
-  notice (`early_notice`, `None` for the lazy walk) and it is what the branch's `Walked`
-  is built from at the end. Those were two independent statements — a literal chosen by
-  hand at the top, a variant produced fifty lines below — so one walk could be described
-  two ways, or, worse, a branch could arm nothing and leave the window silent for the
-  whole 57s. A branch that declares no kind now fails to compile.
-- **Every input to the report is a fact the walk RECORDED, and the scope is not one of
-  them.** `WalkCost::of` takes a `Walked` and `stood_in`; reading either back off the
-  scope has been wrong in a way that reached the screen. `Walked` is **produced by the
-  branch chain as an expression**, not written into a `let mut` above it — a default
-  there is a fact held by convention, and a fourth walk strategy would inherit "sorted"
-  for free and report itself as an ordering pass, which is the same mistake as inferring
-  it, arriving from the default instead. `Walked::Lazily` makes the report answer `None`:
-  a lazy walk crosses the 500ms threshold on a large repository (660ms for 200 rows on
-  that clone, the rest being each row's own commit read out of the pack) and was handed
-  the sorted walk's sentence, "the whole history walked and sorted" for a walk that did
-  neither, SPENDING the once-per-process latch on the one case with no lever to name.
-  `stood_in` is whether a provisional list was actually arranged, where
-  `provisional_scope(scope)` is equally true of a rebuild that runs none and so promised
-  a "best-effort pass" that never happened. Same lesson as the provisional walk below: a
-  commit-graph existing says nothing about which walk ran.
-- **`Sort::NONE` is WRONG — do not retry it.** ~150× faster and emits *parents before
-  children* on git.git past row 252, which breaks the graph layout invariant. Test any
-  ordering change against git.git at 700+ rows, checking parent-before-child.
-- **The provisional walk is an approximation, and it is TOLD when it is needed rather
-  than predicting it.** A provisional list (`CommitList::is_provisional`) blocks the scroll extension until the
-  real walk lands; it is deliberately unmarked in the UI. Its whole purpose is covering
-  an intolerably slow walk, so racing one that is both exact and fast could only
-  reintroduce the reshuffle it exists to avoid — but "is the real walk the lazy one?"
-  cannot be answered from the side. It was, by asking whether a commit-graph exists,
-  and existing is not the question: `TopoWalk` refuses a file it cannot read a parent
-  out of, `load_commits_inner` then falls back to the sorted revwalk, and the
-  stand-in had already been declined — a blank window for the 57s that walk takes on a
-  1.47M-commit clone. So `load_commits_inner` sends a `ProvisionalGo` at the moment it
-  enters the sorted branch, and the quick thread blocks until it arrives; a dropped
-  sender (lazy path taken, walk dead, scope ineligible) ends that thread having sent
-  nothing, which the deadline already handles. Waiting costs nothing — the go-ahead
-  precedes the ordering pass, so the two overlap exactly as they did when they raced.
-  Only the scope gate is asked ahead of time (`provisional_scope`, at the one place the
-  channel is created), because it is a property of the command line and not of the
-  walk. **The sender exists only once the quick thread really spawned**, so `Some(go)`
-  means "something is waiting to stand in" by construction: built before the spawn was
-  known to succeed, a failed spawn left the walk reporting a best-effort pass over a
-  window where nothing was ever displayed. That thread also opens its `Repository`
-  BEFORE it waits, so the open overlaps the real walk's prelude instead of landing in
-  front of the stand-in — one wasted open on the lazy path, against tens of ms off a
-  blank window with a 200ms budget.
-- **A scroll extension must come from the same walk as the prefix it extends.** Not an
-  optimisation: resuming a topological prefix from a date-ordered walk would splice two
-  orderings and draw a parent above its own child. `load_commits_tail` picks its walk
-  the same way `load_commits` does, and the anchor check is a second line, not the
-  first.
+  speaks only if the walk is still going; the walk's stack frame owns the sender, so every
+  exit, panic included, cancels it. It can only be timed, not predicted.
+  - The advice goes to whichever reporter gets there first; its latch is taken only when
+    there is something to print.
+  - **No early sentence may describe the window**: a stand-in lands 300ms before the
+    notice (`PROVISIONAL_HISTORY_DELAY`), and a watcher rebuild keeps the PREVIOUS list
+    up for the whole walk — the reporting thread knows neither. Each sentence names the
+    work, plus the stand-in where one was arranged.
+  - **Which sentence is the WALK KIND's answer**: a branch declares a `WalkKind` where it
+    begins, which arms the notice (`early_notice`, `None` for the lazy walk) and builds
+    its `Walked` at the end. A branch that declares no kind fails to compile.
+- **Every input to the walk report is a fact the walk RECORDED, never the scope.**
+  `WalkCost::of` takes a `Walked` and `stood_in`. `Walked` is produced by the branch chain
+  as an expression, not a `let mut` default a new strategy would inherit.
+  `Walked::Lazily` answers `None` (a lazy walk can cross the 500ms threshold, and has no
+  lever to name). `stood_in` is whether a provisional list was actually arranged —
+  `provisional_scope(scope)` is also true of a rebuild that runs none.
+- **The provisional walk is an approximation, and it is TOLD when it is needed.** A
+  provisional list (`CommitList::is_provisional`, unmarked in the UI) blocks the scroll
+  extension until the real walk lands. Racing an exact, fast walk could only reintroduce
+  the reshuffle it exists to avoid, and whether the real walk is lazy cannot be answered
+  from the side (`TopoWalk` can refuse a graph that exists). So `load_commits_inner`
+  sends a `ProvisionalGo` as it enters the sorted branch, and the quick thread blocks on
+  it; a dropped sender ends that thread having sent nothing. Only the scope gate is asked
+  ahead (`provisional_scope`, where the channel is created). **The sender exists only
+  once the quick thread really spawned**, so `Some(go)` means something is waiting to
+  stand in. That thread opens its `Repository` BEFORE it waits, overlapping the real
+  walk's prelude.
+- **A scroll extension must come from the same walk as the prefix it extends** — a
+  topological prefix resumed from a date-ordered walk draws a parent above its child.
+  `load_commits_tail` picks its walk as `load_commits` does; the anchor check is a second
+  line.
+
+**The work pools**
+
 - **Speculative work stands down until the first diff is on screen**
-  (`awaiting_first_diff`) — and that predicate must ask `StartupDiff` too, not just
-  the pane loader's wait: the first frame paints the list before dispatching any diff.
-- **The work pool is an actor.** One `Coordinator` thread owns every scheduling
-  decision and its fields are private; `PoolHandle` is the only way in. No mutexes, no
-  lock ordering. Do not spawn a pool per dispatch — concurrency was unbounded that way.
-- **The heavy lane is separate threads, admitted against memory**, with two bounds that
+  (`awaiting_first_diff`), and the predicate must ask `StartupDiff` too, not just the
+  pane loader's wait: the first frame paints the list before dispatching any diff.
+- **The pool is an actor.** One `Coordinator` thread owns every scheduling decision and
+  its fields are private; `PoolHandle` is the only way in. No mutexes, no lock ordering.
+  Do not spawn a pool per dispatch — concurrency was unbounded that way.
+- **The heavy lane is separate threads, admitted against memory**, by two bounds that
   fail differently: our own commitments against a budget fixed at startup (stops a
   stampede), and one row's need against a live reading (notices a busy machine). Do not
-  swap those pairings — each has already been a bug. The budget fixed at startup is `HEAVY_SHARE_PERCENT` (25%) of `mem::usable_bytes`, not all of it — measured: with all of it, eight single-blob warms on a 23 GB-spare machine peaked the process at 9.1 GB — and the thread count follows it (`prefetch_heavy_workers`). **A row that does not RUN must
-  still log**: everything that runs logs twice and everything that waited logged
-  nothing, so a commit left cold — and its stats cell left blank — was indistinguishable
-  from one never queued. `report_outstanding` (queue depth, on change) plus a line for
-  each way `next_heavy` declines.
-- **The patch pass splits across threads for the build a reader is waiting on**, and
-  only there. Each worker opens its own `Repository` and rebuilds the diff — git2's
-  `Diff` is not `Sync`, so there is nothing to share — then generates its share of the
-  deltas with `Patch::from_diff(i)`, which is byte-for-byte what `Diff::print` emits for
-  that delta (pinned over a binary, a rename, a typechange and an `ignore_ws`-suppressed
-  delta, because git2 documents `from_diff` as returning `Ok(None)` for a binary file
-  and the fixtures say otherwise). Measured end to end through `get_diff_data` on a real
-  repository of gigabyte blobs — and in the running app, where the build
-  `performance.md` records at 74.1s now takes **17.4s**: **80.1s → 17.9s (4.5x)** on a 37-file 3.2GB commit,
-  3.7x on a 16-file 2.5GB one, and **1.00x on a single-blob commit**, which is the shape
-  that cannot gain and does not lose.
-  **Workers CLAIM their next delta from a counter rather than taking a fixed share.**
-  Deltas differ enormously in cost — one file was 14.4s of a 54.1s pass and the next
-  14.0s — so a round-robin split loses to whichever worker draws two heavy ones: it
-  measured 2.75x where claiming measures 3.67x, on the same commit, against a floor of
-  3.76x.
-  `RowCostProbe::parallel_ceiling` is `total / max` over BYTES and is a **lower bound**
-  on what is available, not an upper one: cost tracks changed lines as much as bytes, so
-  the largest blob is not the slowest delta — measured 55.7 MB/s for an 871MB file
-  against 17.9 MB/s for a 97MB one in the same commit, which is why all three
-  multi-delta commits beat their byte ceiling. The real floor is the slowest single
-  delta.
-  **Every clause of `parallel_patch_workers` is load-bearing**, and two of them are not
-  obvious. A worker rebuilds the diff, so the source must be a TREE — a commit or a
-  range — since a rebuild over a moving working tree could see a different delta list
-  and attribute one file's rows to another; and the rebuild re-runs `detect_similar`,
-  which is ~300ns on a commit of modifications and **6.29s** on one made of add/delete
-  pairs of large blobs, so the pass that just ran hands its measured cost forward
-  (`DETECT_SIMILAR_COST`) and a build that paid it does not split.
-  A worker that cannot reproduce the delta list abandons the attempt and the sequential
-  pass runs — the only answer that cannot render the wrong file's rows.
-  **The split doubles peak memory, and `workers_within_memory` is what scales that
-  with the machine.** Measured on a 2.49GB commit: 3.82GB resident sequential against
-  7.59GB split, because the workers hold their deltas' blobs at once where the
-  sequential pass holds one at a time — and the foreground build is deliberately not
-  admitted against memory, being the row the reader clicked, which was safe while it
-  read one delta at a time. Every worker is charged the largest delta doubled (`diff::BLOB_HOLD_MULTIPLE`, the
-  one charge the heavy lane's `heavy_need` makes too), against
-  the same live `mem::usable_bytes` reading the heavy lane uses, so a constrained
-  machine degrades toward the sequential pass. **It is not a cap on the peak**: six
-  workers and eight both peaked at 7.59GB there, the commit's bytes sitting in three
-  dominant deltas that any worker count above three has in flight together. Capping
-  that needs admission per DELTA, which is `heavy_fits`'s shape and wants its own
-  measurement.
-  **The size gate reads every delta, and a 64-delta cap was tried and removed.** It
-  looked free — the probe is an odb header read per side, and capping took an all-loose
-  1000-file fixture's gate from 26ms to 1.4ms — but it declines any diff whose bytes are
-  spread thinly, and that is not the shape with nothing to gain: the kernel's SPDX sweep
-  is 11,139 files with no delta over 616KB and splits **2.60x**, which the cap gave up
-  to save 58ms of a 3.58s build. Uncapped the cost is self-limiting, the probe and the
-  build both scaling with the delta count — 0.46% of a 2,044-delta build, 1.6% of an
-  11,139-delta one, and two deltas' worth on the blob-heavy commits, which exit early.
-  Two things a split pass must carry back that the sequential one reads off the shared
-  diff afterwards: the per-file counts, and the **binary sizes** the diffstat block
-  prints, which libgit2 fills in as it loads each blob and so exist only in the copy of
-  the diff that did the loading.
-- **A diff's cost tracks bytes read, not changed lines** — a 3-line patch inside a 265MB
-  file is ~11s. Rows are probed (`diff::probe_row_cost`) before being built, and a
-  driven row (textconv) is costly whatever its size. **Rename detection reads those
-  bytes a SECOND time**: `find_similar` hashes blob content to score add/delete pairs,
-  which roughly doubles the build on a commit made of them (~25ms/MB; four 128MB files
-  measured 12.8s) and costs ~300ns on a commit that only modifies files. So the
-  dimension is `total_blob_bytes`, not `deltas` — an earlier version of this file
-  guessed the opposite from `rename_limit`, which bounds the file count and not the
-  bytes. `scoped_diff` logs the split past `SLOW_DETECT_SIMILAR`. **One type carries
-  that measurement both ways**: `RowCostProbe` is built from the odb headers *before* a
-  build (`probe_deltas`, what the scheduler decides on) and read back off the pass's own
-  `DiffFile::size`s *after* one (`from_built_sizes`, what the slow-build report and its
-  `parallel_ceiling` print), with `charge_delta` the one place the three dimensions are
-  accumulated. `max_delta_bytes` counts a DELTA and not one side, because a delta is
-  what xdiff holds at once and what a parallel patch pass could never split — it is the
-  floor the ceiling is taken against.
-- **A commit oid does NOT determine its diff.** The persistent store's `StoreContext`
-  folds in the git dir, an attributes fingerprint, the diff-affecting config and the
-  crate version. That list has been wrong three times — extend it, don't trust it.
+  swap the pairings — each has been a bug. The startup budget is `HEAVY_SHARE_PERCENT`
+  (25%) of `mem::usable_bytes` (with all of it, eight single-blob warms peaked at 9.1 GB
+  on a 23 GB-spare machine); the thread count follows it (`prefetch_heavy_workers`).
+  **A row that does not RUN must still log** — `report_outstanding` (queue depth, on
+  change) and a line for each way `next_heavy` declines — or a commit left cold is
+  indistinguishable from one never queued.
 - **Every diff-load worker exit reports a `DiffLoadResult`** — success, failure,
-  supersession or panic. The pane loader's wait and its record of running loads both
-  depend on it. An adopted wait has no worker to report: it relies on the warm's claim
-  instead, the drain dispatching the foreground load once that claim is gone with nothing
-  installed (see `pane_loader.rs` under **Architecture**).
+  supersession or panic; the pane loader's wait depends on it. An adopted wait relies on
+  the warm's claim instead (see `pane_loader.rs`).
+
+**The cost of a diff**
+
+- **A diff's cost tracks bytes read, not changed lines** — a 3-line patch inside a 265MB
+  file is ~11s. Rows are probed (`diff::probe_row_cost`) before being built, and a driven
+  (textconv) row is costly whatever its size. **Rename detection reads those bytes a
+  SECOND time** (`find_similar` hashes add/delete pairs: ~25ms/MB on a commit made of
+  them, ~300ns on one that only modifies), so the dimension is `total_blob_bytes`, not
+  `deltas`. `scoped_diff` logs the split past `SLOW_DETECT_SIMILAR`. **One type carries
+  the measurement both ways**: `RowCostProbe` from odb headers before a build
+  (`probe_deltas`) and from the pass's own sizes after (`from_built_sizes`), accumulated
+  in one place (`charge_delta`). `max_delta_bytes` counts a DELTA, not a side: what xdiff
+  holds at once, and what a split pass cannot divide.
+- **A commit oid does NOT determine its diff.** The store's `StoreContext` folds in the
+  git dir, an attributes fingerprint, the diff-affecting config and the crate version.
+  That list has been wrong three times — extend it, don't trust it.
+- **The patch pass splits across threads for the build a reader is waiting on**, and
+  only there. Each worker opens its own `Repository` and rebuilds the diff (git2's `Diff`
+  is not `Sync`), then generates its deltas with `Patch::from_diff(i)`, byte-for-byte what
+  `Diff::print` emits (pinned over a binary, a rename, a typechange and an
+  `ignore_ws`-suppressed delta, though git2 documents `Ok(None)` for a binary). Measured:
+  80.1s → 17.9s (4.5x) on a 37-file 3.2GB commit, 3.7x on a 16-file 2.5GB one, 1.00x on a
+  single blob, which cannot gain and does not lose.
+  - **Workers CLAIM their next delta from a counter**, not a fixed share: delta costs
+    vary enormously, and round-robin measured 2.75x where claiming measures 3.67x
+    against a floor of 3.76x.
+  - `RowCostProbe::parallel_ceiling` (`total / max` over bytes) is a **lower bound** on
+    what is available: cost also tracks changed lines, so the largest blob is not the
+    slowest delta. The real floor is the slowest delta.
+  - **Every clause of `parallel_patch_workers` is load-bearing.** The source must be a
+    TREE (a commit or a range): a rebuild over a moving worktree could see another delta
+    list and give one file's rows to another. The rebuild re-runs `detect_similar` (6.29s
+    on a commit of large add/delete pairs), so the pass hands its measured cost forward
+    (`DETECT_SIMILAR_COST`) and a build that paid it does not split. A worker that cannot
+    reproduce the delta list abandons the split for the sequential pass.
+  - **The split doubles peak memory** (3.82GB sequential against 7.59GB on a 2.49GB
+    commit), and `workers_within_memory` scales it to the machine: each worker is charged
+    the largest delta × `diff::BLOB_HOLD_MULTIPLE` (the heavy lane's charge too) against
+    the live `mem::usable_bytes`. **It is not a cap on the peak** — six workers and eight
+    both peaked at 7.59GB; capping that needs admission per delta.
+  - **The size gate reads every delta.** A 64-delta cap was tried and removed: it
+    declined thinly spread diffs that gain (the kernel's 11,139-file SPDX sweep splits
+    2.60x) to save 58ms of a 3.58s build. Uncapped, the probe scales with the build.
+  - A split pass carries back what the sequential one reads off the shared diff: the
+    per-file counts, and the **binary sizes** the diffstat prints, which exist only in
+    the copy of the diff that loaded the blob.
 
 ### The commit order
 
