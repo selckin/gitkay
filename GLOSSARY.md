@@ -5,6 +5,33 @@ below. These are the names its parts go by.
 
 ## Language
 
+**Diff pane**:
+The lower pane, showing the selected row's diff beside its file list.
+_Avoid_: diff view, patch view
+
+**Wait**:
+The **diff pane** expecting a diff it does not show yet. A selection arms it; an
+install, a failure, or the reader moving on ends it.
+_Avoid_: loading state, pending load
+
+**Foreground load**:
+Building the diff of the row the reader has selected, which the **diff pane** waits on.
+_Avoid_: diff job, background load
+
+**Warm**:
+Building a diff speculatively, for a row near the reader that nobody has selected yet,
+so it is ready if they do.
+_Avoid_: prefetch job, background load
+
+**Prefetch band**:
+The rows around the commit list's view that are **warmed**.
+_Avoid_: prefetch window, neighbourhood
+
+**Adopted warm**:
+A **warm** of the selected row that the **diff pane** waits on instead of starting a
+**foreground load** of its own.
+_Avoid_: reused warm, shared build
+
 **Stats column**:
 The per-commit change counts the commit list shows beside each summary: files changed,
 and lines added and removed.
