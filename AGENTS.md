@@ -763,9 +763,11 @@ progress. An uncacheable result is installed if still awaited and otherwise drop
 reader's diff, cached on stash like any diff they opened. An adopted `Unconverted` result is
 installed as the raw-content fallback (`BuildOutcome::FellBack`), not retried — what a
 foreground build would have shown. A warm nobody adopted still drops its oversized and
-unconverted rows on the worker. The PANE's side of adoption — when a click adopts a warm, how a wait on one ends, and the fallback when it ends undelivered — is `pane_loader`'s; see that module. A warm's colour pass is handed to the `gitkay-colour-{k}` tokenizer
-(`SPECULATIVE_TOKENIZERS`) together with the built diff and the row's in-flight claim, and
-the worker returns at once. The tokenizer keeps up to `TOKENIZER_QUEUE_CAP` warms ordered
+unconverted rows on the worker. The PANE's side of adoption — when a click adopts a warm, how a wait on one ends, and the fallback when it ends undelivered — is `pane_loader`'s; see that module. A warm's colour pass is handed to the tokenizer (`src/prefetch/tokenizer.rs`) together
+with the built diff and the row's in-flight claim, and the worker returns at once),
+`src/prefetch/tokenizer.rs` (the speculative tokenizer: the `gitkay-colour-{k}` threads
+(`SPECULATIVE_TOKENIZERS`) a warm's colour pass is handed to, its queue and every way it
+delivers a warm. The tokenizer keeps up to `TOKENIZER_QUEUE_CAP` warms ordered
 nearest to where the reader is NOW (`PrefetchTarget::row` against the anchor — `prefetch_anchor`,
 where the reader is now, published by the UI every frame with `PoolHandle::aim` through an
 atomic the tokenizer reads at each decision; arrow-keying inside a warm band submits
@@ -2795,16 +2797,16 @@ trip — and the band boundary it must not cross, the one way a superseded targe
 reach the live band — the conversion charge that keeps a driven row from being admitted
 as free, stats claiming, a warm claim's lifetime (held by its job, handed back to `finish`
 by a bookkeeping outcome and released only after the record, freed by a failed send), the
-`aim` the tokenizer ranks against, the tokenizer's queue (nearest the CURRENT anchor
-first, re-ranked when it moves, evicting the farthest) and every way a handed-off warm is
-delivered — coloured by the tokenizer (on its own channel, so an inline send cannot pass
-for it), evicted through `accept`, left in the queue or the channel by an exiting
+every way a handed-off warm is delivered by the pool — coloured by the tokenizer (on its
+own channel, so an inline send cannot pass for it), left in the channel by an exiting
 tokenizer, or coloured inline when it is gone — each releasing the claim only after its
-send; an adopted warm delivered at once and uncoloured, by the worker or ahead of the
-tokenizer's next pass, and an adopted oversized or unconverted one sent uncacheable before its
+send; an adopted warm delivered at once and uncoloured by the worker, and an adopted oversized or unconverted one sent uncacheable before its
 claim goes back (the unadopted control still dropped on the worker), and a warm the reader
 left unadopted — still claimed, adoptable again),
-`commitgraph` (the file format, over fixtures this suite writes itself so it depends
+`tokenizer` (the queue nearest the CURRENT anchor first — the `aim` the pool publishes
+— re-ranked when it moves and evicting the farthest, a warm evicted through `accept` or
+left in the queue by an exiting tokenizer delivered uncoloured and unclaimed, and an
+adopted warm delivered at once or ahead of the next pass), `commitgraph` (the file format, over fixtures this suite writes itself so it depends
 on no `git` binary: both on-disk shapes, a zeroed generation refused as the
 pre-2.19 marker it is, a chunk whose claimed end is past the real end of the file,
 and a chain naming anything but a hash — the file names the files to open and a
