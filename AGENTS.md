@@ -1012,1082 +1012,595 @@ must keep the same rows with the same rewritten parents.
 - **Color tracking**: per-pipe color index, persists through column shifts
 
 ### UI (egui immediate mode)
-- **Top panel**: search bar (SHA/author/message/ref), Enter cycles matches, any keypress focuses search, graph auto-scrolls to match. A changed keystroke selects and centers its match instantly but defers the diff load behind `DIFF_LOAD_DEBOUNCE` (120ms of input pause), so typing a word doesn't spawn a diff worker per keystroke; Enter/arrow match-cycling and clicks load immediately, and any direct `load_selected_diff` cancels the pending debounced load. That timer is **one mechanism, not the search bar's own** — the toolbar's context wheel arms it too (`defer_diff_load`), because supersession drops a stale result but never cancels a running build: with the foreground workers free, a burst starts several complete `get_diff_data` runs on the one path deliberately unguarded by `probe_row_cost`, then refuses to cache any of them.
 
-  **A hash reaches past the loaded rows** — the **reveal**. Its state, and the
-  history-load protocol it rides on (the epoch, the in-flight flag, the cached walk,
-  whether the list is complete), are one module, `src/history_loader.rs`
-  (`HistoryLoader`): pure, told events with a `Rows` snapshot of the commit list —
-  `query_changed`, `page`, `look`, `dispatch`, `arrive` / `settle` around a landed
-  result's install, `loaded`, `rebuilt`, `installed_startup` — and answering
-  `HistoryDispatch`es for the app to send and a `Settle` saying whether to jump. Its
-  suite drives every rule below with fake oids and no repository; what stays in
-  `main`'s suite is what needs a real walk (the target found and centred on both
-  routes, the cap, a walk that moved, an abandoned walk's rows never appended, a kept
-  walk's rows found). The list loads a
-  window at a time, so a hash a few thousand commits down used to match nothing until
-  the reader had scrolled that far. Typing one now loads the rows down to it and
-  centres it. Four conditions gate it (`HistoryLoader::look`): the query is SHA-shaped (`sha_query`: 7–40 hex,
-  where seven is git's abbreviation and the floor stops a hash being typed from
-  loading per keystroke), no loaded row matched (a loaded match is always preferred),
-  the scope is plain or `--all`, and the list is the real one (not provisional, not
-  still pending). Whatever installs a new list runs the check again:
-  `install_startup_history`, and the `Rebuild` arm of `drain_history_results`, since a
-  watcher reload can retire the startup walk before it lands.
+#### Top panel
 
-  **There are two routes, because the lazy walk caches no oids.** With the walk's oids
-  cached, `history_position` looks the hash up and `next_history_page` serves the
-  page. With none — every repository with a usable commit-graph, which is most of
-  them — `HistoryJobKind::Seek` resumes the walk on a worker
-  (`history::seek_commits_tail`) and scans for it. It skips and anchors through
-  `skip_to_anchor`, the one step `load_commits_tail`'s resume also takes, so the two
-  cannot count the loaded prefix differently. Either answer is an ordinary `Extend`
-  through the match **and up to `LOAD_BATCH` past it**, so `CommitList::append` installs
-  it and the pending reveal centres it. A load that stopped at the match would leave
-  it on the last row, where it cannot be centred. The margin's `max_new` is the whole
-  ask, so a load cut short by the true end of the history latches the loader's
-  `all_loaded`, and
-  only that one does. The cap bounds the search, not the margin: a page cut at the cap
-  would come back short and read as the end of a history that goes on.
+The search bar matches SHA, author, message and ref. Enter cycles matches, any keypress
+focuses the search, and the graph auto-scrolls to the match. A changed keystroke selects
+and centres its match at once but defers the diff load behind `DIFF_LOAD_DEBOUNCE`
+(120ms of input pause); Enter/arrow match-cycling and clicks load immediately, and any
+direct `load_selected_diff` cancels the pending debounced load. **That timer is one
+mechanism, not the search bar's own** — the toolbar's context wheel arms it too
+(`defer_diff_load`), because supersession drops a stale result but never cancels a
+running build: a burst would start several complete `get_diff_data` runs on the one path
+deliberately unguarded by `probe_row_cost`, then refuse to cache any of them.
 
-  Both routes stop at `HISTORY_OID_CAP` and say why they missed, in the bar where the
-  match count goes: `not in this history` for a complete search, `not in the first
-  200,000 commits` for a capped one, and `searching history…` while in flight.
-  `ShaReveal` is that state, in one field. An absent prefix is remembered
-  until the list is replaced (a `Rebuilt` landing, or the startup install), so typing the rest of a missing hash
-  walks nothing; a capped one is not, since it says nothing past the cap. The prefix
-  kept is the shortest one found absent, so backspacing back to it walks nothing
-  either. A miss stays on screen until the text or the history changes: a scroll
-  extension or a failed load puts it back. A rebuild searches an absent hash again,
-  since new commits may hold it, but keeps a capped answer: it almost never changes,
-  and asking again walks up to the cap on every `.git` change. Any miss gives way to a
-  loaded match, which a rebuild jumps to.
+**A hash reaches past the loaded rows — the reveal.** Its state and the history-load
+protocol it rides on (epoch, in-flight flag, cached walk, whether the list is complete)
+are `src/history_loader.rs` (`HistoryLoader`): pure, told events with a `Rows` snapshot
+— `query_changed`, `page`, `look`, `dispatch`, `arrive`/`settle` around a landed
+result's install, `loaded`, `rebuilt`, `installed_startup` — and answering
+`HistoryDispatch`es to send and a `Settle` saying whether to jump. Its suite drives every
+rule below with fake oids; `main`'s keeps what needs a real walk (the target found and
+centred on both routes, the cap, a walk that moved, an abandoned walk's rows never
+appended, a kept walk's rows found).
 
-  **A reveal never supersedes another history load.** A watcher rebuild superseded by
-  it would be lost with nothing to re-arm it, so it waits (`Queued`) and looks again
-  once that load lands, and a load dispatched over a reveal sends it back to waiting.
-  A reveal whose own load is lost — the worker failed, or the walk no longer lined up
-  and a rebuild came back instead — looks again once (`Retrying`). A second loss ends
-  it, so a failing worker is not re-dispatched every frame. A path filter and the
-  reflog keep the old "no match": they have no prefix to resume, and finding the hash
-  there needs a walk. So does finding it past the cap.
+- **Four gates** (`HistoryLoader::look`): the query is SHA-shaped (`sha_query`: 7–40
+  hex — seven is git's abbreviation, and the floor stops a hash being typed from loading
+  per keystroke), no loaded row matched (a loaded match always wins), the scope is plain
+  or `--all`, and the list is the real one (not provisional, not pending). Whatever
+  installs a new list looks again: `install_startup_history`, and the `Rebuild` arm of
+  `drain_history_results` (a watcher reload can retire the startup walk before it
+  lands).
+- **Two routes, because the lazy walk caches no oids.** With oids cached,
+  `history_position` looks the hash up and `next_history_page` serves the page. Without
+  — most repos, having a usable commit-graph — `HistoryJobKind::Seek` resumes the walk
+  on a worker (`history::seek_commits_tail`), skipping and anchoring through
+  `skip_to_anchor`, the step `load_commits_tail`'s resume also takes, so the two cannot
+  count the loaded prefix differently.
+- **Either answer is an ordinary `Extend` through the match and up to `LOAD_BATCH` past
+  it**, so `CommitList::append` installs it and the pending reveal centres it — a match
+  on the last row cannot be centred. The margin's `max_new` is the whole ask, so only a
+  load cut short by the true end of the history latches `all_loaded`. The cap bounds the
+  search, not the margin: a page cut at the cap would read as the end of a history that
+  goes on.
+- **Both routes stop at `HISTORY_OID_CAP` and say why they missed**, where the match
+  count goes: `not in this history`, `not in the first 200,000 commits`, or
+  `searching history…` in flight — one field, `ShaReveal`. An absent prefix is
+  remembered until the list is replaced (a `Rebuilt` landing or the startup install),
+  so typing the rest of a missing hash walks nothing; the SHORTEST absent prefix is
+  kept, so backspacing to it walks nothing either. A capped answer is not remembered
+  that way (it says nothing past the cap). A miss stays on screen until the text or the
+  history changes. A rebuild searches an absent hash again (new commits may hold it)
+  but keeps a capped answer (asking again walks to the cap on every `.git` change). Any
+  miss gives way to a loaded match, which a rebuild jumps to.
+- **A reveal never supersedes another history load.** A watcher rebuild superseded by it
+  would be lost with nothing to re-arm it, so the reveal waits (`Queued`) and looks again
+  once that load lands; a load dispatched over a reveal sends it back to waiting. A
+  reveal whose own load is lost (worker failed, or a rebuild came back) looks again once
+  (`Retrying`); a second loss ends it. A path filter and the reflog keep plain "no
+  match": no prefix to resume.
+- **A search the reader abandons drops its own load; one still being typed keeps it**
+  (`HistoryLoader::query_changed`). The loader's `walk` holds the prefix the reveal's own
+  load in flight is for, and any other dispatch clears it. The walk is kept when the new
+  query still needs a load and it and the walk's prefix are prefixes of one another —
+  the reveal goes `Queued` behind it; a miss for the walk's prefix answers a query
+  extending it. Anything else abandons the walk (appended, a walk toward the cap for a
+  hash since cleared would grow the list by 200k rows for nothing): the epoch is bumped
+  and the in-flight flag cleared, so the scroll extension's gate does not stay shut. A
+  load the reveal merely waits on is never abandoned. The deep loads also stop
+  themselves: `history_job` checks its own `current_epoch` per oid in a `Seek` and in a
+  `Hydrate` page and sends `load: None`. **Every history job reports exactly once**,
+  superseded or not, which lets a test wait for an abandoned job's end rather than a
+  clock.
+- **The landing is O(tail) on the frame loop**, as every append is: 1.6ms for 2,627
+  rows, so ~120ms for a reveal 200k rows deep.
 
-  **A search the reader abandons drops its own load; one still being typed keeps
-  it** (`HistoryLoader::query_changed`, on every change to the search text).
-  The loader's `walk` holds the prefix the reveal's own load in flight is for, and any other
-  dispatch clears it, so `Some` means the load in flight is the reveal's. The walk is
-  kept when the new query still needs a load and it and the walk's prefix are
-  prefixes of one another — typing more of the hash, or backspacing while it is still
-  one. Such a query matches on the path the walk is taking, so the reveal goes
-  `Queued` behind it and looks in the rows it brings; restarting from the loaded tail
-  on each keystroke reached a deep hash last and, on the cached route, left a deep
-  page building per keystroke beside the reader's diff load. A miss for the walk's
-  prefix answers a query extending it (absent or capped alike) and is recorded as
-  that query's. Anything else abandons the walk: appended, a walk toward the cap for
-  a hash since cleared or typed over would grow the list for good, 200k rows and
-  ~120ms on the frame loop for nothing. Abandoning bumps the epoch (its result
-  is dropped as superseded) and clears the in-flight flag (no current result is
-  coming, and the scroll extension's gate must not stay shut waiting for one). A load
-  the reveal merely waits on is never abandoned. The two deep loads also stop
-  themselves: `history_job` checks the job's own `current_epoch` per oid in a `Seek`
-  (`seek_commits_tail`'s `live`) and in a `Hydrate` page, and a superseded job sends
-  `load: None`, which the drain drops as stale. **Every history job reports exactly
-  once**, superseded or not, which is what lets a test wait for an abandoned job's
-  end rather than a clock.
+#### Central panel
 
-  **The landing is O(tail) on the frame loop**, as every append is. Measured on
-  a large data repository at 1.6ms (release) for the 2,627 rows down to row 2,827, before the
-  margin added a page to that. Extrapolated linearly, a reveal 200k rows deep costs
-  ~120ms in one frame.
-- **Central panel**: commit graph + list (`show_commit_list`), virtualized with egui `show_rows` (same mechanism as the diff pane). Lazy loading: 200 initial, +500 on scroll-near-bottom — computed on a `gitkay-history-load` worker (never the frame loop), appended incrementally via `load_commits_tail` in the common plain scope, full background rebuild otherwise. The debounced git-watcher reload takes the same worker path. The history loader's epoch supersedes stale results; both land in `drain_history_results`. An append installs through `CommitList::append` — O(tail), not O(history): the graph layout **resumes** from the stored `GraphLayoutState` (pipes + colour counter) and the lookup maps / search matches extend in place, leaving selection and scroll untouched. The resume is unsound when a previously out-of-scope merge parent lands in the tail (its already-laid-out merge row would gain a diagonal only a relayout can add) — `deferred_parents` tracks those and forces a whole relayout then; `layout_resume_matches_full_layout` pins the parity. A rebuild arrives with its `DerivedHistory` already computed on the worker (`rebuild_load`), so the frame loop only installs it and restores the selection (`CommitList::rebuild`). Which row stays selected across any whole-list replacement — by oid, by position under `--reflog`, row 0 otherwise, and at startup the reader's choice carried off a provisional list but never the app's own pick — is ONE function there (`reselect_row`, plus `install_startup`'s carry-over), where it used to be three install paths each with its own copy
-- **Scope notice**: why the view holds less than the command line asked for —
-  `history::scope_notice`, pure, one phrasing for both the log line and the screen
-  (`refresh_scope_notice` writes both, and
-  logs only on a CHANGE so a watcher reload doesn't repeat it). An *invalid* command
-  line never gets here: `cli::classify`/`cli::validate` report to the terminal and
-  exit before a window exists. What does is a scope that parsed, resolved and then
-  selected nothing — a path filter no commit touches, an empty range, a reflog ref
-  with no entries, an unborn HEAD — which otherwise paints a blank window
-  indistinguishable from a repo that really looks like that. It also covers the one
-  shortfall that is NOT an empty window: a lone-range scope whose combined row
-  `range_ends` refused, where the commit list beside it looks entirely normal.
-  Three properties are load-bearing. It is **derived from the installed list**, not
-  posted by whatever noticed, so it cannot outlive the situation — the next walk that
-  finds rows produces `None`. It is **not computed for the provisional list**, whose
-  emptiness means "still walking", not "nothing matched". And it is **not
-  dismissible**: it states what is on screen right now, so nothing can silence a claim
-  that is still true. Recomputed at the two places a whole real list is installed
-  (`install_startup_history`, the `Rebuild` arm of `drain_history_results`); an append
-  can't reach one, since every case is about rows being ABSENT.
-  **The one thing it cannot read off the rows is whether a path filter is even
-  right**, and that is the reader's most likely mistake — a typo, or a file they have
-  created and never committed, looks exactly like a correct filter over a range that
-  happens not to touch it. So the WALK answers it (`TipPaths`, carried on
-  `HistoryWalk` and `HistoryLoad::Rebuild`): one `Pathspec::match_tree` against the
-  tip commit, computed only when the filter kept nothing, on the walk's own thread —
-  the frame loop has no `Repository` and opening one there is the IO this app keeps
-  off it. libgit2's own matcher, not a tree lookup, so directories and globs answer as
-  they did for the filter that selected the commits. `Missing` (all of them) replaces
-  the sentence rather than annotating it — "nothing at 'x' is tracked here" is a
-  different problem from "no commit touches it"; a partial `Missing` names only the
-  half that is wrong; `AllTracked` says the revisions are what exclude it, which is
-  the opposite conclusion; `Unknown` (no tip to look in) falls back to the plain
-  message. Phrasing stays pure — the loader supplies the fact, `scope_notice` writes
-  the sentence.
-  It **takes one of two forms, decided by whether there are rows to sit above** —
-  which is `commits.is_empty()`, not "did the walk find anything": a path filter can
-  leave the working-tree rows behind while selecting no commit at all. With rows it is
-  a bar at the top of the list, in the flow rather than an overlay like
-  `show_apply_status`, since it must never cover a row whose absence it is explaining.
-  With none it is a centred empty state over the panel (`show_empty_scope_notice`, a
-  non-interactable `Area` — the panel's space is already spoken for by the empty
-  scroll area) carrying a second dim line, `cli::scope_title_suffix`: the same string
-  the window title holds, and the actionable half, since it says which token became a
-  revision and which a path, and what a path was rewritten to. A strip along the top
-  of an otherwise blank window reads as "still loading", which is the one thing this
-  must not say. Both wrap rather than elide, neither being scrollable.
-  **Only a FAILURE is drawn in the warning colour** (`ScopeNotice::failed`, today just
-  the refused combined row): a path filter that matches nothing is gitkay doing exactly
-  what it was told, and painting that yellow teaches the reader to read the colour as
-  decoration. That severity is a property of the notice; where it is drawn is a
-  property of the list — they coincide today and must not be collapsed.
-- **Commit-list stats column**: each row's files-changed / `+`/`-` counts, from
-  `diff::commit_stats` — the same `scoped_diff` prologue the pane's own
-  `build_diff_data` runs (options, builder, rename post-pass), so the column can
-  never disagree with the sidebar and a new pipeline stage reaches both by
-  construction. Computed on the **shared work
-  pool** (`src/prefetch.rs`) as one
-  `Job::Stats` per row, and recorded in the **stats ledger** (`src/stats_ledger.rs`,
-  `StatsLedger`) — an oid-keyed map that survives history rebuilds because a real
-  commit's diff is immutable. **The ledger is the only writer of the column's numbers**:
-  a dispatch, a landed job, a harvest, a pane install, a settings, driver or config
-  change and a `.git` reload are each an event on it, and what it decides comes back as
-  a value the app carries out — a `Submission` to turn into jobs, a `#[must_use]`
-  `Invalidated` that empties the pool's stats queue. Every rule below was once a free
-  function handed `GitkApp`'s fields, and the column went blank for the session through
-  writers that reached the map without the rule; owning the state is what makes that
-  write impossible rather than remembered.
-  They ride in the pool's **top tier**, ahead of every speculative diff: a blank cell is
-  visible, a cold cache entry is not. This replaced a dedicated single-threaded
-  `gitkay-stats` worker that took one batch at a time — a screenful went through one
-  thread in series AND re-dispatch was gated until the whole batch landed, so one large
-  commit blanked the numbers of every smaller commit behind it and kept them blank while
-  you scrolled past. As queue items they run pool-wide and a slow row costs one worker.
-  Two things went away with the batch, and both were scaffolding for it rather than for
-  the feature. `stats_inflight` was a UI-owned claim set that doubled as the "a batch is
-  running" gate, so any worker exit that skipped its report stranded a claim and silently
-  killed the column for the session — `report_batch_failed` existed solely to make
-  "every dispatched target reports back" true by construction. The coordinator owns
-  that claim now (`busy_stats`), releasing it when the worker reports, and every job
-  reports exactly once — a panicking one included — so neither the hazard nor its
-  remedy exists. **Do not reintroduce a dispatch gate**: what stops
-  per-frame resubmission is comparing the target list against the ledger's last
-  submission, which is why an invalidation must clear that list — leave it and the next dispatch
-  finds it unchanged against a cleared map and never re-queues, the same silently-stuck
-  column by a different route. **A stats result dropped as stale clears it too**
-  (`StatsLedger::landed`): a job still running across an invalidation keeps its oid in
-  `busy_stats`, so the coordinator refuses the row's fresh job, and once the stale result
-  is dropped an unchanged target list would never offer the row again until the view
-  moved. **So does a current result that leaves its row still owed** (`stats_satisfy`,
-  shared with the ledger's `targets`): switching `line_count` on while a FilesOnly job runs for
-  the only owed row had its FilesAndLines job refused as busy, and the FilesOnly answer
-  then landed in the current epoch with the target list unchanged. A costly row's
-  deliberate FilesOnly answer costs one extra submission, which `measured` refuses. It
-  is judged on the landed ANSWER, not the entry: a failed FilesAndLines job leaves an
-  older FilesOnly entry standing, and re-opening on that rebuilt the failing diff (a
-  missing blob in a partial clone) on every frame.
-  That comparison is the gate precisely because it **cannot go stale**: it is recomputed
-  every frame from the same state it gates on. A cheaper *precondition* in front of it —
-  "skip unless the view moved or the map changed" — has to enumerate every way the list
-  can change (the view, the commit list, the map, the config), and missing one strands
-  the column blank for the session with nothing logged, which is the same failure the two
-  paragraphs above describe arriving by two other routes. So on a **moving** view the
-  ~18-row list is rebuilt and resubmitted per frame, deliberately: it changed because
-  rows the reader is now looking at have no numbers, which is exactly when the pool
-  should be re-aimed, and `submit_stats` replaces the tier so those rows go to the front
-  rather than queueing behind the ones being scrolled away from. `view_moved_enough`-style
-  hysteresis, as the diff prefetch has, would buy the ~18 hash lookups and empty-`Vec`
-  clones back by delaying the numbers where the reader is — the one place this column is
-  supposed to be prompt. On a settled view the comparison matches and none of it runs.
-  `StatsLedger::dispatch` stays **two-phase**: the visible rows first, and
-  `warm_band` — the same band the diff prefetch warms — only once those are all
-  known, so the column fills where the user is looking before warming where they might
-  scroll. Stats **are** derived from a built `DiffData` — `diff::stats_from_data`, called by
-  `cache_diff` on every real commit it caches, which is what stops the same blobs being
-  read twice (once for the column, once for the pane), and by `run_stats_job` off a
-  persistent-store hit — consulted BEFORE the cost probe, because that probe runs a whole
-  `scoped_diff` and with rename detection on a 1317-delta commit that measured **10.2s**,
-  paid to answer a question already answered on disk (a miss is ~6-8µs). Losing the cost
-  measurement is safe: a stored row is loaded rather than built, and a pruned entry is
-  re-probed by `warm_row` and deferred there. A warm sends them ITSELF, as soon as its diff exists and
-  **before it colours**: `cache_diff` only runs when the `WarmResult` lands, on the far
-  side of a speculative pass that measured 29.6s once, so a row whose counts were known
-  at 418ms shipped them half a minute later — and a blob-heavy row, whose stats job
-  deferred on the promise that the diff would supply them, is exactly the row that takes
-  longest to colour. Safe and not a shortcut: summing
-  `FileEntry` is exactly what `commit_stats` returns, pinned by
-  `commit_stats_agrees_with_the_panes_own_per_file_counts` over a repo holding a binary
-  change and a mode-only change, under both `detect_renames` settings. **An earlier
-  version of this file claimed the two counts differ and refused the derivation on that
-  basis. It was wrong, and that test was already in the tree disproving it.**
-  **That send bypasses `StatsLedger::diff_built`'s gate, so the epoch has to carry the same rule**:
-  a warm job is stamped with `Coordinator::band_stats_epoch`, the `stats_epoch` as it
-  stood when the BAND was submitted, not the live one. The two must come from the same
-  moment because the counts are summed off a diff built under the band's own
-  `key.settings` — a band can sit in `ready` while a toolbar toggle bumps the epoch and
-  the next `SubmitStats` raises `stats_epoch`, and stamping at claim time then installs
-  pre-toggle counts under the current epoch, where `answered()` stops anything
-  re-asking and the column disagrees with the pane for the session.
-  **Stamping the band is only sound while every queued target belongs to it**, and
-  `take_band` replaces both queues wholesale, so there is exactly one hole: `finish`'s
-  `TooBig` arm, which puts a row probed under an earlier band back on the live band's
-  `deferred`. It is guarded by `Coordinator::band_settings` — the settings the current
-  band was submitted under — and a row that does not match is dropped rather than
-  requeued. Settings and not a band serial, because a band is re-submitted constantly
-  while scrolling and neither thing this guards cares about that: the counts are only
-  wrong when the stats-relevant settings moved, and `measured` is oid-keyed with
-  `textconv` (a `DiffSettings` field) its only invalidator — so recording that row's
-  cost would also re-pin it to the heavy lane just after `note_settings` cleared the
-  map to prevent exactly that.
-  Harvested (`StatsLedger::diff_built`) only when the diff's `stats_relevant` settings
-  and drivers match the ones the ledger counts under, and that guard is load-bearing
-  rather than defensive: `stash_current_diff` reaches `cache_diff` with the **outgoing**
-  diff, built under the settings a toolbar toggle (or the drivers an edit) just moved
-  away from — so without it the just-cleared ledger is repopulated for that one oid with
-  the pre-toggle numbers, read as answered, and the column disagrees with the pane beside
-  it permanently. The ledger compares against the settings it was last told
-  (`settings_changed`) and reads the drivers off the app's one shared cell
-  (`GitkApp::diff_drivers`, never a copy), so **the order of the toggle and the harvest
-  does not matter**: told first, the ledger refuses the outgoing numbers; told after, it
-  clears them (`a_toggle_told_before_or_after_the_outgoing_harvest_leaves_the_same_ledger`).
-  Harvesting there also cancels the redundant job: a row whose numbers land stops being
-  **owed**, so the next dispatch submits a shorter list and `submit_stats` —
-  which replaces the stats tiers rather than adding to them — drops any still-queued stats
-  job for it. Whichever finishes first wins; the other is dequeued.
-  **A job the harvest beat must not take the numbers back out**, which is
-  the ledger's install rule: a result whose `LineStats` has not `answered()`
-  never replaces one that has. The deferral in `run_stats_job` sends a `FilesOnly`
-  count — i.e. `NotAsked` — on the premise that the row's diff supplies the rest, and
-  it can land after `cache_diff` already did. The downgrade is terminal rather than a
-  lost frame: that branch puts the oid in the coordinator's `measured`, so
-  `SubmitStats` filters the row out of every later submission, while the ledger
-  reads `NotAsked` under a `FilesAndLines` want as still owed and re-lists it every
-  frame — a cell blank for the session, and the band around it never warmed while the
-  row is on screen. `Withheld` is an answer and does install — but never over real
-  counts, which the pane's install of a driven virtual row supplies (below). The pathspec `commit_stats` diffs against (`paths` — under
-  `--follow`, `CommitInfo::follow_path`, recomputed on every rebuild) is an
-  input to the cached value but is part of neither the map's key nor
-  `stats_relevant`; a scope-mutating feature must classify that deliberately
-  rather than inherit this guarantee. **`DiffCacheKey` has the same gap and it is
-  the same rule**: `diff_store::entry_key` folds `paths` in, the LRU key does not,
-  and what makes that sound is only that a plain scope's pathspec is fixed for the
-  process while a `--follow` path is a function of the oid the key already carries.
-  It is deliberately not a key field — recomputing it per key costs an O(commits)
-  `diff_paths_for` scan under `--follow`, ~54 times a dispatch, to guard a state
-  nothing can currently produce. A commit whose diff fails is recorded as
-  failed, not left unknown —
-  otherwise the dispatcher re-queues it every frame. An invalidation clears the ledger
-  and its last submission and bumps the epoch, and the `Invalidated` it returns empties
-  the pool's stats queue; a job running across it keeps its own claim (`busy_stats`,
-  released when it reports) and its result is discarded as stale — which clears the last
-  submission again so the row is re-offered (see above). Invalidation is keyed on `stats_relevant` — `ignore_ws` /
-  `ignore_blank_lines` / `detect_renames` / `detect_copies` / `textconv` — not the
-  whole `DiffSettings`, so bumping the toolbar's context doesn't blank the column (nor
-  `hide_deleted`, which keeps a hidden file's counts). The oid key is wrong for the two
-  **virtual rows**, which keep one sentinel oid forever: a worktree-only edit
-  never touches `.git`, so the watcher's reload (which does evict them) never
-  fires, and they would show pre-edit numbers beside a pane that recomputed. Their
-  diff key carries a content hash, and `StatsLedger::pane_installed` — told where a
-  freshly computed diff installs — evicts a virtual row whose hash moved, **whatever
-  else moved with it**. A hash change under changed `DiffSettings` is ambiguous (a
-  re-layout, or an edit the toolbar click merely triggered the re-diff for), and
-  ambiguity resolves toward recomputing rather than toward a number that may be
-  wrong forever. So the two virtual rows do blank briefly on a context change,
-  unlike the real commits — two diffs, and only while those rows are visible.
-  **An eviction supersedes that row's job in flight, and that row's alone**: the epoch
-  is monotone with three floors — one an invalidation raises for every row, one a
-  `.git` reload (`StatsLedger::git_reloaded`) raises for every virtual row, and one per
-  virtual row that an eviction raises — so a job handed out for content that has since
-  moved lands under its floor and is dropped, where it used to put the old numbers
-  back, answered and never re-asked. A global bump would have dropped every real
-  commit's job in flight too, each time the reader looked at an edited row or anything
-  touched `.git`. Both evictions also clear the last submission, because a move seen in
-  the frame a row's job landed otherwise leaves the target list unchanged and the row
-  owed for good — which holds for a failure the reload retries as much as for a
-  virtual row.
-  **A virtual row's numbers come off the pane's own diff when there is one**:
-  `pane_installed` — where the installed diff's content hash is recorded, and old
-  numbers evicted if it moved — installs that diff's counts in the same step (when it was
-  built under settings and drivers the column counts under, `counts_match`), so the
-  numbers are always the recorded content's, and a reload that found the same content
-  still answers the row. `diff_built` stays real-commits-only: it also runs for
-  the diff being REPLACED (`cache_diff`), which may predate an edit. And while the pane
-  is loading a virtual row — `Wait::oid` — the dispatch leaves it out
-  (`pane_loading`): its stats job would be a second full worktree diff built only to
-  count what the install is about to count.
-  A row the pane never shows still gets its stats job, as before.
-  Rendering is `draw_stats_cells`: fixed-width cells (`STATS_CELL_CHARS`)
-  right-aligned between the summary and the SHA. Fixed width buys
-  stability *within* a row — the slot exists before the number does, so a landing
-  result never reflows the row and a growing `+` never shifts the `-`. Alignment
-  *down the list* is a separate property, and comes from `MetaCols` (below).
-  A blank cell is what "not computed yet" looks like, and that is the ONLY thing it
-  means: a zero side is drawn as `+0`/`-0` in its own colour (as in the file-list
-  sidebar). Omitting it collides with the blank — "this commit only adds" and "the
-  worker has not answered yet" would look identical, on a column being read while
-  scrolling. `compact_count` caps a number
-  at five characters (`123k`, `12M`, and on up to `E` so no `usize` can overflow
-  the cell).
-  `[commit_list] file_count` / `line_count` choose the cells
-  (either enables the column, `stats_cell_count` turns them into reserved width);
-  `line_count = false` is **modestly** cheaper, not markedly — roughly 20-45% of
-  the column's cost (`StatsWant`). Measured warm, per commit: 15.4ms vs 19.7ms on
-  a 67k-commit repo, 7.7ms vs 14.1ms on a 13k-commit one. Both variants build the
-  same diff and only `diff.stats()` is skipped, so the file count does NOT "come
-  from the tree walk" — an earlier version of this file, the config template and
-  the README all said it did, and the measurement says otherwise. What it does cap
-  is the tail: the worst commit in that sample took 66ms with line counts against
-  24ms without. Rename detection, measured at the same time, is nearly free for
-  this column (+0.3ms and +1.3ms respectively), so it is not the lever it looks
-  like either.
-  "Already computed" is therefore relative to the `StatsWant` being asked for,
-  and the ledger's `targets` is where that lives: it skips a cached entry only when that
-  entry *satisfies* the want (`LineStats::NotAsked` is exactly "only `FilesOnly` was
-  asked for"), so switching `line_count` on re-queues the rows
-  instead of blanking the map — the file counts stay on screen while the line
-  counts fill in. Switching the whole column OFF still clears the ledger
-  (`StatsLedger::configure`), since nothing will read it again.
-  `LineStats` has a **third** state for the row that was asked and has nothing to
-  give — `Withheld`, produced only by the driven-virtual arm of `run_stats_job` (see
-  **Textconv**); the row's real counts arrive when the pane installs its own diff. It is not an `Option` because "not asked" and "asked, none to give"
-  differ in whether anything is still owed, and collapsing them left that row on the
-  target list forever: the dispatcher never advanced to its band phase while the row
-  was visible, and re-ran its whole worktree diff on every landing result. Neither
-  blank state is ever drawn as `+0 -0`, which is a real answer with its own colour.
-- **Commit-list right-hand columns** (`MetaCols`, measured once a frame in
-  `show_commit_list` and handed to `draw_row_text`): stats cells, short SHA, author,
-  date. Measuring once a frame **is** the feature. These widths used to come off each
-  row's own text — `author_date_x` subtracted that row's author name — so every column
-  to the left of the widest field inherited its raggedness, and the SHAs and stat cells
-  stepped in and out down the list as the author changed. Each width is now a property
-  of the font and the config alone: `SHA_SAMPLE` (short SHAs are always 7 chars),
-  `STATS_CELL_CHARS`, the date from `DateCol::sample`, and the author at
-  `[commit_list] author_chars` (default 20) `'0'` glyphs —
-  a digit rather than `M` or `i` because it sits near the average advance in a
-  proportional font and is exact in the default monospace one. `author_chars` is
-  clamped **as it parses** (`clamped_author_chars`), so no read site sees a raw value
-  and none has to remember an accessor — a clamping accessor was tried and needs the
-  field private to be unskippable, which costs struct-update syntax for every test in
-  another module.
-  A row lays its text out
-  INTO those columns and never the other way round: a long author is `right_elide`d
-  (colour still hashes the **full** name, so two authors sharing an elided prefix keep
-  their own colours), and a row missing a field — the virtual rows have no SHA, an
-  unrepresentable timezone offset yields no date — leaves a gap instead of pulling the
-  group sideways. **All three fields draw from their column's left edge**, the date
-  included: right-aligning it was harmless while every date was `YYYY-MM-DD HH:MM`, but
-  relative dates vary in width and right-aligning those moves the raggedness one field
-  over instead of removing it.
-  `MetaCols::origins` turns the widths into the per-row x positions
-  (`MetaOrigins`, whose `sha` is also where the stats cells stop), so the three gaps are
-  summed in one place — the row used to derive its own from a bare `40.0` and then
-  repeat two of the three as inline literals. Pure, and pinned by
-  `meta_origins_lay_the_columns_out_right_to_left`, since a swapped gap reads on screen
-  as a few points of drift. The author is laid out **first and
-  re-elided only on overflow**, not passed through `right_elide` unconditionally:
-  that helper measures by laying out, so every name that fits was laid out twice a frame.
-  The group is **clipped** to what the ref chips leave, as the summary always has been —
-  fixed columns claim the same ~250–290pt on every row where the old per-row widths
-  shrank with a short author name, so on a narrow window `sha` can now land left of the
-  chips, and an unclipped draw put the SHA over the graph.
-- **The date column** (`DateCol`, carried on `MetaCols`) reads either the commit's own
-  timestamp or its age, per `[commit_list] date = "absolute" | "relative"`. It rides on
-  `MetaCols` rather than being resolved per row because the date column's *width* is
-  measured from `DateCol::sample`, so the style and the width have to answer for the
-  same frame. **Both styles format in `DateCol::text`**, from the raw `time` +
-  `tz_offset_min` that `CommitInfo` keeps — unlike every other render-derived field
-  there, the date is NOT pre-formatted at construction. It cannot be for the relative
-  style (an age moves), and pre-formatting only the absolute one would split one
-  decision across two types while allocating a string per commit that the relative
-  setting never reads. The cost is a `format_commit_time` per visible row per frame
-  (~30 rows) in place of a `String` clone — well under the `layout_no_wrap` on the same
-  row. `now` is sampled **once per frame** into the `Relative` variant, so two
-  rows can never be measured against different instants. The relative form is a **port
-  of git's own `show_date_relative` (`date.c`)**, deliberately rather than an
-  equivalent-looking ladder: the interesting part is the rounding, and it is not what
-  anyone writes from scratch — each rung rounds into the next unit before testing it
-  (`(diff + 30) / 60`) and every threshold overshoots (90s, 90min, 36h, 14d, 10w), so
-  `90s` reads `2 minutes ago` and `36h` reads `2 days ago`, and 1–5 years takes git's
-  two-part `4 years, 11 months ago`. Its test expectations come from **real git output**
-  (2.55.0 — a scratch repo, one empty commit per boundary age, read back with `%ar`),
-  not from reading `date.c`; re-derive them that way. Width is bounded by
-  `datefmt::RELATIVE_DATE_SAMPLE`, which lives beside the formatter that must honour it
-  rather than beside the column measuring from it, and holds for **every** `i64` — the
-  two-part form is the widest ordinary output and ties, coincidentally, with `i64::MIN`'s
-  `292471208678 years ago`. A future timestamp reads `in the future` as git has it, and
-  the arithmetic saturates so a corrupt
-  timestamp near `i64`'s edge cannot overflow a row draw. Relative has no blank case
-  where absolute has one: a timezone offset chrono cannot represent makes
-  `format_commit_time` return `""`. An age never involves the offset, so that
-  commit reads correctly rather than being blanked to match.
-  **The two working-tree rows show no date at all**, in either style. `load_commits`
-  stamps them with `now()` because `CommitInfo` needs a time, but that is the walk's
-  clock rather than a property of the row — the range row beside them takes its
-  endpoint's author date for exactly this reason ("the working-tree rows have none to
-  offer"). Absolute concealed it, since a stamp renders as a plausible timestamp;
-  relative cannot, because the number grows — an hour after launch "Uncommitted changes"
-  claimed to be an hour old beside an edit made a moment ago. `DateCol::text` classifies
-  through `CommitKind`, with `Range` grouped alongside `Real`: what matters there is
-  having a real timestamp, not being a real commit.
-  Relative mode also asks for a repaint every `RELATIVE_DATE_TICK` (30s), since it is
-  the one thing on screen that goes stale with no input to prompt one; without it an
-  idle window showed ages frozen at its last paint.
-- **Diff toolbar**: the row **wraps** (`horizontal_wrapped` under a stated
-  `set_max_width`) rather than running off the window. It is an `Area`, which does not
-  scroll and whose `constrain` — on by default — CLIPS what does not fit and slides the
-  rest left over the graph, so on a narrow window the right-hand controls were simply
-  unreachable, with no scrollbar and no overflow menu to reach them; eight controls
-  already wanted ~1000pt and every toggle added has made it worse. The width has to be
-  STATED because a bare `Area` reports a tiny `available_width` (see the `Area` pitfall
-  below), so a wrapped layout left to itself breaks after every widget. A taller toolbar
-  stays revealed because `show_toolbar` also tests the toolbar's own last rect, not just
-  the fixed-height hover strip.
-  The `±` context buttons and the rename/copy,
-  ignore-whitespace/ignore-blank-lines and hide-deleted checkboxes mutate `self.diff_settings` directly,
-  and whether anything moved is decided by comparing the **whole struct** against a
-  snapshot taken before the widgets ran — not by a flag each widget sets. A control
-  added there that forgot such a flag would mutate the settings and skip both telling the stats ledger (`StatsLedger::settings_changed`)
-  and `load_selected_diff`, leaving the pane on the old shape and the column on counts
-  from settings that no longer apply; and the omission would read as deliberate, since
-  `word_diff` beside them legitimately triggers no reload. The comparison is also more
-  precise than a flag — `-` at context 0 and `+` at `MAX_DIFF_CONTEXT` change nothing —
-  and `word_diff`/`line_numbers`/`wrap` stay excluded for free by not being
-  `DiffSettings` fields. **Every control here is persisted and none has a config key**: a setting
-  the reader flips while reading is owned by the place they flipped it.
-  `detect_renames`/`detect_copies`/`line_numbers` were `[diff]` keys the toolbar
-  overrode for a session, which meant a save to an unrelated config key silently
-  reverted a tick. `wrap` came the other way — a `[diff]` key with no control at all,
-  so the one decision you would want to take while looking at a wide line was the one
-  you had to leave the app to make. For the six that are `DiffSettings` fields that is *compiled*
-  rather than promised — `ToolbarDiffSettings::load` is an exhaustive struct literal
-  and `save` an exhaustive destructure, so another field fails to build in both
-  directions instead of silently resetting every launch. `word_diff`,
-  `line_numbers`, `wrap` and `side` sit outside that struct (they change no diff data)
-  and have **`ToolbarViewSettings`, the same mechanism for the same reason** — two
-  structs rather than one because the split between diff-shaping and render-only is
-  real, but both `load`/`save` pairs are exhaustive, so a fifth control fails to build
-  rather than resetting the tick every launch with nothing to say so. They were three
-  hand-written key pairs, and the convention had already slipped: `wrap` was added
-  third and every doc comment enumerating the group still named only the first two.
-  `side` is the first non-boolean of the group, which changes nothing there and does
-  add one thing exhaustiveness cannot check — see **Reading one side**.
-  **The context width also takes the wheel**, over the whole `Context: - N +` group
-  (`wheel_steps`). Five things there are load-bearing. It reads the raw `MouseWheel`
-  events and **never `InputState::smooth_scroll_delta`**, which is smoothed across
-  frames — one notch arrives as a decaying tail that any threshold either splits into
-  several steps or swallows whole; raw `Line` events make a notch one step by
-  construction, so only `Point` devices are paced. It asks for the **plain** half of
-  that input (`Wheel::Plain`), the zoom below taking the modified half, so a notch
-  reaches exactly one of the two — and the line between them is
-  `Options::input_options.zoom_modifier`, **read off the live `Context` rather than
-  named here**, because it is the same value `InputState` partitions on: hardcode
-  `Modifiers::COMMAND` and a changed option (or a moved default) leaves a notch either
-  zooming *and* scrolling a `ScrollArea` or doing neither, which is the
-  `SCROLL_SOURCE` pitfall again. Read it OUTSIDE the `input` closure — two nested
-  `Context` reads are egui's documented deadlock. The group is **deliberately
-  unlabelled** — an `on_hover_text` parks an interactable tooltip layer under the
-  pointer, which wins the hit-test and swallows the very wheel events this reads (see
-  the tooltip pitfall below). All three adjusters clamp at **one** site, so the width
-  cannot escape the `MAX_DIFF_CONTEXT` the number's fixed-width cell is measured from.
-  And a wheel step **defers** its re-diff (`defer_diff_load`) where a click loads at
-  once — see the top panel's `DIFF_LOAD_DEBOUNCE` for why supersession does not cover
-  a burst.
-- **UI zoom**: ctrl/cmd-scroll scales the whole window, `ZOOM_STEP` (0.1) per notch,
-  between `ZOOM_MIN` and `ZOOM_MAX` — the step and the range egui's own Ctrl+±/Ctrl+0
-  keyboard zoom moves in, restated here only because `gui_zoom`'s constants are private.
-  The two are **one setting** and `apply_zoom` holds none of it: it counts notches and
-  writes `Context::set_zoom_factor`, and every step is counted from the LIVE factor —
-  which that call does not write until the next pass begins, so a step counted off a
-  value written this frame would land on it again and swallow the notch.
-  **"One setting" is compiled and tested rather than asserted, in two places.** The
-  arithmetic is `zoom_target` (pure), which clamps and *then* snaps, with egui's own
-  expression: `(z / ZOOM_STEP).round() * ZOOM_STEP` looks equivalent and disagrees in
-  the last ulp at 1.3, 1.8, 2.1, … — `pixels_per_point` is derived from this value and
-  `SidebarCache` keys its galleys on it by exact equality, so the two spellings would
-  drop the sidebar's cache every time the reader switched between the wheel and the
-  keyboard. And the three copied constants are pinned against
-  `egui::gui_zoom::zoom_in`/`zoom_out` through a headless `Context`
-  (`the_zoom_constants_are_egui_s_own`) — egui's public half is the oracle for its own
-  private constants, the way libgit2 is the oracle for the diffstat block it no longer
-  implements. Without that test an egui bump moving either bound leaves Ctrl+±
-  reaching a level Ctrl+scroll cannot, silently.
-  It **scales rather than resizing text**: every length here is in points, so
-  `zoom_factor` takes the rows, the gutters, the column samples and the sidebar along
-  with the glyphs, where scaling `Fonts`' role sizes would leave the layout around them
-  at their old size and invalidate every width measured from a font (the wrap index,
-  `MetaCols`, `LineNoGutter`) rather than nothing.
-  What a scale change *does* invalidate is the **sidebar's cached galleys** — the only
-  galleys held across frames — which bake glyph UVs into the atlas for one
-  `pixels_per_point`. That is a **key on `SidebarCache::ensure`, not something the zoom
-  remembers to reset**: the same value moves when the window meets a monitor of another
-  DPI, which no handler here is told about at all, and keyed at the one gate every row
-  draw passes through, neither trigger can be forgotten. A font swap is genuinely the
-  other rule and stays an explicit reset (`apply_pending_fonts`, the config reload):
-  `set_fonts` changes the glyphs without moving any value a cache could poll.
-  It reads the wheel **window-wide** and, unlike the toolbar's context group, is not
-  occlusion-tested — egui hands ctrl-scroll to nobody else: `InputState` routes a wheel
-  event carrying the `zoom_modifier` into `zoom_factor_delta` and leaves
-  `smooth_scroll_delta` at zero, so the `ScrollArea` under the pointer does not move
-  with it. Raw events rather than that `zoom_delta`, for the same reason the context
-  width refuses `smooth_scroll_delta` — and it is worse here, being exponentiated
-  (`scroll_zoom_speed`) after `line_scroll_speed` has made a notch 40 points:
-  `exp(40/200)`, a 22% jump, twice the keyboard's step and a different size on every
-  device.
-  **Persisted, and the WINDOW is why** — not the convenience of reopening zoomed.
-  eframe stores the window size divided by the live zoom factor
-  (`WindowSettings::from_window`) and rebuilds the window multiplied by whatever the
-  `Context` holds before this app exists, so the two only agree if the factor survives
-  the restart: leave it at 1.0 and a session spent at zoom 2 reopens in a half-size
-  window, again on the next launch, and again — the same compounding shape as the
-  Wayland window-growth bug the `persist_window` comment records, and reached through
-  the 30s autosave rather than only a clean exit. Ctrl+± could always do this; the
-  wheel made it easy. **An earlier version of this file concluded the opposite — "not
-  persisted, deliberately" — off the same arithmetic. The asymmetry is on the SAVE
-  side, so declining to persist does not avoid it, it is what causes it.**
-  It rides in **egui's own memory blob** (`persist_egui_memory`, back on) rather than a
-  key of this app's, because that blob is the only thing loaded early enough
-  (`create_egui_context`, ahead of the window); `apply_zoom` neither saves nor restores
-  anything. What that blob also carries — last session's `ScrollArea` offsets, which
-  would open the pane part-way down a file nobody was reading — is dropped in
-  `GitkApp::new` (`Memory::data`, cleared; `options`, which holds the factor, is kept).
-  The `[text]` sizes remain the permanent per-role knob, which this scales on top of.
-- **Diff-load progress**: past `DIFF_PLACEHOLDER_DELAY` a commit switch blanks the
-  pane, and what it blanks to says what the build is doing rather than only that it is
-  doing something — `loading_diff_text` (pure), fed by a `diff::DiffProgress` the
-  running build writes into. Two phases (`DiffPhase`), which is as fine as an honest
-  report gets: each is one libgit2 call or loop, and only the patch pass has a
-  denominator (`Loading diff… 143/2310 files · src/…/Foo.java (11.5s)`). There was a
-  third, `Summarising`, for the `Diff::stats` pass — it went when that pass did (see
-  **Diffstat**) rather than staying as a state nothing can reach.
-  **A split patch pass writes into this from several threads**, which the count
-  survives unchanged (`fetch_add` over "deltas whose generation has STARTED") while the
-  NAME becomes one of the files in flight rather than the one — so the
-  file-name-says-where-the-time-is-going reading below holds for a build that did not
-  split, and a split build is by definition not stuck on one file.
-  **The counter and the clock cover opposite shapes and both are needed**: a commit
-  touching thousands of files advances the counter, while a three-line patch inside a
-  265MB blob sits on `1/1` for eleven seconds — there the file NAME says where the time
-  is going and the clock says it is still moving. Seconds appear only past
-  `LOADING_ELAPSED_FLOOR`, so a glancing placeholder flashes no number.
-  Atomics rather than a channel: the reader wants the current state, not every state,
-  and a build emitting thousands of file boundaries must not queue messages nobody
-  reads. Nothing in it is an input to the diff, so a lost update costs a frame of
-  staleness — `Relaxed` throughout, and a poisoned path lock drops the name rather than
-  panicking mid-build.
-  **Only the foreground load carries a sink.** The prefetch pool and the stats column
-  build diffs nobody is waiting on, pass `BuildEnv::of(..)`, and pay nothing.
-  Two things are easy to get wrong. The placeholder must **ask for its own repaints**
-  (`LOADING_TICK`): the worker only repaints when it FINISHES, and a long build
-  produces no input, so without it the counter freezes at whatever the blanking frame
-  read — precisely the "is it stuck?" impression it exists to remove. And the handle
-  lives on the pane loader's `Wait` **beside the start instant and the
-  is-this-a-rebuild flag, in one `Option`**, so "the pane is waiting" stays one answer;
-  the loader maps each running foreground key to its handle so a bounce-back takes over
-  the worker AND its progress instead of resetting the display to "comparing trees". The
-  rebuild flag (which suppresses the placeholder — see the delay above) belongs in
-  there for the same reason the other two do: it is meaningful only while a wait is
-  armed, and as a bare `bool` beside the `Option` it was a third thing to reset in
-  lockstep. Every dispatch re-aims all three rather than the first of a burst only — and
-  keeps the start instant — so a load that changes character mid-flight is classified by
-  its latest dispatch.
-- **Diffstat block** (`src/diffstat.rs`): the `--stat` summary drawn above the patch,
-  formatted from counts the build already has instead of asked of libgit2. `Diff::stats`
-  is a COMPLETE second pass — it regenerates every patch, takes its line counts and
-  throws it away — measured at **960ms beside the 1.0s the patch pass itself costs**, so
-  **38% of every diff build** went on a few summary rows. `push_patch_line` is already
-  accumulating those counts per file; the only thing that pass ever bought was the
-  FORMATTING, and that is what the module is: a port of libgit2's `diff_stats.c` under
-  `GIT_DIFF_STATS_FULL`, **quirks included** — a file with no deletions still gets one
-  `-` on a scaled bar, because each run of the bar is `max(n, 1)`. Renames and copies
-  take the same branch as each other and as libgit2's, which compares the two paths and
-  never asks which status produced them (`FileEntry::old_path` is set for `Copied`
-  exactly as for `Renamed`): `dir/{old => new}` when they share a directory, `old => new`
-  when they do not.
-  **libgit2 stays the ORACLE though it is no longer the implementation**: the tests
-  assert the block this build writes is byte-for-byte `Diff::stats().to_buf()`, over
-  fixtures covering a modify/add/delete/rename/copy/binary/mode-change, bar scaling, a
-  path long enough to squeeze the bar to its floor, and all four rename/copy settings —
-  with a control asserting the fixture really produces a copy, since two sides agreeing
-  that nothing is a copy would pass while testing nothing.
-  The block is **reserved before the patch pass and written after it**: it is drawn
-  above the patch but counts what that pass finds, so `files.len() + 1` rows (exactly
-  what the formatter returns) are pushed as placeholders, keeping every `diff_line_idx`
-  the pass records correct, and filled in afterwards. Two divergences from libgit2 are
-  deliberate: a **textconv-driven** file is counted from its converted patch (so the
-  block now agrees with the sidebar, where the old path documented the disagreement and
-  accepted it), and a swept driven file — the rare delta whose header never printed —
-  misses its counts, being reordered out of delta order after the block is written.
-- **Bottom panel**: diff view (left, syntax-highlighted) + file list sidebar
-  (right, dynamic width). **Both read in the same order, and it is the sidebar's**
-  — one decision made once in `build_file_rows`, whose grouped layout is not the
-  delta order the diff was built in (directories alphabetical, root-level files
-  last). `ShownDiff::lay_out` (`src/shown_diff.rs`) derives the permutation from the
-  rows it just built and hands it to `diff::order_files`, which re-lays the patch
-  bodies, permutes `files` to match and rewrites each `diff_line_idx`; it then
-  renumbers the rows, so the k-th file row IS the k-th file. `files`' own order is the pane's order
-  — the textconv sweep's `move_to_end` and `resolve_anchor`'s rung 4 both rest on
-  that — which is why the entries move with the lines rather than only the lines.
-  **The rows' SPANS move with them too**, over the same list of blocks the rows were
-  gathered from: `RowSpans` is indexed by row, so a row that moves without its spans
-  paints one file's colours onto another file's text. That pairing used to be
-  structural (the spans were a field of the `DiffLine`) and is now this function's to
-  keep — `order_files_moves_each_rows_spans_with_it` pins it. **The re-lay never writes
-  the rows it was handed**: after every refusal it builds the permuted rows with
-  `DiffLines::gather` (block copies of 20 B rows) into a NEW `Arc<DiffLines>` over the
-  same `Arc<TextArena>`, and swaps it in. A highlight worker holding the old `Arc` keeps
-  the old order its results are indexed by, and the text is never touched — no
-  `Arc::make_mut` on the rows remains (it stays on `files`, also after every refusal, so
-  an identity re-lay clones nothing). The emphasis is dropped rather than moved: it
-  covers one viewport and refills on the next frame, where the spans beside it cost
-  seconds to recompute.
-  **A re-lay that genuinely moves rows also invalidates the highlight generation**,
-  and at the permutation rather than at its callers: a highlight worker names its
-  results by ROW INDEX, so an in-flight batch computed before the move would paint
-  one file's colours onto another file's text. `set_diff_content` invalidates right
-  afterwards anyway, so the only path this covers is the layout-only config reload
-  — the one a caller-side rule would be forgotten on. Nothing already applied is
-  lost: those spans moved with their rows, so the restarted worker re-tokenizes
-  only what `pending_files` still lists.
-  Deliberately NOT part of the diff build: the order a diff is read in changes no
-  diff data, so `[diff] file_list` stays out of `DiffSettings` and out of both
-  cache keys. That works because `order_files` is **idempotent** — the order
-  re-derived over an already-laid-out diff is the identity, and it returns before
-  touching anything — so a cache hit, a store load and the two flat layouts pay an
-  O(files) scan and nothing more, and only a genuinely new grouped diff pays one
-  O(lines) pass of 20 B row copies that never touches the text. Measured warm with
-  per-row `Arc`s, before the arena: ~9µs for an ordinary 8-file / 243-line commit,
-  7.5ms for a 100k-line one, against ~1-10µs for the identity scan.
-  What that pass costs is filling a second buffer, so it scales with LINES and not
-  with how far anything moved; a big commit pays one extra half-frame at install,
-  against the seconds its diff took to build.
-  **Test code is marked, not separated.** `testcode::is_test_path` classifies each
-  file from its path, ONCE — in `build_file_rows`, carried on each file row — and
-  the layout reads the flags back off the renumbered rows into
-  `ShownDiff::is_test`, beside `line_starts` for the same reason (the re-lay moves the
-  indices it is keyed on); a test file gets a `TEST_STRIPE` bar on its sidebar row and down the pane
-  beside every row it owns. A Maven/Gradle source set is authoritative where there is
-  one — under `src/main/` a `test` package is a test-support LIBRARY, production code
-  of its module — so a false one marks a whole tree: a Gradle custom set
-  (`integrationTest`) counts only with a JVM source dir under it, `src/testimonials/`
-  being an app folder. The file-name rules (`*.spec.ts`, `*_test.go`, …) apply
-  everywhere, but each only in its own language's extensions — `api_spec.yaml` and
-  `test_plan.md` are not tests. The order is untouched except in `grouped`, where
-  `dir_header` (over `testcode::maven_dir`) gives a `src/test/` directory its
-  `src/main/` mirror's key, so a class and its test share one header
-  (`core · org/example/match/`; the root module reads `src ·`, so it never passes for a
-  top-level directory) and read next to each other in the pane too. A name present in
-  both sets lists main first and the test one as `name (test)`, or the two rows would
-  be identical — decided from the merge itself (the header's key IS the `src/main/`
-  directory, so a file whose own directory differs came from the mirror), not by
-  asking the classifier again. Only main↔test pair: they are the one mirror a build tool
-  guarantees. The pane's bar lives in `DIFF_BAR_GUTTER`, the left margin of the
-  pane's frame, painted with a painter taken OUTSIDE the `ScrollArea` — whose own clip
-  would erase it — so it neither scrolls sideways nor sits under the text, and, being
-  margin, is already gone from the width `wrap_cols` measures.
-  `the_test_bar_marks_only_a_test_files_rows_in_the_gutter` pins the clip half,
-  which is the one that fails silently.
-  **A bodyless file row is drawn dim** (`file_row_name_color`), hovered or not — a
-  deletion `hide_deleted` hid, or a whitespace-only change under `ignore_ws`. It keeps
-  its counts and its context menu; only the click, which has nowhere to scroll to, is
-  gone, and it already was. It takes no hover fill either, for the same reason.
-  The **line-number gutter** (`diff::LineNoGutter`, a persisted toolbar checkbox,
-  off until ticked) is render-only in the strongest sense:
-  the numbers are `LineRef::old_lineno`/`new_lineno`, which every diff already
-  carries for the scroll anchor and the store already encodes — so it keys nothing,
-  invalidates nothing, and a stored diff from before the feature renders them. Its
-  widths are read from the rows' summary (`DiffLines::max_linenos`, kept by the
-  constructors), so `LineNoGutter::measure` is O(1) and runs each frame the gutter is
-  on; there is no cache to invalidate. A scan there cost 183ms on the first frame
-  over the 76.5M-row diff. Not a `DiffData` field
-  either — that would have to cross the store's byte layout to carry a value the display can re-derive and only sometimes wants. Per-diff rather
-  than per-file or per-row for the reason `MetaCols` states for the commit list: a
-  width taken from the row makes the column step in and out as the pane scrolls.
-  `chars()` and `write` share `side_chars` so the width the pane reserves is the
-  width each row fills, and a side no row carries (a commit that only adds files
-  has no pre-image number) is dropped whole rather than left zero-wide with its
-  separator. `diff_row_job` prepends it **above the structural early return** —
-  a hunk or file header is `in_patch` and keeps the column blank, so headers line
-  up with the code under them, while the commit message and diffstat above the
-  first file take none and do not shift when the gutter is switched on. It scrolls
-  horizontally with the content (it is part of each row's one `LayoutJob`); a
-  pinned gutter would mean painting outside the `ScrollArea`'s offset, and is
-  deliberately not built. Each file's line range (`ShownDiff::line_starts`) is
-  derived by the same lay-out as the rows, for the same reason: a layout-only config
-  reload reaches `ShownDiff::relay` and nothing else, and a stale boundary index points
-  every jump, hunk click and page-step at the wrong file. **Everything about WHERE the reader is lives in
-  `src/pane_position.rs`** (`PanePosition`): the pending scroll target, the anchor,
-  each commit's remembered position, the sidebar's restore, live offset and followed
-  file, the viewport the render publishes (`DiffViewport`), and the wrap and side
-  indices — the only place a `RowMap` is built. Pure in `pane_loader`'s way: the app
-  tells it pane events (`select`, `stash`, `content_replaced`, `installed`, `kept`,
-  `relaid`, `jump`, `page_file`/`page_screen`) and asks it two questions a frame —
-  `frame`, the render's (resync both indices, and where to scroll), and `sidebar`,
-  the file list's (restore, current file, follow) — and the diff's rows and files come
-  in as arguments, never kept. Its suite drives those sequences with no repository and
-  no egui; each rule below has a test there. Both panes remember their position per
-  commit for the session (`stash` as the displayed diff is replaced, restore queued by
-  `select` on a commit switch — an unvisited commit opens at the top). **A diff that
-  never reached the render is stashed where it was about to open** (`landing`, the
-  pending target at install, cleared by the first frame that draws it): installed by a
-  drain and replaced by a cache hit the same frame's input selected, it was remembered
-  at the top `content_replaced` had reset the viewport to, losing the position it had
-  just been restored to. A **same-oid
-  rebuild anchors instead of restoring**: every toolbar setting reshapes the content
-  under a fixed row offset (context width inserts lines above every hunk,
-  an option that hides changes merges hunks and can leave a file with no patch body,
-  rename detection collapses two entries into one), so `select`
-  captures a `DiffAnchor` — byte path, side, git line number, and rows below
-  the viewport's top — from the content still on screen, and
-  `installed` resolves it back to a row through a five-rung ladder
-  (the line, the next surviving line at or after it, its file's header, the
-  nearest surviving file's header, the top) into the pending target. Rung 4 finds that neighbour by taking the last entry whose
-  PATH precedes the anchor's and stepping one past its POSITION — the two halves
-  answer different questions (which neighbour, which direction) and `files` is
-  not sorted: the textconv sweep re-emits a driven delta at the end of the pane
-  and `move_to_end` relocates its entry to match, so a `partition_point` read
-  every element as less than the anchor's path, landed at the end and walked
-  back into the swept entry — jumping the pane to its last patch on every
-  context-width or whitespace toggle. Over a sorted list the two are identical.
-  The **bearing is taken from the middle of the viewport**
-  (`diff_visible_rows / 2` below the top), not its top edge: the reader's
-  attention is mid-screen, and a structural row — a hunk header parked at the
-  top while reading it — is far less likely to land there, so the anchor lands
-  on a row that represents what is being read. `delta` is nonetheless measured
-  from the top, because that is what the restore reconstructs; measuring it from
-  the centre would restore the centre. A `visible_rows` of 0, before the first
-  render has stored a height, collapses the centre onto the top and gives the
-  pre-centring behaviour, which is what the unit tests pass. Note this does NOT
-  keep a hunk header parked at the top from moving when the context width
-  changes, and cannot: widening inserts context lines *between* the header and
-  whatever line is pinned, so the two cannot both hold still — measured, and
-  accepted. Pinning the header itself is the only thing that would, and is
-  deliberately not built. `PanePosition::select` is told in `load_selected_diff`
-  because that is the one choke point every rebuild passes through, so the toolbar
-  toggles, the config reload and the virtual-row refresh all get it without
-  per-trigger wiring — and it must stay ABOVE the synchronous cache-hit install,
-  which resolves the anchor in the same call. `ScrollPlan::of` is the single place
-  the switch-vs-rebuild distinction is made. Every `select` drops the anchor (and
-  the pending targets), and so does `kept` — the identical key already on screen —
-  but what actually keeps a stale one from firing against the wrong diff is the oid
-  it is tagged with: `installed` drops any anchor whose tag doesn't match the oid it
-  is installing. The resolve writes the target only when an anchor resolved (a
-  commit switch queued its restore before the content arrived, and the render keeps
-  it across the in-flight load), and rewrites that oid's remembered line, which
-  `stash` had just saved in the pre-rebuild coordinate system.
-  The **sidebar keeps its pixel offset** and can still drift
-  under `ignore_ws` — a second mechanism for a much smaller annoyance,
+The commit graph and list (`show_commit_list`), virtualized with `show_rows`. Lazy
+loading: 200 rows initially, +500 on scroll-near-bottom, computed on a
+`gitkay-history-load` worker — appended through `load_commits_tail` in the plain scope,
+a full background rebuild otherwise; the debounced git-watcher reload takes the same
+path. The history loader's epoch supersedes stale results; both land in
+`drain_history_results`.
+
+- **An append is O(tail)** (`CommitList::append`): the graph layout resumes from the
+  stored `GraphLayoutState` (pipes + colour counter) and the maps and matches extend in
+  place, leaving selection and scroll alone. The resume is unsound when a previously
+  out-of-scope merge parent lands in the tail — its merge row would need a diagonal only
+  a relayout adds — so `deferred_parents` tracks those and forces a whole relayout;
+  `layout_resume_matches_full_layout` pins the parity.
+- **A rebuild arrives with its `DerivedHistory` computed on the worker**
+  (`rebuild_load`); the frame loop installs it and restores the selection
+  (`CommitList::rebuild`, through the one `reselect_row` rule).
+
+#### Scope notice
+
+Why the view holds less than the command line asked for — `history::scope_notice`,
+pure, one phrasing for the log line and the screen (`refresh_scope_notice`, logging only
+on a CHANGE). An invalid command line never gets here (`cli::classify`/`validate` exit
+first); what does is a scope that parsed and selected nothing — a path filter no commit
+touches, an empty range, an empty reflog, an unborn HEAD — plus one shortfall that is
+not an empty window: a lone-range scope whose combined row `range_ends` refused.
+
+- **Derived from the installed list**, so it cannot outlive the situation; **not
+  computed for the provisional list** (empty there means "still walking"); **not
+  dismissible** (it states what is on screen now). Recomputed where a whole real list is
+  installed (`install_startup_history`, the `Rebuild` arm); an append cannot reach one.
+- **Whether a path filter is even right is the WALK's answer** (`TipPaths`, on
+  `HistoryWalk` and `HistoryLoad::Rebuild`): one `Pathspec::match_tree` against the tip,
+  only when the filter kept nothing, on the walk's thread (the frame loop has no
+  `Repository`). libgit2's matcher, so directories and globs answer as they did for the
+  filter. `Missing` replaces the sentence ("nothing at 'x' is tracked here"); a partial
+  `Missing` names only the wrong half; `AllTracked` says the revisions exclude it;
+  `Unknown` falls back to the plain message. The loader supplies the fact, `scope_notice`
+  writes the sentence.
+- **Two forms, decided by `commits.is_empty()`** (a path filter can leave the
+  working-tree rows while selecting no commit): with rows, a bar at the top of the list,
+  in the flow so it never covers a row; with none, a centred empty state
+  (`show_empty_scope_notice`, a non-interactable `Area`) carrying
+  `cli::scope_title_suffix` as a dim second line — a strip over a blank window reads as
+  "still loading". Both wrap rather than elide.
+- **Only a FAILURE takes the warning colour** (`ScopeNotice::failed`, today the refused
+  combined row): a filter matching nothing is gitkay doing what it was told. Severity is
+  the notice's property, the placement the list's — they coincide today and must not be
+  collapsed.
+
+#### Commit-list stats column
+
+Each row's files-changed and `+`/`-` counts, from `diff::commit_stats` — the
+`scoped_diff` prologue the pane's `build_diff_data` runs, so the column cannot disagree
+with the sidebar. Computed on the shared pool as one `Job::Stats` per row, in its **top
+tier** (a blank cell is visible, a cold cache entry is not), and recorded in
+`StatsLedger` (`src/stats_ledger.rs`), an oid-keyed map that survives rebuilds because a
+real commit's diff is immutable.
+
+- **The ledger is the only writer of the column's numbers.** A dispatch, a landed job, a
+  harvest, a pane install, a settings/driver/config change and a `.git` reload are each
+  an event on it, answered by a value — a `Submission` to turn into jobs, a `#[must_use]`
+  `Invalidated` that empties the pool's stats queue. Writers reaching the map without
+  the rule blanked the column for the session; owning the state makes that write
+  impossible.
+- **The coordinator owns the claim** (`busy_stats`), released when the worker reports,
+  and every job reports exactly once, a panicking one included. A UI-owned claim set
+  doubling as a batch gate (the retired `gitkay-stats` worker) stranded the column
+  whenever an exit skipped its report.
+- **Do not reintroduce a dispatch gate.** What stops per-frame resubmission is comparing
+  the target list against the ledger's last submission — recomputed every frame from the
+  state it gates on, so it cannot go stale. A cheaper precondition ("skip unless the view
+  or map moved") must enumerate every way the list can change and strands the column
+  when it misses one. On a moving view the ~18-row list is resubmitted per frame,
+  deliberately: `submit_stats` replaces the tier, putting the rows now in view first.
+  So the last submission is CLEARED by: an invalidation; a result dropped as stale
+  (`StatsLedger::landed` — the old job still holds `busy_stats`, so the fresh one was
+  refused); a current result that leaves its row still owed (`stats_satisfy`, shared
+  with `targets` — judged on the landed ANSWER, not the entry, or a failing
+  `FilesAndLines` beside an old `FilesOnly` entry rebuilt the failing diff every frame);
+  and both evictions below.
+- **Two-phase dispatch** (`StatsLedger::dispatch`): visible rows first, then
+  `warm_band` (the diff prefetch's band) once those are all known.
+- **Stats come off a built diff wherever one exists** (`diff::stats_from_data`):
+  `cache_diff` on every real commit it caches, and `run_stats_job` off a persistent-store
+  hit — consulted BEFORE the cost probe, which runs a whole `scoped_diff` (10.2s on a
+  1317-delta commit with rename detection). A warm sends them itself as soon as its diff
+  exists, **before it colours** (a speculative pass can take tens of seconds, and a
+  blob-heavy row deferred its stats job on that promise). Summing `FileEntry` equals
+  `commit_stats`, pinned by `commit_stats_agrees_with_the_panes_own_per_file_counts`
+  (binary and mode-only changes, both `detect_renames` settings).
+- **That send bypasses `diff_built`'s gate, so the epoch carries the rule**: a warm is
+  stamped with `Coordinator::band_stats_epoch`, the epoch when its BAND was submitted,
+  because its counts come off a diff built under the band's `key.settings`; stamped at
+  claim time, pre-toggle counts installed under the current epoch and stood. Sound only
+  while every queued target belongs to the band — `take_band` replaces both queues
+  wholesale — so the one hole — `finish`'s `TooBig` arm requeuing a row probed under an earlier band — is
+  guarded by `Coordinator::band_settings`: a mismatched row is dropped, not requeued (and
+  not recorded in `measured`, which `note_settings` just cleared).
+- **Harvested (`StatsLedger::diff_built`) only when the diff's `stats_relevant` settings
+  and drivers match the ledger's**, because `stash_current_diff` reaches `cache_diff`
+  with the OUTGOING diff of a toggle. The ledger compares against the settings it was
+  last told (`settings_changed`) and reads the drivers off the one shared cell
+  (`GitkApp::diff_drivers`), so the order of toggle and harvest does not matter
+  (`a_toggle_told_before_or_after_the_outgoing_harvest_leaves_the_same_ledger`). A
+  harvested row stops being owed, so the next submission drops its queued job.
+- **The install rule**: a result whose `LineStats` has not `answered()` never replaces
+  one that has. `run_stats_job`'s deferral sends `FilesOnly` (`NotAsked`) on the premise
+  the diff supplies the rest, and puts the oid in `measured`, so a downgrade landing
+  after the harvest would leave the cell blank for the session. `Withheld` is an answer
+  and installs — never over real counts.
+- **The pathspec (`paths`; under `--follow`, `CommitInfo::follow_path`) is an input to
+  the value but in neither the map's key nor `stats_relevant`**, and `DiffCacheKey` has
+  the same gap (`diff_store::entry_key` folds it in, the LRU key does not). Sound only
+  because a plain scope's pathspec is fixed for the process and a `--follow` path is a
+  function of the oid; a scope-mutating feature must classify it deliberately. Not a key
+  field because recomputing it is an O(commits) scan ~54 times a dispatch.
+- **A failed diff is recorded as failed**, not unknown, or it is re-queued every frame.
+- **Invalidation is keyed on `stats_relevant`** — `ignore_ws`, `ignore_blank_lines`,
+  `detect_renames`, `detect_copies`, `textconv` — so the context width and
+  `hide_deleted` do not blank the column. It clears the ledger and last submission and
+  bumps the epoch; a job running across it keeps its claim and lands stale.
+- **The two virtual rows keep one sentinel oid forever**, and a worktree edit never
+  touches `.git`. `StatsLedger::pane_installed`, told where a freshly computed diff
+  installs, evicts a virtual row whose content hash moved, **whatever else moved with
+  it** — ambiguity resolves toward recomputing, so those two rows blank briefly on a
+  context change. In the same step it installs that diff's own counts when built under
+  the settings and drivers the column counts under (`counts_match`). `diff_built` stays
+  real-commits-only (it also sees the diff being REPLACED). While the pane is loading a
+  virtual row (`Wait::oid`) the dispatch leaves it out (`pane_loading`).
+- **An eviction supersedes that row's job in flight and that row's alone**: the epoch is
+  monotone with three floors — one an invalidation raises for every row, one a `.git`
+  reload (`StatsLedger::git_reloaded`) raises for every virtual row, one per virtual row
+  an eviction raises. A global bump would drop every real commit's job too.
+- **Rendering** (`draw_stats_cells`): fixed-width cells (`STATS_CELL_CHARS`) between
+  summary and SHA, so a landing number never reflows the row. **A blank cell means "not
+  computed yet" and nothing else**: a zero side is drawn `+0`/`-0` in its own colour, as
+  in the sidebar. `compact_count` caps a number at five characters (`123k`, `12M`, up to
+  `E`).
+- **`[commit_list] file_count` / `line_count`** choose the cells (`stats_cell_count`).
+  `line_count = false` is only modestly cheaper (`StatsWant`; 15.4ms vs 19.7ms a commit,
+  warm): both build the same diff, so the file count does not "come from the tree walk".
+  "Already computed" is relative to the want: `targets` skips an entry only when it
+  satisfies it (`LineStats::NotAsked` = only `FilesOnly` was asked), so switching
+  `line_count` on re-queues rows without blanking them. Switching the column OFF clears
+  the ledger (`StatsLedger::configure`).
+- **`LineStats::Withheld`** is the third state, asked and nothing to give — only the
+  driven-virtual arm of `run_stats_job` (see **Textconv**) — distinct from `NotAsked`
+  because one is still owed and the other is not; collapsed, the row stayed a target
+  forever. Neither blank state draws as `+0 -0`.
+
+#### Commit-list right-hand columns
+
+`MetaCols`, measured once a frame in `show_commit_list` and handed to `draw_row_text`:
+stats cells, short SHA, author, date. **Each width is a property of the font and the
+config, never of the row** — a width taken off each row's text made every column left of
+it step in and out down the list. `SHA_SAMPLE`, `STATS_CELL_CHARS`, `DateCol::sample`,
+and the author at `[commit_list] author_chars` (default 20) `'0'` glyphs, clamped as it
+parses (`clamped_author_chars`).
+
+- A row lays its text INTO the columns: a long author is `right_elide`d (colour hashes
+  the FULL name), and a missing field (virtual rows have no SHA) leaves a gap. **All
+  three fields draw from their column's left edge**, the date included — relative dates
+  vary in width.
+- `MetaCols::origins` sums the gaps in one place (`MetaOrigins`, whose `sha` is where
+  the stats cells stop), pinned by `meta_origins_lay_the_columns_out_right_to_left`. The
+  author is laid out first and re-elided only on overflow. The group is **clipped** to
+  what the ref chips leave, or on a narrow window the SHA lands over the graph.
+
+#### The date column
+
+`DateCol`, on `MetaCols` because the style and the width (`DateCol::sample`) must answer
+for the same frame; `[commit_list] date = "absolute" | "relative"`.
+
+- **Both styles format in `DateCol::text`** from the raw `time` + `tz_offset_min` — the
+  date is NOT pre-formatted on `CommitInfo` (an age moves). `now` is sampled once per
+  frame into `Relative`.
+- **The relative form is a port of git's `show_date_relative`**: each rung rounds into
+  the next unit before testing it and every threshold overshoots, so `90s` reads
+  `2 minutes ago`, `36h` `2 days ago`, and 1–5 years takes the two-part form. **Its test
+  expectations come from real git output** (2.55.0, `%ar` over one commit per boundary
+  age); re-derive them that way. `datefmt::RELATIVE_DATE_SAMPLE` bounds the width for
+  every `i64`; the arithmetic saturates; a future time reads `in the future`. Relative
+  has no blank case: an unrepresentable offset blanks only the absolute form.
+- **The two working-tree rows show no date** in either style: their `now()` stamp is the
+  walk's clock, and a relative age would grow beside a fresh edit. `DateCol::text`
+  classifies through `CommitKind`, `Range` grouped with `Real` (it has a real
+  timestamp).
+- Relative mode repaints every `RELATIVE_DATE_TICK` (30s), having nothing else to prompt
+  one.
+
+#### Diff toolbar
+
+- **The row wraps** (`horizontal_wrapped` under a stated `set_max_width`): it is an
+  `Area`, whose default `constrain` clips what does not fit, leaving controls
+  unreachable. The width is stated because a bare `Area` reports a tiny
+  `available_width` (see **Common Pitfalls**). A taller toolbar stays revealed because
+  `show_toolbar` also tests its own last rect.
+- **Whether anything moved is decided by comparing the whole `DiffSettings` against a
+  snapshot** taken before the widgets ran, not a per-widget flag: a control that forgot
+  its flag would skip `StatsLedger::settings_changed` and `load_selected_diff`, and read
+  as deliberate beside `word_diff`. The comparison is also exact (`-` at context 0
+  changes nothing).
+- **Every toolbar control is persisted and none has a config key** — this is the one
+  home of that rule. A setting the reader flips while reading is owned by the place they
+  flipped it; a `[diff]` key beside it is a second state an unrelated config save
+  silently reverts (as `detect_renames`/`detect_copies`/`line_numbers` once did), and a
+  key with no control (`wrap`, once) puts the decision outside the app. It is
+  **compiled**: the six diff-shaping fields — `context`, `ignore_ws`,
+  `ignore_blank_lines`, `detect_renames`, `detect_copies`, `hide_deleted` — are
+  `ToolbarDiffSettings`, the four render-only ones — `word_diff`, `line_numbers`, `wrap`,
+  `side` — `ToolbarViewSettings`, and both `load`s are exhaustive struct literals and
+  both `save`s exhaustive destructures, so a new control fails to build rather than
+  resetting every launch. Two structs because diff-shaping vs render-only is a real
+  split. A non-boolean (`side`) adds one failure exhaustiveness cannot catch, a wrong
+  serde derive — `the_toolbar_view_settings_round_trip_through_storage`.
+- **The context width takes the wheel** over the whole `Context: - N +` group
+  (`wheel_steps`). It reads raw `MouseWheel` events, **never `smooth_scroll_delta`**
+  (smoothed across frames, so one notch is a tail a threshold splits or swallows); only
+  `Point` devices are paced. It takes the **plain** half (`Wheel::Plain`), the zoom the
+  modified half, split on `Options::input_options.zoom_modifier` **read off the live
+  `Context`** — the value `InputState` partitions on; a hardcoded `Modifiers::COMMAND`
+  lets a moved option zoom *and* scroll, the `SCROLL_SOURCE` pitfall again — and read OUTSIDE the `input`
+  closure (nested `Context` reads deadlock). The group is **deliberately unlabelled**: a
+  tooltip layer under the pointer would swallow the wheel (see **Common Pitfalls**). All
+  three adjusters clamp at one site, within `MAX_DIFF_CONTEXT`. A wheel step **defers**
+  its re-diff (`defer_diff_load`, see **Top panel**).
+
+#### UI zoom
+
+Ctrl/cmd-scroll scales the window, `ZOOM_STEP` (0.1) per notch between `ZOOM_MIN` and
+`ZOOM_MAX` — egui's own Ctrl+± step and range, restated because `gui_zoom`'s constants
+are private.
+
+- **Wheel and keyboard are one setting** and `apply_zoom` holds none of it: it writes
+  `Context::set_zoom_factor`, counting every step from the LIVE factor (the write lands
+  next pass, so counting off this frame's would swallow a notch). The arithmetic is
+  `zoom_target` (pure), clamping then snapping with egui's own expression —
+  `(z / ZOOM_STEP).round() * ZOOM_STEP` differs in the last ulp at 1.3, 1.8, …, and
+  `SidebarCache` keys on `pixels_per_point` by exact equality. The constants are pinned
+  against `egui::gui_zoom::zoom_in`/`zoom_out` (`the_zoom_constants_are_egui_s_own`).
+- **It scales rather than resizing text**, so every length in points scales with the
+  glyphs and no font-measured width (wrap index, `MetaCols`, `LineNoGutter`) is
+  invalidated.
+- **The sidebar's cached galleys are keyed on `pixels_per_point` at
+  `SidebarCache::ensure`**, not reset by the zoom: a monitor of another DPI moves the
+  same value and nothing tells us. A font swap stays an explicit reset
+  (`apply_pending_fonts`, the config reload), since it moves no value a cache could
+  poll.
+- **It reads the wheel window-wide**, not occlusion-tested: egui routes a wheel event
+  carrying the `zoom_modifier` into `zoom_factor_delta` and leaves `smooth_scroll_delta`
+  at zero. Raw events rather than `zoom_delta`, which is exponentiated after the line
+  speed (a 22% jump a notch).
+- **Persisted, because of the WINDOW**: eframe saves the window size divided by the zoom
+  factor and rebuilds it multiplied by the restored one, so a factor reset to 1.0 reopens
+  a zoom-2 session in a half-size window, compounding every launch. It rides in egui's
+  memory blob (`persist_egui_memory`), the only thing loaded before the window; the
+  blob's other content (`ScrollArea` offsets) is cleared in `GitkApp::new` (`Memory::data`
+  cleared, `options` kept). The `[text]` sizes remain the per-role knob this scales.
+
+#### Diff-load progress
+
+Past `DIFF_PLACEHOLDER_DELAY` a commit switch blanks the pane to what the build is doing
+— `loading_diff_text` (pure), fed by a `diff::DiffProgress` the build writes into. Two
+phases (`DiffPhase`), each one libgit2 call or loop; only the patch pass has a
+denominator (`Loading diff… 143/2310 files · src/…/Foo.java (11.5s)`).
+
+- **The counter and the clock cover opposite shapes**: thousands of files advance the
+  counter; a three-line patch in a 265MB blob sits on `1/1`, where the file NAME and the
+  clock say it is moving. Seconds appear past `LOADING_ELAPSED_FLOOR`.
+- A split pass writes from several threads: the count (`fetch_add` over deltas STARTED)
+  survives; the name becomes one of the files in flight.
+- Atomics, not a channel (the reader wants the current state); `Relaxed` throughout, and
+  a poisoned path lock drops the name rather than panicking. **Only the foreground load
+  carries a sink**; the pool passes `BuildEnv::of(..)`.
+- **The placeholder asks for its own repaints** (`LOADING_TICK`), the worker repainting
+  only when it finishes. **The handle lives on the pane loader's `Wait` beside the start
+  instant and the rebuild flag, in one `Option`**, so "the pane is waiting" is one
+  answer; the loader maps each running foreground key to its handle so a bounce-back
+  takes over the worker and its progress. Every dispatch re-aims all three, keeping the
+  start instant.
+
+#### Diffstat block (`src/diffstat.rs`)
+
+The `--stat` summary above the patch, formatted from counts the build already has:
+`Diff::stats` is a complete second pass (38% of a build). A port of libgit2's
+`diff_stats.c` under `GIT_DIFF_STATS_FULL`, **quirks included** (each run of a scaled bar
+is `max(n, 1)`); renames and copies share libgit2's path comparison (`dir/{old => new}`
+or `old => new`).
+
+- **libgit2 stays the ORACLE**: the tests assert byte-for-byte `Diff::stats().to_buf()`
+  over modify/add/delete/rename/copy/binary/mode-change, bar scaling, a squeezed bar and
+  all four rename/copy settings — with a control that the fixture really makes a copy.
+- **Reserved before the patch pass, written after it**: `files.len() + 1` placeholder
+  rows keep every `diff_line_idx` right. Two deliberate divergences: a driven file counts
+  its converted patch (agreeing with the sidebar), and a swept driven file misses its
+  counts.
+
+#### Bottom panel
+
+The diff view (left) and the file-list sidebar (right).
+
+- **Both read in the sidebar's order** — decided once in `build_file_rows` (grouped:
+  directories alphabetical, root-level files last). `ShownDiff::lay_out` derives the
+  permutation and hands it to `diff::order_files`, which re-lays the patch bodies,
+  permutes `files` and rewrites each `diff_line_idx`, then renumbers the rows: the k-th
+  file row IS the k-th file. `files`' order is the pane's order — the textconv sweep's
+  `move_to_end` and `resolve_anchor`'s rung 4 rest on it.
+- **The rows' SPANS move with them** over the same blocks (`RowSpans` is indexed by row),
+  pinned by `order_files_moves_each_rows_spans_with_it`. **The re-lay never writes the
+  rows it was handed**: it `gather`s the permuted rows into a NEW `Arc<DiffLines>` over
+  the same `Arc<TextArena>`, so a highlight worker holding the old `Arc` keeps its order;
+  `Arc::make_mut` stays only on `files`, after every refusal, so an identity re-lay
+  clones nothing. Emphasis is dropped (one viewport, refilled next frame).
+- **A re-lay that moves rows invalidates the highlight generation, at the
+  permutation** — results are named by row index. Only the layout-only config reload
+  needs it (`set_diff_content` invalidates anyway), which is the path a caller-side rule
+  would forget.
+- **Not part of the diff build**: `[diff] file_list` stays out of `DiffSettings` and both
+  cache keys, because `order_files` is **idempotent** — over an already-laid-out diff it
+  returns before touching anything, so a cache hit or store load pays an O(files) scan
+  and only a new grouped diff pays one O(lines) pass of row copies.
+- **Test code is marked, not separated.** `testcode::is_test_path` classifies each file
+  once, in `build_file_rows`, and the flags are read back off the renumbered rows into
+  `ShownDiff::is_test` (beside `line_starts`, for the same reason). A test file gets a
+  `TEST_STRIPE` bar on its sidebar row and beside its rows in the pane. A Maven/Gradle
+  source set is authoritative where there is one (a `test` package under `src/main/` is
+  production code); a custom set (`integrationTest`) counts only with a JVM source dir
+  under it (`src/testimonials/` is an app folder). File-name rules (`*.spec.ts`, `*_test.go`, …) apply only in their
+  language's extensions (`api_spec.yaml`, `test_plan.md` are not tests). In `grouped`, `dir_header` (over `testcode::maven_dir`) gives `src/test/` its `src/main/` mirror's
+  key (`core · org/example/match/`; the root module reads `src ·`), and a name in both
+  sets lists main first and the test as `name (test)` — decided from the merge, not by
+  asking the classifier again. Only main↔test pair. The pane's bar is in
+  `DIFF_BAR_GUTTER`, painted OUTSIDE the `ScrollArea` (whose clip would erase it), and as margin
+  already gone from the width `wrap_cols` measures —
+  `the_test_bar_marks_only_a_test_files_rows_in_the_gutter`.
+- **A bodyless file row is drawn dim** (`file_row_name_color`), with no hover fill: it
+  keeps its counts and menu, and has nowhere to scroll to.
+- **The line-number gutter** (`diff::LineNoGutter`, a toolbar checkbox) is render-only:
+  the numbers are `LineRef::old_lineno`/`new_lineno`, which every diff and the store
+  already carry. Its widths come from the rows' summary (`max_linenos`), so `measure` is
+  O(1) (a scan was 183ms on the 76.5M-row diff); not a `DiffData` field. Per-diff, so
+  the column does not step as the pane scrolls. `chars()` and `write` share
+  `side_chars`, and a side no row carries is dropped whole. `diff_row_job` prepends it
+  **above the structural early return** — a header is `in_patch` and keeps the column
+  blank, the
+  message and diffstat take none. It scrolls with the content; a pinned gutter is
   deliberately not built.
-  The sidebar also **follows the diff**, not merely accenting the file under its top
-  line: the list is as long as the commit is wide, so past a screenful the highlight
-  landed on a row nobody could see and the sidebar read as not tracking at all.
-  `follow_tracked_file` (inside `pane_position`, answered through `sidebar`) fires on the tracked file CHANGING, which is what makes
-  it follow without fighting the reader: scrolling the sidebar on its own moves no
-  diff and so changes nothing, and only the diff crossing a file boundary does. The
-  scroll is `Align::None`, i.e. MINIMAL, over the row **expanded by
-  `FILE_LIST_FOLLOW_MARGIN_ROWS`** — minimal alone left the row flush against
-  whichever edge it entered from, which is the worst of both: no sight of what is
-  coming, and the list moved again at every single boundary, the next one always being
-  one row off screen. Scrolling clear of that margin means the crossings after it cost
-  nothing, so the sidebar settles rather than creeping; the constant buys calm and pays
-  in how far one move travels. Minimal is still the right mode underneath — a row
-  already inside the margin does not move, so clicking a file, which jumps the diff to
-  a row the reader can already see, stays a no-op rather than a jolt. The margin is
-  **capped at the viewport's half-height**, or the expanded rect is taller than the
-  visible area, egui aligns one of its edges, and the row is pinned to an edge again in
-  exactly the sidebar too short to show the context asked for. **A suppressed frame advances the tracked file all the
-  same**, and that is the half a caller-side `if` gets wrong: suppression covers a
-  diff still loading (the rows on screen belong to the outgoing diff) and a remembered
-  offset being restored (which is the position that should win), and leaving the value
-  stale across those makes the first ordinary frame afterwards scroll to a file the
-  reader never moved to, undoing the restore one frame later. **What it advances TO is
-  the other half, and it is not the live viewport**: `set_diff_content` resets that to
-  the top, so on the restore frame it names line 0 and usually no file at all — the
-  suppressed frame would then record nothing and the next frame would scroll after
-  all, which is the same undo arriving one step later. So the tracked file is read off
-  a pending target where there is one, the preference `dispatch_prefetch`
-  makes for the same reason, and off the live top line only while a load is in flight,
-  where the pending target names the incoming diff and these rows are the outgoing
-  one's.
-  Where the row IS comes from `SidebarFrame::current_rect`, filled by `draw_file_row`:
-  the list is not virtualized and its rows are not uniform (directory headers and
-  indented file rows), so there is no arithmetic the caller could use instead. What makes the anchor possible is
-  `LineRef::old_lineno`/`new_lineno`, recorded in `append_diff_body` from
-  git2's **origin char** and not from `LineKind`: git2 reports a line number
-  on its EOF markers too, and those origins have already been folded into
-  `LineKind::Context` by the time only the kind is left.
-- **Reading one side** (the toolbar's "Side", `Both` until changed — `src/diff/side.rs`):
-  `Old` hides the `+` lines, leaving `Context + Del`, which is exactly the pre-image
-  within the hunks; `New` hides the `-` lines, leaving the post-image. Hunk and file
-  headers stay in both, being what makes the remainder readable. Also on **Alt+B /
-  Alt+O / Alt+N**.
-  **Render-only, and that is a CORRECTNESS property rather than a cost one.** It hides
-  rows: it never touches the diff's lines, keys neither cache, and rebuilds nothing.
-  Everything above the renderer — `hunk_at_line`, `file_line_starts`, the highlight and
-  word-diff windows, and every write in `apply.rs` — addresses the diff by LINE index,
-  so a filter that reached the line array would have to be re-argued at each of those
-  sites, one of which stages patches. Confined to the row map it cannot reach one, and
-  `a_filtered_pane_lays_out_fewer_rows_and_still_reports_lines` pins that the menu
-  target is asked about the same line the row builder drew.
-  **THREE coordinate systems now exist**, where soft wrapping introduced the second:
-  a **line** (an index into the diff's lines), a **wrap row** (`WrapIndex`'s output, in line
-  order), and a **view row** (what the `ScrollArea` scrolls over — wrap rows less the
-  hidden lines' rows). `diff::RowMap` is the ONE place the two transforms compose, and
-  the pane addresses rows through nothing else: `DiffView` carries a `RowMap` rather
-  than a `WrapIndex`, `DiffScrollTo::line`/`row` take one, and `PanePosition::row_map`
-  builds it for the callers outside the render (the Space page-step, the word-diff and
-  highlight windows). It also carries the LINE COUNT, which `DiffView` therefore does
-  not — two copies could only disagree. A third transform added later has one place to
-  compose into rather than eleven call sites to find; `WrapIndex::lines_of_rows` was
-  deleted when `RowMap`'s became its only implementation.
-  The index is **sparse in the shape `WrapIndex` is**: one entry per maximal RUN of
-  hidden lines — i.e. per change block, git emitting a `-` block then a `+` block — so
-  an ordinary diff has a few thousand entries where a per-line prefix sum would be the
-  306MB that module refuses. Each run carries its line range, the view row it collapses
-  at and the running total of rows removed through it, so both directions are one
-  binary search with no array beside it that could disagree. The build is one O(lines)
-  pass reading `DiffLines::kind` and no text at all, and consults the wrap index once
-  per run BOUNDARY (`row_of_line`, itself a
-  binary search), not once per hidden line. **Runs are strictly increasing in view
-  row**, two maximal runs being separated by at least one visible line: that is what
-  makes both searches unambiguous, and it is asserted rather than left to be inferred.
-  A **hidden** line maps to its run's collapse point — where its first visible successor
-  now sits — which is what a scroll anchor pointing at a line the reader just hid
-  should resolve to. `lines_of_rows` stays CONTIGUOUS and so returns a superset under a
-  filter, spanning the hidden lines between the first and last visible ones; the
-  sidebar's file tracking reads `top_line` off its start, so the span is what the
-  render must report.
-  **What the span must not become is a read-ahead magnitude**, and
-  `DiffViewport::store` is where the two are separated: a hidden run is unbounded (in
-  `Old`, a commit adding a large file draws it as two header rows while the span
-  reaches over its whole body), and `lines` is multiplied by every reader —
-  `ensure_visible_word_emphasis` takes `3 ×` it — so an unclamped value put a
-  per-frame `emphasize_rows` walk over the whole diff on the frame loop, plus a
-  highlight read-ahead band over files the mode never draws. It is stored clamped to
-  `rows`, which restores the bound its own doc states ("never more than `rows`") and
-  is a no-op without a filter, where the span IS the drawn count.
-  `resync_side_index` mirrors `resync_wrap_index` exactly — same four transitions, and
-  **dropping an index is as much a move as building one**, for the same reason (the
-  offset is in view rows, so the frame after `Both` is reselected it names a different
-  line), reported exactly once via `take()`.
-  It is handed the wrap INDEX rather than the wrap resync's report, which keeps
-  invalidation to ONE channel: `SideIndex::covers` compares `WrapIndex::key` (a
-  `WrapKey` — the line count, the columns and the gutter), so a re-wrap fails it here
-  without anyone having to say so. **The reason for comparing the key is not that a
-  row count would be unsound** — a line's row count is non-increasing in the pane
-  width, so two wrappings sharing a total share every per-line count and hence the
-  whole mapping. It is that a count rests on an argument about `body_cols` being
-  monotone that nothing checks, and that it left the caller having to observe the
-  re-wrap and thread it down: three ordering obligations (resync wrap first, pass its
-  answer in, combine with `|` not `||`) of which only the last is visible at a call
-  site.
-  A re-wrap under an unchanged diff and mode does NOT rebuild: `SideIndex::rewrap`
-  re-measures the runs' row halves in place, since which lines are hidden cannot move
-  under a re-wrap — a run is a maximal span of one `LineKind`. It exists because a
-  resize drag re-measures the wrap index on every frame of the drag. Measured on a
-  rewrite-heavy diff at 100 columns, `build` costs 450µs / 5.21ms / 39.7ms at 100k /
-  1M / 5M lines beside the wrap index's then per-line re-measure (`rewidth`, since
-  retired) at 851µs / 13.7ms / 61.9ms on the same frame, where `rewrap` costs
-  42µs / 502µs / 2.67ms — so the filter's share of a resize frame dropped from ~40-60%
-  of the wrap index's cost to ~4%. The wrap index now skips the blocks where nothing can
-  wrap, so on a diff that mostly fits its own cost is far below those figures, and
-  `rewrap` matters more rather than less.
-  `rewrap_agrees_with_a_full_build_at_the_new_width` pins the parity, which is the
-  whole safety argument for skipping the pass; a refused index has no runs and stays
-  refused, the cap being on the run COUNT, which a re-wrap cannot change. `PanePosition::frame` combines the
-  two with a bitwise `|` — both must RUN — into the `moved` that `diff_scroll_target`
-  turns into a `DiffScrollTo::Line(top_line)`, which is what holds the reader's place
-  across a mode change. The index is dropped where the wrap index is
-  (`PanePosition::content_replaced` and `relaid`) and for the same two reasons: `covers` cannot see
-  a different diff of the same line count, and a permutation moves a hidden run to where
-  a visible line was.
-  Past `MAX_HIDDEN_RUNS` the build goes **inactive** — every mapping the identity, i.e.
-  the `Both` rendering — so the refusal needs no second code path above the module.
-  Unlike the wrap refusal it is **not silent**: falling back to `Both` is the pane
-  ignoring the mode that was asked for, so the toolbar reads `SideIndex::active()` and
-  says `(too many change blocks)` beside the control. `active()` means exactly that,
-  because the resync drops the index outright in `Both` — an index that exists at all
-  was asked to hide something.
-  It is a toolbar control with **no config key**, persisted in `ToolbarViewSettings`
-  beside `word_diff`/`line_numbers`/`wrap` — the shape the **Diff toolbar** section
-  argues for. It is the first non-boolean there, which changes nothing about the group
-  (what they share is being flipped while reading) but does add a failure mode the
-  exhaustive `load`/`save` pair cannot catch: a wrong serde derive. Hence
-  `the_toolbar_view_settings_round_trip_through_storage`.
-  **The key is `Alt`+letter and has to be.** Any printable keypress focuses the search
-  bar, so `o`/`n`/`b` are not available to bind. Consuming the key is not enough on its
-  own either: `Event::Text` is a separate event from `Event::Key` and carries no
-  modifiers, so the focus test also refuses `i.modifiers.alt` — Alt+letter should never
-  start a search regardless.
-  `diff_row_job` is untouched: the surviving side keeps its `-`/`+` marker and its row
-  tint, which is what says which side is being read. So are `LineNoGutter::measure`
-  (taken over all lines, so the gutter width does not jump between modes), the word-diff
-  emphasis and the syntax spans (both per line), and `wrapping` — the filter drops whole
-  lines and never narrows one, so it has no say in whether the horizontal scroll is
-  offered.
-- **Soft wrapping** (the toolbar's "Soft wrap", off until ticked — `src/diff/wrap.rs`): a long patch
-  line folds to the pane's width instead of scrolling off it. **The pane slices lines
-  itself and does NOT ask egui to wrap them.** egui lays a whole `LayoutJob` out
-  before culling anything, so an 8.3M-character line would become ~40,000 galley rows
-  and 8.3M glyphs on the frame it appeared — the same unbounded cost
-  `MAX_ROW_RENDER_CHARS` exists to avoid, arriving through layout instead of
-  tessellation and then held in the galley cache. Slicing makes one visual row one
-  small job of at most `cols` characters, so layout, tessellation and memory all
-  follow the viewport, which is what the clip could never do.
-  Slicing also keeps every visual row exactly `row_h` tall, so **the pane stays on
-  `show_rows`** rather than moving to `show_viewport`: what wrapping changes is only
-  the MAPPING between the rows egui scrolls over and the lines everything above the
-  renderer indexes by. A predicted height (egui wraps, we guess how many rows) was
-  the alternative and is wrong in the direction that cannot be noticed — a guess one
-  row short overlaps the row below it, every frame, silently. The price is that lines
-  break mid-word, which for a diff is the better half of the trade: column alignment
-  survives, and matching egui's word breaker closely enough to predict its row count
-  is a reimplementation that would drift on the next upgrade.
-  **Widths are counted in COLUMNS, and BYTES stand in for them everywhere but one.**
-  In UTF-8 a character's byte length is never less than the columns it occupies in a
-  monospace font (1⇒1, 2⇒1, 3⇒2, 4⇒2), so a slice of `n` bytes never occupies more
-  than `n` columns: byte wrapping can only break EARLY, never overflow the pane. The
-  failure mode is a short-looking row in a CJK file, not text running under the
-  scrollbar. What it buys is that the index is built without reading a single
-  character — one `len()` comparison per line — and that a slice boundary is
-  arithmetic plus at most three bytes of walking back to a character boundary.
-  **TAB is the exception and it breaks the rule the unsafe way**: one byte,
-  `TAB_COLS` (4) columns, because epaint gives `'\t'` an advance of
-  `FontTweak::tab_size × space_width` and gitkay sets no tweak. Measured by `len()` a
-  tab-indented line is recorded as fitting a row it overflows by three columns per
-  tab — and wrapping is exactly the mode with no horizontal scroll to reach the tail
-  with, so what runs off the right edge is clipped where nothing can bring it back.
-  So a line holding a tab is measured and sliced by a walk over its characters
-  (`column_rows`), which charges the tab its real width and lets a character that
-  would straddle the edge start the next row — **once**, at measure time, whose row
-  starts are then kept (`MAX_ROW_STARTS`, a 32MB ceiling like the one above) for
-  `slice` to index. Restarting that walk per row is quadratic in how far the reader has
-  scrolled INTO the line, every frame; past the cap a line falls back to it, and the
-  slices are identical either way.
-  **Nothing about the tabs is found by reading the text** — that is ~400ms/GB of short
-  lines against 20ms for their `len()`s, and the index is built on the frame loop, on
-  the first frame after every install. Each row's TAB count is taken where the row is
-  WRITTEN (`Row::tabs`, see the row representation) and read back as
-  `DiffLines::tab_count`: a line whose worst case fits (`len() + 3×tabs ≤ width`)
-  takes one row with no walk, and only a line holding a tab that does NOT fit has its
-  text read, to be walked (`tab_count` also reads the text of a row whose count
-  saturated, 255+ tabs). Nor does a build visit every line: per `WRAP_BLOCK` rows the
-  summary holds the widest any of them can draw, and a block no wider than the
-  narrowest body any row is given (`min_body` — a code row inside a patch, carrying
-  both the gutter and the marker; `min_body_is_the_narrowest_body` holds it to the
-  minimum over every `LineKind`) is one in which every line passes that same test, so
-  it is counted whole. That is the fit test applied to a block at once, **not** a
-  second way out of `tall`. Over the 76.5M-row diff at 75 columns the build went from
-  220ms to 7.6ms on the install frame (`bench_frame_after_install`), and the 900k-line
-  synthetic rewrite's from 4.5ms to 3µs — so a resize simply rebuilds, with nothing
-  carried across a width change. `block_skip_agrees_with_the_per_line_measure` pins
-  the skip against the per-line pass, blocks whose widest row is exactly at and one
-  past `min_body` and a saturated count included. The count is of the STORED text,
-  which for an Add/Del row includes the marker `rendered()` strips, so it can exceed
-  the rendered count (a marker that is itself a TAB — no build writes one) and never
-  falls short of it; an over-count only sends a fitting line to the walk, which slices
-  `rendered()` and gets it right. This replaced `DiffData::tabless`, a diff-wide census
-  the build carried (and the store's header with it, until `VERSION` 8) that could
-  only say "no tab anywhere" — one tab in a diff sent every line of it through a text
-  scan on the frame loop, which is what the 76.5M-row diff paid.
-  The index is **sparse**: only the lines that wrap are stored (`line`, `first_row`,
-  `rows`), because in an ordinary diff none do and the mapping is the identity. A
-  prefix sum over all lines would be 306MB to describe a 76.5M-line diff in which
-  nothing wraps. Past `MAX_WRAPPED_LINES` it gives up and returns an **inactive**
-  index — every mapping the identity, i.e. exactly the `wrap = false` rendering — so
-  the refusal needs no second code path anywhere above the module; it is logged, and
-  the only thing it changes above is that the horizontal scroll comes back.
-  It is a **toolbar checkbox, persisted, with no config key** — the shape
-  `word_diff` and `line_numbers` have, and for the reason the **Diff toolbar**
-  section gives: whether the pane you are reading right now folds its lines is a
-  read-while-reading decision, and a `[diff]` key beside it would be a second state
-  that an unrelated config save could silently revert. (It shipped as a `[diff]`
-  key first; that key is gone.) It is **render-only**, like `file_list`: no diff data
-  moves, so it is not a `DiffSettings` field either — nor of `ToolbarDiffSettings`,
-  whose whole point is the fields that force a re-diff — and neither cache is keyed
-  on it. A tick needs no branch of its own: `resync_wrap_index` builds an index on
-  the next frame and an untick drops it — and **both report a move**, which is the
-  half that was wrong at first. The `ScrollArea`'s offset is in visual rows, so the
-  frame after an untick that offset names a completely different line; unticking a
-  few hundred wrapped rows into a diff jumped the pane to another file. Reporting
-  only the build looks symmetric and is not: a `true` pins the reader's line, and the
-  line needs pinning whenever the mapping under it changes, in either direction. The
-  drop reports exactly once (`Option::take`), or the pin would fire every frame and
-  the pane could not be scrolled at all. Measured **lazily** in the
-  render ("off" and "not measured yet" are one `None`), and dropped at three places: `PanePosition::content_replaced` (a different diff
-  can have the same line count, which `WrapIndex::covers` cannot see),
-  `PanePosition::relaid`, told when `ShownDiff::relay` reports rows moved (the index names lines by INDEX, so a
-  permutation invalidates it while leaving the line count untouched), and by `covers`
-  itself when the width, the gutter or the checkbox moves. A change **holds the
-  reader's place**: `resync_wrap_index` reports whether the mapping moved, and the
-  position's `frame` turns that into a `DiffScrollTo::Line(top_line)` — without it,
-  dragging the window edge scrolls the pane out from under whoever is resizing it. It
-  is a free function over an `Option<WrapIndex>` inside `pane_position` precisely so
-  its four transitions are unit-testable on their own, which is where the untick bug
-  above was caught the second time.
-  **Two coordinate systems now exist and the split is the whole risk of the
-  feature**, not the wrapping. `DiffViewport` publishes both (`top_line`/`top_row`,
-  `rows`/`lines`) because the consumers want different ones — and `store` takes the
-  render's whole `VisibleDiff` rather than four positional `usize`s, since this is the
-  one place the two systems meet and `rows`/`lines` mean different things on either
-  side of the call. `top_line` is not carried on that observation: it is `lines.start`
-  by construction, and a second field would have to be kept equal to it by hand.
-  Everything that indexes
-  the diff's lines — the anchor, the word-diff window, the highlight window, the sidebar's
-  file tracking, the remembered positions — wants LINES, and only the half-screen Space step
-  wants visual rows. `DiffScrollTo` carries that distinction into the pending target:
-  `Line` for every request that names a place in the content (resolved at the
-  ScrollArea, against the index for the content being drawn, so it survives a
-  re-wrap), `Row` only for Space, where rounding to a line is not a small loss —
-  half a screen inside a screens-tall line is a sub-row `row_of_line` cannot produce,
-  so the key would land back at that line's top and never advance.
-- **Rename/copy detection**: `detect_similar` (`git2::Diff::find_similar`) post-passes
-  `get_diff_data`/`get_working_tree_diff`/`get_staged_diff`, coalescing an add+delete pair
-  into one `old → new` entry. `detect_renames` (default on, git `-M`) and
-  `detect_copies` (default off, git `-C`; a copy source is **not** required to
-  be modified — `is_rename_source` takes a deleted or typechanged delta outright, a
-  modified one under `-C`, an unmodified one only under `--find-copies-harder`, and
-  rejects the rest: added, untracked, ignored, unreadable, conflicted, and anything
-  whose old mode is not a blob) are **toolbar checkboxes, persisted, with no config
-  key** — see `ToolbarDiffSettings`. They used to be `[diff]` keys the checkbox
-  overrode for a session and a reload re-asserted, which is one state too many:
-  the reader ticks a box, a save to an unrelated key unticks it, and nothing says
-  why. Sidebar rendering goes through `rename_brace` git-style braces
-  (`ui/{foo ⇒ baz}/Bar.java`); in `Grouped` layout the file groups under the directory
-  common to old and new (the brace prefix). **Limitations**: working-tree detection
-  never pairs a deleted file with an UNTRACKED one (a `mv` not yet `git add`ed reads as a
-  delete plus a new file, as `git status` shows it — libgit2 only does so under
-  `GIT_DIFF_FIND_FOR_UNTRACKED`, which is not set), an untracked file never forms the
-  old side, and a
-  rename whose old path falls outside an active pathspec is undetectable
-  (`apply_pathspec` filters before `detect_similar`). The `--follow` tracer
-  (`rename_source`) walks parent trees directly and is unaffected by both.
-- **Graph rendering**: lane columns are **saturated into the width the layout
-  reserved** (`graph_cols` = `graph_max_cols.min(max_graph_cols)`, cap 20), in
-  `GitkApp::graph_col_x` — the single source of every x in `draw_graph_cell`, so a
-  new coordinate cannot escape it. The cap bounds the reserved width and NOT the
-  lanes a row has: an integration repo keeping dozens of topic branches open at once
-  (git.git does) puts nodes in column 21+, so clipping alone — which is what this
-  was at first — erased the dot and every line touching it, leaving a completely
-  blank cell for a commit that is on the graph. Saturating collapses the overflowing
-  lanes onto the last column, reading as a gutter of "more lanes than fit", and
-  always keeps the node visible. Only the x mapping saturates; every topology
-  decision still compares the true columns. The right-edge clip stays as a second
-  line, so no stroke width or dot radius bleeds over the commit text.
-  `a_lane_past_the_reserved_width_is_drawn_at_its_edge_not_off_it` pins both halves.
-  Each edge
-  `(from, to, color)` = one line segment. Lines touching node split around dot. No incoming line for first commits (no parent above)
-- **Text**: summary clipped via `with_clip_rect`. Authors colored by hash. Refs colored by name hash (12-color extended palette)
-- **Clipboard**: SHA copied to both clipboard + primary selection on click
+- **Each file's line range (`ShownDiff::line_starts`) is derived by the same lay-out as
+  the rows**: a layout-only reload reaches `ShownDiff::relay` and nothing else.
+
+**Where the reader is lives in `src/pane_position.rs`** (`PanePosition`): the pending
+target, the anchor, each commit's remembered position, the sidebar's restore, offset and
+followed file, the published `DiffViewport`, and the wrap and side indices — the only
+place a `RowMap` is built. Told `select`, `stash`, `content_replaced`, `installed`,
+`kept`, `relaid`, `jump`, `page_file`/`page_screen`; asked `frame` (resync both indices,
+where to scroll) and `sidebar` (restore, current file, follow). Rows and files come in as
+arguments, never kept; each rule below has a test in its suite.
+
+- **Both panes remember their position per commit** (`stash` as the diff is replaced,
+  restore queued by `select` on a switch; an unvisited commit opens at the top). **A diff
+  that never reached the render is stashed where it was about to open** (`landing`, the
+  pending target at install, cleared by the first frame that draws it).
+- **A same-oid rebuild anchors instead of restoring**, since every toolbar setting
+  reshapes the content under a fixed offset. `select` captures a `DiffAnchor` (path,
+  side, git line number, rows below the top) and `installed` resolves it through five
+  rungs: the line, the next surviving line, its file's header, the nearest surviving
+  file's header, the top.
+  - **Rung 4 takes the last entry whose PATH precedes the anchor's and steps one past its
+    POSITION**: `files` is not sorted (the sweep moves driven entries to the end), and a
+    `partition_point` walked into the swept entry on every toggle.
+  - **The bearing is taken mid-viewport** (`diff_visible_rows / 2`), where attention is
+    and a header is unlikely to sit; `delta` is still measured from the top, which is
+    what the restore rebuilds. A `visible_rows` of 0 collapses onto the top. A header
+    parked at the top still moves on a context change and cannot not: pinning it is
+    deliberately not built.
+  - `PanePosition::select` is told in `load_selected_diff`, the choke point every rebuild
+    passes, and must stay ABOVE the synchronous cache-hit install. `ScrollPlan::of` is
+    the one switch-vs-rebuild decision. Every `select` and `kept` drops the anchor and
+    pending targets, and `installed` drops an anchor tagged with another oid. A resolve
+    writes the target only when it resolved, and rewrites that oid's remembered line.
+- **The sidebar keeps its pixel offset** and can drift under `ignore_ws` — not built.
+- **The sidebar follows the diff** (`follow_tracked_file`, through `sidebar`), firing on
+  the tracked file CHANGING, so scrolling the sidebar alone does nothing. The scroll is
+  MINIMAL (`Align::None`) over the row expanded by `FILE_LIST_FOLLOW_MARGIN_ROWS`, so the
+  list settles instead of creeping at every boundary, and a click on a visible row is a
+  no-op; the margin is capped at half the viewport. **A suppressed frame (a load in
+  flight, a restore) still advances the tracked file**, or the next frame undoes the
+  restore — and **advances it off the pending target** where there is one (the live
+  viewport names line 0 on the restore frame), off the live top line only while a load
+  is in flight. Where the row IS comes from `SidebarFrame::current_rect`, filled by
+  `draw_file_row` (the list is not virtualized nor uniform).
+- **What makes the anchor possible** is `LineRef::old_lineno`/`new_lineno`, recorded in
+  `append_diff_body` from git2's **origin char**, not `LineKind` — EOF markers carry a
+  line number and are folded into `Context` by then.
+
+#### Reading one side
+
+The toolbar's "Side" (`Both` until changed — `src/diff/side.rs`; also **Alt+B / Alt+O /
+Alt+N**): `Old` hides the `+` lines, leaving the pre-image within the hunks; `New` hides
+the `-` lines. Headers stay in both. A toolbar control with no config key (see **Diff
+toolbar**).
+
+- **Render-only, as a CORRECTNESS property**: everything above the renderer —
+  `hunk_at_line`, `file_line_starts`, the highlight and word-diff windows, every write in
+  `apply.rs` — addresses the diff by LINE, so confined to the row map the filter reaches
+  none of them. `a_filtered_pane_lays_out_fewer_rows_and_still_reports_lines` pins the
+  menu target.
+- **Three coordinate systems**: a **line**, a **wrap row** (`WrapIndex`), a **view row**
+  (wrap rows less hidden lines' rows). `diff::RowMap` is the ONE place they compose and
+  the pane addresses rows through nothing else — `DiffView`, `DiffScrollTo::line`/`row`,
+  and `PanePosition::row_map` for callers outside the render. It carries the line count,
+  so `DiffView` does not.
+- **The index is sparse**, one entry per maximal run of hidden lines (per change block),
+  each with its line range, collapse row and running total — both directions one binary
+  search. One O(lines) pass over `kind`, consulting the wrap index once per run boundary.
+  **Runs are strictly increasing in view row** (asserted). A hidden line maps to its
+  run's collapse point. `lines_of_rows` stays contiguous, spanning hidden lines.
+- **The span must not become a read-ahead magnitude**: `DiffViewport::store` clamps
+  `lines` to `rows` — a hidden run is unbounded, and `ensure_visible_word_emphasis`
+  multiplies `lines` by 3.
+- `resync_side_index` mirrors `resync_wrap_index`: four transitions, and **dropping an
+  index is a move as much as building one**, reported once via `take()`. Invalidation is
+  ONE channel — `SideIndex::covers` compares `WrapIndex::key` (`WrapKey`: line count,
+  columns, gutter), so a re-wrap fails it without the caller threading a report down. A
+  re-wrap under the same diff and mode re-measures in place (`SideIndex::rewrap`, ~4% of
+  a resize frame against ~50% for a rebuild), pinned by
+  `rewrap_agrees_with_a_full_build_at_the_new_width`. `PanePosition::frame` combines the
+  two resyncs with a bitwise `|` (both must RUN) into a `DiffScrollTo::Line(top_line)`.
+  Dropped where the wrap index is (`content_replaced`, `relaid`).
+- **Past `MAX_HIDDEN_RUNS` the index goes inactive** (the `Both` rendering), and **not
+  silently**: the toolbar reads `SideIndex::active()` and says
+  `(too many change blocks)`.
+- **The key is `Alt`+letter and has to be**: a printable key focuses the search, and
+  `Event::Text` carries no modifiers, so the focus test refuses `i.modifiers.alt`.
+- Untouched: `diff_row_job` (the marker and tint say which side), `LineNoGutter::measure`
+  (all lines, so the width holds across modes), emphasis and spans, and `wrapping`.
+
+#### Soft wrapping
+
+The toolbar's "Soft wrap" (`src/diff/wrap.rs`): a long line folds to the pane's width. A
+toolbar checkbox with no config key (see **Diff toolbar**), render-only — not a
+`DiffSettings` field and in neither cache key.
+
+- **The pane slices lines itself and never asks egui to wrap.** egui lays a whole
+  `LayoutJob` out before culling, so an 8.3M-character line would be ~40,000 galley rows
+  on one frame — the cost `MAX_ROW_RENDER_CHARS` bounds for an unwrapped row, which
+  still applies to whatever a slice leaves (see **Common Pitfalls**). One visual row is one job of at most `cols` characters, so layout,
+  tessellation and memory follow the viewport. Every row stays `row_h` tall, so **the
+  pane stays on `show_rows`** — a predicted height is wrong silently (a short guess
+  overlaps the next row). Lines break mid-word; columns stay aligned.
+- **Widths are COLUMNS, and BYTES stand in for them**: a UTF-8 character's byte length is
+  never less than its monospace columns, so byte wrapping can only break early, never
+  overflow. The index needs one `len()` a line; a slice boundary is arithmetic plus at
+  most three bytes back.
+- **TAB is the exception, the unsafe way**: one byte, `TAB_COLS` (4) columns (epaint's
+  `tab_size × space_width`; gitkay sets no tweak). A line holding a tab is measured and
+  sliced by a walk (`column_rows`) — **once**, its row starts kept (`MAX_ROW_STARTS`) for
+  `slice` to index, since re-walking per row is quadratic in the scroll depth.
+- **Nothing about tabs is found by reading the text** (the index is built on the install
+  frame): each row's tab count is taken where it is WRITTEN (`Row::tabs`) and read as
+  `DiffLines::tab_count`. A line whose worst case fits (`len() + 3×tabs ≤ width`) takes
+  one row with no walk. Per `WRAP_BLOCK` the summary holds the widest drawable row, and
+  a block no wider than `min_body` (the narrowest body over every `LineKind`,
+  `min_body_is_the_narrowest_body`) is counted whole — the fit test applied to a block,
+  not a second way out. 220ms → 7.6ms on the 76.5M-row diff, so a resize simply
+  rebuilds. `block_skip_agrees_with_the_per_line_measure` pins it. The count is of the
+  STORED text, so it can only over-count, which sends a fitting line to the walk.
+- **The index is sparse** — only wrapping lines are stored — and past
+  `MAX_WRAPPED_LINES` it goes **inactive** (the unwrapped rendering, logged; the
+  horizontal scroll returns).
+- **A tick builds and an untick drops, and both report a move**: the offset is in visual
+  rows, so after an untick it names another line. The drop reports once
+  (`Option::take`). Measured lazily in the render ("off" and "not measured" are one
+  `None`) and dropped at `PanePosition::content_replaced`, `relaid` (a permutation keeps
+  the line count), and `covers` (width, gutter, checkbox). `resync_wrap_index` reports
+  the move and `frame` pins the reader's line; it is a free function over
+  `Option<WrapIndex>` so its four transitions are testable.
+- **Lines vs rows is the risk of the feature.** `DiffViewport` publishes both
+  (`top_line`/`top_row`, `rows`/`lines`) and `store` takes the whole `VisibleDiff`
+  (`top_line` is `lines.start` by construction). Everything indexing the diff wants
+  LINES; only the Space half-screen step wants rows. `DiffScrollTo::Line` for every
+  request naming content (resolved against the current index, so it survives a
+  re-wrap), `Row` only for Space, where a sub-line position cannot round to a line.
+
+#### Rename/copy detection
+
+`detect_similar` (`git2::Diff::find_similar`) post-passes every builder, coalescing an
+add+delete pair into one `old → new` entry. `detect_renames` (default on, `-M`) and
+`detect_copies` (default off, `-C`) are toolbar checkboxes with no config key (see
+**Diff toolbar**). A copy source is not required to be modified: `is_rename_source`
+takes a deleted or typechanged delta outright, a modified one under `-C`, an unmodified
+one only under `--find-copies-harder`, and rejects added, untracked, ignored,
+unreadable, conflicted and non-blob deltas. The sidebar draws `rename_brace`
+(`ui/{foo ⇒ baz}/Bar.java`); `Grouped` files it under the common directory.
+**Limitations**: the worktree never pairs a deletion with an UNTRACKED file (libgit2
+only does under `GIT_DIFF_FIND_FOR_UNTRACKED`, not set), and a rename whose old path is
+outside the pathspec is undetectable (`apply_pathspec` filters first). The `--follow`
+tracer (`rename_source`) walks trees directly and is unaffected.
+
+#### Graph rendering
+
+- **Lane columns saturate into the reserved width** (`graph_cols` =
+  `graph_max_cols.min(max_graph_cols)`, cap 20) in `GitkApp::graph_col_x`, the single
+  source of every x in `draw_graph_cell`. The cap bounds the width, not the lanes (git.git
+  puts nodes past column 20), and clipping alone erased those nodes; saturating collapses
+  them onto the last column and keeps the node. Only the x mapping saturates. The
+  right-edge clip stays as a second line —
+  `a_lane_past_the_reserved_width_is_drawn_at_its_edge_not_off_it`.
+- Each edge `(from, to, color)` is one segment; lines touching a node split around the
+  dot; a first commit has no incoming line.
+- The summary is clipped via `with_clip_rect`; authors and refs are coloured by name hash
+  (12-colour palette). Clicking a SHA copies it to the clipboard and the primary
+  selection.
 
 ### Textconv (`src/textconv.rs`, `src/diff/convert.rs`)
 A repo setting `*.zip diff=archive` + `[diff "archive"] textconv = bsdtar -xOf` gets a
