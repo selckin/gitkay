@@ -399,6 +399,13 @@ pub struct PanePosition {
     /// at the top). Saved by `stash` when a displayed diff is replaced; queued for
     /// restore by `select`.
     memory: HashMap<git2::Oid, ScrollMemory>,
+    /// Where the content on screen was about to open when it was installed — its
+    /// pending target as a line — until a frame draws it. `stash` prefers it to the
+    /// viewport, which `content_replaced` reset to the top and only a drawn frame
+    /// corrects: a diff replaced before the render ever reached it (installed by a
+    /// drain, then replaced by a cache hit the same frame's input selected) is otherwise
+    /// remembered at a top it never showed, losing the position it was restored to.
+    landing: Option<usize>,
     /// One-shot file-list restore target — the sidebar's `target`: set on selection,
     /// handed to the sidebar once no diff load is in flight (mid-load the sidebar still
     /// shows the outgoing diff).
@@ -443,6 +450,7 @@ impl PanePosition {
         Self {
             target: None,
             anchor: None,
+            landing: None,
             memory: HashMap::new(),
             sidebar_restore: None,
             sidebar_offset: 0.0,
@@ -579,7 +587,7 @@ impl PanePosition {
             ScrollMemory {
                 // A LINE, which is what makes the memory survive a width change: a
                 // visual row means nothing once the pane has been re-wrapped.
-                diff_row: self.viewport.top_line(),
+                diff_row: self.landing.unwrap_or_else(|| self.viewport.top_line()),
                 file_list_y: self.sidebar_offset,
             },
         );
@@ -594,6 +602,7 @@ impl PanePosition {
     pub fn content_replaced(&mut self) {
         self.wrap = None;
         self.sides = None;
+        self.landing = None;
         self.viewport.reset_top();
     }
 
@@ -615,6 +624,10 @@ impl PanePosition {
                 mem.diff_row = row;
             }
         }
+        // Where this content opens, until a frame draws it (see `landing`). The indices
+        // were dropped with the outgoing content, so the map is the identity here and a
+        // `Row` target — none is queued by anything but Space — reads as its line.
+        self.landing = self.target.map(|t| t.line(self.row_map(lines.len())));
     }
 
     /// The install kept the identical diff already on screen: the anchor was measured
@@ -704,6 +717,9 @@ impl PanePosition {
         // `moved` is the two reports together — a bitwise `|`, since both resyncs must
         // RUN, the second having to rebuild on a re-wrap the first has already
         // reported.
+        // The content on screen is drawn this frame, so the viewport is the truth from
+        // here on — whether or not a target fires.
+        self.landing = None;
         let moved = rewrapped | resync_side_index(&mut self.sides, side, lines, self.wrap.as_ref());
         diff_scroll_target(&mut self.target, loading, moved, self.viewport.top_line())
     }
@@ -850,6 +866,53 @@ mod tests {
         // One-shot, both of them.
         assert_eq!(frame(&mut pos, &lines), None);
         assert_eq!(pos.sidebar(false, &starts, lines.len()).restore, None);
+    }
+
+    /// A diff replaced before it was ever drawn is remembered where it was about to
+    /// open, not at the top the install reset the viewport to.
+    ///
+    /// The shape: B is installed with its restore pending, and in the same frame — the
+    /// drains run before the input does — an arrow key selects C, which is a cache hit
+    /// and installs at once. B never reached the render, so the viewport still says
+    /// line 0, and stashing that overwrote B's remembered line with the top.
+    #[test]
+    fn a_diff_replaced_before_it_was_drawn_keeps_its_remembered_position() {
+        let (lines, files, _) = diff(&["a.txt"], 60, 0);
+        let (b, c) = (oid(2), oid(3));
+        let mut pos = PanePosition::new();
+        // B was read down to line 40 earlier.
+        scrolled_to(&pos, 40);
+        pos.stash(b);
+
+        // B selected and installed, its restore pending…
+        pos.select(Some((b, ScrollPlan::Restore)), &lines, &files);
+        pos.stash(a());
+        pos.content_replaced();
+        pos.installed(b, &lines, &files);
+        // …and replaced by C in the same frame, before any render.
+        pos.select(Some((c, ScrollPlan::Restore)), &lines, &files);
+        pos.stash(b);
+        pos.content_replaced();
+        pos.installed(c, &lines, &files);
+        assert_eq!(
+            frame(&mut pos, &lines),
+            Some(DiffScrollTo::Line(0)),
+            "C is unvisited"
+        );
+
+        // Back to B: where it was left, not the top it never showed — and this time it
+        // is drawn there, after which the viewport is the truth again: scrolled on to
+        // 12, B is left at 12.
+        pos.select(Some((b, ScrollPlan::Restore)), &lines, &files);
+        pos.stash(c);
+        pos.content_replaced();
+        pos.installed(b, &lines, &files);
+        assert_eq!(frame(&mut pos, &lines), Some(DiffScrollTo::Line(40)));
+        scrolled_to(&pos, 12);
+        pos.select(Some((c, ScrollPlan::Restore)), &lines, &files);
+        pos.stash(b);
+        pos.select(Some((b, ScrollPlan::Restore)), &lines, &files);
+        assert_eq!(frame(&mut pos, &lines), Some(DiffScrollTo::Line(12)));
     }
 
     /// A same-row rebuild keeps the reader on the line they were reading, though the

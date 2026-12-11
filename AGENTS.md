@@ -1965,7 +1965,12 @@ sorted drivers keep the same rows with the same rewritten parents.
   in as arguments, never kept. Its suite drives those sequences with no repository and
   no egui; each rule below has a test there. Both panes remember their position per
   commit for the session (`stash` as the displayed diff is replaced, restore queued by
-  `select` on a commit switch — an unvisited commit opens at the top). A **same-oid
+  `select` on a commit switch — an unvisited commit opens at the top). **A diff that
+  never reached the render is stashed where it was about to open** (`landing`, the
+  pending target at install, cleared by the first frame that draws it): installed by a
+  drain and replaced by a cache hit the same frame's input selected, it was remembered
+  at the top `content_replaced` had reset the viewport to, losing the position it had
+  just been restored to. A **same-oid
   rebuild anchors instead of restoring**: every toolbar setting reshapes the content
   under a fixed row offset (context width inserts lines above every hunk,
   an option that hides changes merges hunks and can leave a file with no patch body,
