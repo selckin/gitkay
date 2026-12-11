@@ -452,20 +452,24 @@ own module beside it, so what remains in `main.rs` is the UI and the wiring.
 **The diff pane's state** — pure; the app carries out what they answer.
 
 - **`src/diff_pane.rs`** — `DiffPane`, the one owner of the next two and of
-  `PaneColour`, held privately: the app has no other way to reach them, so it is their
-  only caller. They were always driven together and only the app joined them. Now every
-  event that crosses them is one method here, and each reads the pane's OWN rows as
-  they stand when it is told. That covers `replace` (`content_replaced`, then
-  `ShownDiff::replace`, then `content_changed`), `relay`, `take_for_stash` (`stash`,
-  then `take`), `select`, `installed`, `frame`, `sidebar`, `top_line`, `row_map`,
-  `pending_line`, `page_file`/`page_screen`, `begin_colour` and `span_changed` (the new
-  palette, and the spans blanked). So no caller can hand a position or colour event the
+  `PaneColour`, held privately and lending no `&mut` to any of them: the app has no
+  other way to reach them, so it is their only caller. They were always driven
+  together and only the app joined them. Now every event that crosses them is one
+  method here, and each reads the pane's OWN rows as they stand when it is told. That
+  covers `replace` (`content_replaced`, then `ShownDiff::replace`, then
+  `content_changed`), `relay`, `take_for_stash` (`stash`, then `take`), `select`,
+  `installed`, `frame`, `sidebar`, `top_line`, `row_map`, `pending_line`,
+  `page_file`/`page_screen`, `begin_colour` and `span_changed` (the new palette, and the
+  spans blanked). So no caller can hand a position or colour event the
   wrong diff's rows. **What stays the caller's is WHEN**: `select` reads the OUTGOING
   rows, so it is told before the install replaces them; `installed` reads the INCOMING
   rows, so it is told after `replace` (see **Bottom panel**). A single-module event
-  (spans landing, a pass's end, the band, a jump, a kept install) goes through
-  `shown_mut`/`position_mut`/`colour_mut`, and anything that reads another module's state
-  must be a joined method instead.
+  (spans landing, a pass's end, the band, a jump, a kept install) is forwarded one
+  method each (`set_spans`, `pass_ended`, `band`, `jump`, `kept`, `colour_installed`, …),
+  and anything that reads another module's state must be a joined method instead. The
+  read-only `shown`/`position`/`colour` lend `&` alone; what moves through them moves
+  by design — the viewport and priority window the render publishes into, and the
+  colour generation's `Epoch`, which the highlight job clones and only compares.
 - **`src/shown_diff.rs`** — `ShownDiff`, the shown diff: the `DiffData` on screen, held
   WHOLE so no field can be lost at the display boundary, plus its word-diff emphasis and
   the file list laid out from it (sidebar rows, each file's line range, its test flag, a
@@ -1396,9 +1400,9 @@ The diff view (left) and the file-list sidebar (right).
   `Arc::make_mut` stays only on `files`, after every refusal, so an identity re-lay
   clones nothing. Emphasis is dropped (one viewport, refilled next frame).
 - **A re-lay that moves rows invalidates the highlight generation, at the
-  permutation** — results are named by row index. Only the layout-only config reload
-  needs it (`set_diff_content` invalidates anyway), which is the path a caller-side rule
-  would forget.
+  permutation** — results are named by row index. That invalidation is
+  `DiffPane::relay`'s own, as the replace side's is `DiffPane::replace`'s; only the
+  layout-only config reload reaches the relay.
 - **Not part of the diff build**: `[diff] file_list` stays out of `DiffSettings` and both
   cache keys, because `order_files` is **idempotent** — over an already-laid-out diff it
   returns before touching anything, so a cache hit or store load pays an O(files) scan

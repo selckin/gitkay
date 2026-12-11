@@ -3175,9 +3175,9 @@ impl GitkApp {
         let top = viewport.top_line();
         let pending = self.diff_pane.pending_line();
         let around = |center: usize| center.saturating_sub(visible)..center + 2 * visible;
-        self.diff_pane.shown_mut().fill_emphasis(around(top));
+        self.diff_pane.fill_emphasis(around(top));
         if let Some(line) = pending {
-            self.diff_pane.shown_mut().fill_emphasis(around(line));
+            self.diff_pane.fill_emphasis(around(line));
         }
     }
 
@@ -3326,7 +3326,7 @@ impl GitkApp {
             .pane
             .install(key, &mut data, &basis, |k| cache.contains(k));
         self.show_installed(installed, data);
-        self.diff_pane.colour_mut().installed();
+        self.diff_pane.colour_installed();
         self.egui_ctx.request_repaint();
     }
 
@@ -3352,7 +3352,7 @@ impl GitkApp {
                 // faithful), and the column must sum what the sidebar shows.
                 self.stats
                     .diff_held(&key, self.diff_pane.shown().data(), Held::Shown);
-                self.diff_pane.position_mut().kept();
+                self.diff_pane.kept();
                 reaper::dispose(data);
                 return;
             }
@@ -3814,10 +3814,10 @@ impl GitkApp {
             log::warn!("highlight thread spawn failed; highlighting on the UI thread");
             // Done, synchronously — nothing will report for this pass, so say so here or
             // the band waits on a worker that was never created.
-            self.diff_pane.colour_mut().ran_inline();
+            self.diff_pane.ran_inline();
             // Bounded to a frame loop's budget, from the file in view; what it does not
             // reach is left pending for a later pass — see `highlight_on_frame_loop`.
-            let (lines, spans, files) = self.diff_pane.shown_mut().colour_parts();
+            let (lines, spans, files) = self.diff_pane.colour_parts();
             let pass = highlight_on_frame_loop(lines, spans, files, &hl, first_file);
             log::debug!(
                 "highlight: UI-thread pass from file {first_file}: {} lines, {:?}",
@@ -5522,7 +5522,7 @@ impl GitkApp {
                     if let Some(li) = scroll_to
                         && self.pane.wait().is_none()
                     {
-                        self.diff_pane.position_mut().jump(li);
+                        self.diff_pane.jump(li);
                     }
                     if let Some(req) = pending_apply {
                         self.request_apply(req);
@@ -5534,7 +5534,6 @@ impl GitkApp {
                 // Live offset — what stash_current_diff remembers
                 // for this commit when its diff is replaced.
                 self.diff_pane
-                    .position_mut()
                     .sidebar_offset(file_scroll_out.state.clamped_offset().y);
             });
         persist_on_resize_drag(
@@ -6018,7 +6017,7 @@ impl GitkApp {
                         // `set` drops a row past the end, which is what `get_mut` did
                         // here before: a batch is computed against a snapshot and can
                         // outlive it.
-                        self.diff_pane.shown_mut().set_spans(i, spans);
+                        self.diff_pane.set_spans(i, spans);
                     }
                 }
                 // The pass that was colouring the displayed diff has ended, however it
@@ -6026,7 +6025,7 @@ impl GitkApp {
                 // `Settled` is dropped by the same generation check that drops its
                 // batches — the pass that superseded it is the one still running.
                 HighlightMsg::Settled { generation } => {
-                    self.diff_pane.colour_mut().pass_ended(generation);
+                    self.diff_pane.pass_ended(generation);
                 }
                 HighlightMsg::Batch { .. } => {}
             }
@@ -6079,7 +6078,7 @@ impl GitkApp {
         // off the last dispatch — never competing with the pane's own colour pass. See
         // `PaneColour::band`.
         let awaiting = self.awaiting_first_diff();
-        if let Some(band) = self.diff_pane.colour_mut().band(
+        if let Some(band) = self.diff_pane.band(
             &self.commit_view_range,
             awaiting,
             self.commit_list.selected().is_some(),
@@ -6249,7 +6248,7 @@ impl Drop for GitkApp {
         let cached = self.diff_cache.weight();
         // The rows and — the bigger half of a coloured diff, a `Vec` per code line —
         // their spans (`ShownDiff::abandon`).
-        self.diff_pane.shown_mut().abandon();
+        self.diff_pane.abandon();
         // `replace` rather than `take`: the cache has no `Default`, and a throwaway
         // with a zero budget allocates nothing.
         std::mem::forget(std::mem::replace(&mut self.diff_cache, DiffCache::new(0)));
@@ -9242,7 +9241,6 @@ mod tests {
         let app = &mut h.app;
         app.highlight_service = None;
         app.diff_pane
-            .colour_mut()
             .set_highlighter(Arc::new(highlight::test_highlighter()));
         let data = built_diff(&repo, app, tip);
         app.set_diff_content(data);

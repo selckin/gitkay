@@ -1,6 +1,6 @@
 //! The **diff pane**'s state, joined: the shown diff (`ShownDiff`), the reading
-//! position over it (`PanePosition`) and its colour pass (`PaneColour`) — the three
-//! held privately, and reached only through here.
+//! position over it (`PanePosition`) and its colour pass (`PaneColour`). The app holds
+//! the three only inside `DiffPane`, and `DiffPane` lends no `&mut` to any of them.
 //!
 //! The three were always driven together, and only `GitkApp` joined them: a content
 //! change was a three-call fan-out written at two sites, a stash a pair, and about ten
@@ -16,17 +16,19 @@
 //! freed here — `ShownDiff` hands everything it replaces to `reaper::dispose`, and
 //! `take_for_stash` hands the outgoing diff back to the app, whose cache it goes to.
 //!
-//! A single-module event — one that reads no other module's state — is reached
-//! through `shown_mut`/`position_mut`/`colour_mut`. Anything that crosses modules is a
-//! method here.
+//! Every event is a method here: one that crosses modules is joined, and a
+//! single-module event (spans landing, a pass's end, the band, a jump, a kept install)
+//! is forwarded one by one. The read-only accessors hand out `&` alone; the only
+//! things that move through them are the ones built to — the viewport and priority
+//! window the render publishes into, and the colour generation's `Epoch`.
 
 use std::ops::Range;
 
 use crate::SpanSettings;
 use crate::config::FileListLayout;
-use crate::diff::{DiffData, DiffSide, LineNoGutter, RowMap};
-use crate::highlight::DiffPalette;
-use crate::pane_colour::{Begin, PaneColour};
+use crate::diff::{DiffData, DiffLines, DiffSide, FileEntry, LineNoGutter, RowMap, RowSpans};
+use crate::highlight::{DiffPalette, Span};
+use crate::pane_colour::{Band, Begin, PaneColour};
 use crate::pane_loader::ScrollPlan;
 use crate::pane_position::{DiffScrollTo, PanePosition, SidebarPosition};
 use crate::shown_diff::ShownDiff;
@@ -55,37 +57,96 @@ impl DiffPane {
         }
     }
 
-    /// The shown diff — what the render and the drains read.
+    /// The shown diff — what the render and the drains read. Nothing behind it
+    /// mutates through `&self`.
     pub const fn shown(&self) -> &ShownDiff {
         &self.shown
     }
 
-    /// The reading position — the viewport, the anchor, the side index.
+    /// The reading position — the anchor, the side index, and the viewport, whose
+    /// atomics the render publishes into (`DiffViewport::store`) by design.
     pub const fn position(&self) -> &PanePosition {
         &self.position
     }
 
-    /// The colour state — the generation, the palette, the priority window.
+    /// The colour state — the palette, the job highlighter, and two values that move
+    /// through `&self` by design: the generation (an `Epoch` the highlight job clones
+    /// and only compares) and the priority window the render publishes into.
     pub const fn colour(&self) -> &PaneColour {
         &self.colour
     }
 
-    /// For an event on the shown diff alone (spans landing, emphasis, the exit-time
-    /// abandon). Replacing, taking or re-laying it goes through the joined methods.
-    pub const fn shown_mut(&mut self) -> &mut ShownDiff {
-        &mut self.shown
+    // ── Single-module events, forwarded one by one: no `&mut` to any of the three
+    // leaves this type, so no joined event can be bypassed.
+
+    /// Fill word-diff emphasis for the rows in `window` (`ShownDiff::fill_emphasis`).
+    pub fn fill_emphasis(&mut self, window: Range<usize>) {
+        self.shown.fill_emphasis(window);
     }
 
-    /// For an event on the position alone (a sidebar jump or offset, a kept install).
-    /// Anything that reads the rows goes through the joined methods.
-    pub const fn position_mut(&mut self) -> &mut PanePosition {
-        &mut self.position
+    /// What a colour pass run on the frame loop reads and writes (`ShownDiff::colour_parts`).
+    pub fn colour_parts(&mut self) -> (&DiffLines, &mut RowSpans, &[FileEntry]) {
+        self.shown.colour_parts()
     }
 
-    /// For an event on the colour state alone (an install, a pass's end, the band).
-    pub const fn colour_mut(&mut self) -> &mut PaneColour {
-        &mut self.colour
+    /// Record one row's syntax spans from a highlight batch (`ShownDiff::set_spans`).
+    pub fn set_spans(&mut self, row: usize, spans: Vec<Span>) {
+        self.shown.set_spans(row, spans);
     }
+
+    /// Abandon the shown diff without freeing it, at exit (`ShownDiff::abandon`).
+    pub fn abandon(&mut self) {
+        self.shown.abandon();
+    }
+
+    /// The install kept the identical diff on screen: drop the anchor (`PanePosition::kept`).
+    pub fn kept(&mut self) {
+        self.position.kept();
+    }
+
+    /// Scroll the pane to `line`, a file clicked in the sidebar (`PanePosition::jump`).
+    pub const fn jump(&mut self, line: usize) {
+        self.position.jump(line);
+    }
+
+    /// Record the sidebar's live offset after this frame's scroll (`PanePosition::sidebar_offset`).
+    pub const fn sidebar_offset(&mut self, y: f32) {
+        self.position.sidebar_offset(y);
+    }
+
+    /// A diff was installed, kept or replaced: unsettled until `begin_colour` looks
+    /// (`PaneColour::installed`).
+    pub const fn colour_installed(&mut self) {
+        self.colour.installed();
+    }
+
+    /// The pass `begin_colour` handed out ran on the frame loop (`PaneColour::ran_inline`).
+    pub fn ran_inline(&mut self) {
+        self.colour.ran_inline();
+    }
+
+    /// A colour pass of `generation` ended, however it ended (`PaneColour::pass_ended`).
+    pub fn pass_ended(&mut self, generation: u64) {
+        self.colour.pass_ended(generation);
+    }
+
+    /// May the prefetch band be warmed now? (`PaneColour::band`).
+    pub fn band(
+        &mut self,
+        view: &Range<usize>,
+        awaiting_first_diff: bool,
+        has_selection: bool,
+    ) -> Option<Band> {
+        self.colour.band(view, awaiting_first_diff, has_selection)
+    }
+
+    /// Install a highlighter as the prewarm would (`PaneColour::set_highlighter`).
+    #[cfg(test)]
+    pub fn set_highlighter(&mut self, hl: std::sync::Arc<crate::highlight::Highlighter>) {
+        self.colour.set_highlighter(hl);
+    }
+
+    // ── Joined events.
 
     /// Show `data`, laid out per `layout`: the row map's two indices go and the
     /// viewport is back at the top (`PanePosition::content_replaced`), the diff is
@@ -274,10 +335,9 @@ mod tests {
     }
 
     /// A replace puts the pane back at the top, supersedes every pass in flight, and
-    /// asks for a new one — so the install that follows leaves the pane unsettled
-    /// until `begin_colour` has looked.
+    /// asks for a new one.
     #[test]
-    fn replace_resets_the_position_and_unsettles_the_colour() {
+    fn replace_resets_the_position_and_asks_for_a_new_pass() {
         let mut pane = pane();
         pane.replace(data(&["a.txt"], 60, 0), FileListLayout::Full);
         let spans = SpanSettings {
@@ -298,7 +358,9 @@ mod tests {
         assert_eq!(pane.top_line(false), 0);
         assert!(pane.colour().needs(), "the new content wants a pass");
         assert_ne!(pane.colour().generation().current(), generation);
-        pane.colour_mut().installed();
+        // What `GitkApp::install` does next: the pass asked for leaves the pane
+        // unsettled until `begin_colour` has looked.
+        pane.colour_installed();
         assert!(!pane.colour().settled());
     }
 
