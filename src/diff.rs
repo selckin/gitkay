@@ -1898,7 +1898,8 @@ pub enum LineStats {
     /// `run_stats_job`'s driven-virtual arm is the one producer: the counts it could
     /// give are libgit2's raw ones (`+0 -0` on a binary change whose pane shows the
     /// converted patch). The row's real counts arrive only when the pane installs its
-    /// own diff (`StatsLedger::pane_installed`), and a `Withheld` never overwrites them.
+    /// own diff (`StatsLedger::diff_held`, `Held::Shown`), and a `Withheld` never
+    /// overwrites them.
     Withheld,
     /// `(additions, deletions)`.
     Counted(usize, usize),

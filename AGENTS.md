@@ -1122,8 +1122,8 @@ real commit's diff is immutable.
 - **Two-phase dispatch** (`StatsLedger::dispatch`): visible rows first, then
   `warm_band` (the diff prefetch's band) once those are all known.
 - **Stats come off a built diff wherever one exists** (`diff::stats_from_data`):
-  `cache_diff` on every real commit it caches, and `run_stats_job` off a persistent-store
-  hit — consulted BEFORE the cost probe, which runs a whole `scoped_diff` (10.2s on a
+  `cache_diff` on every real commit it caches, `show_installed` on every real commit it
+  installs (`Held::Shown`), and `run_stats_job` off a persistent-store hit — consulted BEFORE the cost probe, which runs a whole `scoped_diff` (10.2s on a
   1317-delta commit with rename detection). A warm sends them itself as soon as its diff
   exists, **before it colours** (a speculative pass can take tens of seconds, and a
   blob-heavy row deferred its stats job on that promise). Summing `FileEntry` equals
@@ -1138,14 +1138,16 @@ real commit's diff is immutable.
   guarded by `Coordinator::band_settings`: a mismatched row is dropped, not requeued (and
   not recorded in `measured`, which `note_settings` just cleared).
 - **A diff the app holds is ONE event, `StatsLedger::diff_held(key, data, Held)`** —
-  `Held::Shown` from each arm of `show_installed` with the copy that ends up SHOWN (the
-  `Kept` arm the identical-keyed arrival, where a second hold changes nothing; the
-  `Replaces` arm the LRU's copy where it had one, told after the outgoing stash so a
+  `Held::Shown` from each arm of `show_installed` with the copy kept on screen (the
+  `Kept` arm the copy already there, `ShownDiff::data`, never the arrival — a key does
+  not record a build's outcome, so the two can differ; a second hold changes nothing.
+  The `Replaces` arm the LRU's copy where it had one, told after the outgoing stash so a
   same-commit `Incomplete` outgoing cannot overwrite it), `Held::Cached` from
   `cache_diff` (the outgoing diff of a stash, a warm landing) BEFORE its refusal of an
   `Incomplete` diff, which is counted deliberately because the column then sums the
-  fallback the sidebar beside it shows. The ledger reads `built_under` off the key and sums the
-  diff only when it keeps the sum (`a_diff_the_ledger_would_not_count_is_never_summed`).
+  fallback the sidebar beside it shows. The ledger reads `built_under` off the key and
+  sums the diff only when it keeps the sum
+  (`a_diff_the_ledger_would_not_count_is_never_summed`).
 - **A real commit's counts are harvested only when the diff's `stats_relevant` settings
   and drivers match the ledger's**, held either way, because `stash_current_diff`
   reaches `cache_diff` with the OUTGOING diff of a toggle. The ledger compares against

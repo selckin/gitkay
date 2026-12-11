@@ -280,8 +280,9 @@ impl StatsLedger {
     /// agrees with the sidebar either way. (`warm_row`'s two drop sites are a different
     /// mechanism — a channel, not this map — and deliberately send different values.)
     ///
-    /// Holding the same diff again changes nothing: the `Kept` install holds a fresh
-    /// copy under the very key already on screen.
+    /// `Shown` is always the copy kept on screen — on an identical-key install the one
+    /// already there, not the arrival — so the column sums what the sidebar shows.
+    /// Holding the same diff again changes nothing.
     pub fn diff_held(&mut self, key: &DiffCacheKey, data: &DiffData, held: Held) {
         let built_under = built_under(key);
         let counts = || diff::built_stats(data);

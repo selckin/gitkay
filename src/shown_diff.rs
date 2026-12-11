@@ -170,6 +170,12 @@ impl ShownDiff {
         moved
     }
 
+    /// The diff on screen, whole — for a reader that wants all of it at once, such as
+    /// the stats ledger told about the copy an identical-key install keeps.
+    pub const fn data(&self) -> &DiffData {
+        &self.data
+    }
+
     pub const fn lines(&self) -> &Arc<DiffLines> {
         &self.data.lines
     }

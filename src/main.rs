@@ -3346,7 +3346,7 @@ impl GitkApp {
     /// worker ran), the outgoing diff is stashed, and the new content swapped in; a
     /// pending same-oid anchor then resolves against it.
     fn show_installed(&mut self, installed: Installed, data: DiffData) {
-        // The ledger is told once per install, `Held::Shown`, with the copy that is on
+        // The ledger is told once per install, `Held::Shown`, with the copy kept on
         // screen once the install is done: it evicts a virtual row whose content moved
         // and counts that diff. A diff that arrives and goes straight on screen is never
         // `cache_diff`ed until it is replaced, so this is a real commit's harvest too.
@@ -3354,9 +3354,10 @@ impl GitkApp {
         // why an `Incomplete` diff is counted at all.
         let (key, outgoing, waited) = match installed {
             Installed::Kept { key } => {
-                // The arriving copy has the very key on screen, so it says what the
-                // shown one does; told before it is let go.
-                self.stats.diff_held(&key, &data, Held::Shown);
+                // The copy kept on screen, not the arriving one: a key does not record
+                // a build's outcome, so the two can differ (one `Incomplete`, the other
+                // faithful), and the column must sum what the sidebar shows.
+                self.stats.diff_held(&key, self.shown.data(), Held::Shown);
                 self.position.kept();
                 reaper::dispose(data);
                 return;

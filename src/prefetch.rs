@@ -915,8 +915,8 @@ struct Coordinator {
     /// and a row claimed after that would send pre-toggle counts under the current
     /// epoch — installed, `answered()`, and never re-asked, so the column disagrees
     /// with the pane beside it for the session. `cache_diff` refuses exactly that
-    /// through `StatsLedger::diff_built`; this is the same rule for the route that bypasses
-    /// it.
+    /// through `StatsLedger::diff_held`'s real-commit half; this is the same rule for the
+    /// route that bypasses it.
     ///
     /// Stamping the BAND is only sound while every queued target belongs to it, which
     /// `band_settings` is what keeps true — see `finish`'s `TooBig` arm, the one path
@@ -1639,7 +1639,7 @@ fn run_stats_job(ctx: &WorkerCtx, repo: &Repository, job: &StatsJob) -> Outcome 
     // **The store FIRST, ahead of the probe.** An entry there is this row's whole diff,
     // and its counts are exactly what `cache_diff` would harvest off the pane —
     // `entry_key` folds in the whole `DiffSettings` plus the driver fingerprint, so a
-    // hit is strictly stronger than `StatsLedger::diff_built`'s rule and the column cannot
+    // hit is strictly stronger than `StatsLedger::diff_held`'s rule and the column cannot
     // disagree with the pane. Always a miss for the virtual rows, whose sources
     // `entry_key` refuses.
     //
@@ -1692,8 +1692,9 @@ fn run_stats_job(ctx: &WorkerCtx, repo: &Repository, job: &StatsJob) -> Outcome 
         // and only a real commit's diff does. A prefetch never warms a virtual row (its
         // key is content-hashed only after the diff exists), the harvests off cached and
         // warmed diffs (`cache_diff`, `warm_row`) guard on `is_real_commit`, and the one
-        // that does take a virtual row's numbers — `StatsLedger::pane_installed`, off the diff the
-        // pane installs — runs only for a row somebody selected. Deferring one would
+        // that does take a virtual row's numbers — `StatsLedger::diff_held` with
+        // `Held::Shown`, off the diff the pane installs — runs only for a row somebody
+        // selected. Deferring one would
         // record its SENTINEL oid in the coordinator's `measured` map, which then filters
         // that row out of every future stats submission — so the uncommitted/staged/range
         // row would show a file count and a permanently blank `+`/`-`, and stay that way
@@ -1732,9 +1733,9 @@ fn run_stats_job(ctx: &WorkerCtx, repo: &Repository, job: &StatsJob) -> Outcome 
         // `Bin 13 -> 20 bytes` counts as `+0 -0` where the pane, built with the driver,
         // shows the converted patch's numbers. Only the pane corrects that, when the row
         // is selected and its installed diff hands the column the converted counts
-        // (`StatsLedger::pane_installed`) — a row nobody selects is never corrected. So the column
-        // shows the one number no conversion can change rather than a `+`/`-` pair that
-        // contradicts the sidebar beside it.
+        // (`StatsLedger::diff_held`, `Held::Shown`) — a row nobody selects is never
+        // corrected. So the column shows the one number no conversion can change rather
+        // than a `+`/`-` pair that contradicts the sidebar beside it.
         //
         // It is reported as `Withheld`, not as the `NotAsked` a `FilesOnly` job would
         // produce, and the difference is the whole reason `LineStats` has three states:
@@ -3291,7 +3292,7 @@ pub mod tests {
     /// epoch; stamped at claim time, the pre-toggle counts would then install under the
     /// current epoch, read as `answered()`, and never be re-asked — the column
     /// disagreeing with the pane for the session, which is exactly what
-    /// `StatsLedger::diff_built` refuses on `cache_diff`'s side.
+    /// `StatsLedger::diff_held` refuses on `cache_diff`'s side.
     #[test]
     fn a_warm_job_keeps_the_epoch_its_band_was_submitted_under() {
         // One pool worker, so the band's row stays queued while the toggle lands.

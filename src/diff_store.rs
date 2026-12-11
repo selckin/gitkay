@@ -2151,7 +2151,7 @@ pub mod tests {
     /// `load_stats` reads less of the entry than `load` does, and the whole point is
     /// that the commit-list column cannot tell — a hit that answered differently
     /// depending on which one asked would put the column permanently at odds with the
-    /// pane beside it, under a key `StatsLedger::diff_built` believes is stronger than its
+    /// pane beside it, under a key `StatsLedger::diff_held` believes is stronger than its
     /// own rule.
     ///
     /// Over a diff with several files and both kinds of change, so the sums are not
