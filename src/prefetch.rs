@@ -31,10 +31,11 @@ use crate::diff::{
     commit_stats, is_real_commit,
 };
 use crate::diff_highlight::{ColourPass, HighlightBudget, Stopped, highlight_diff_within};
+use crate::diff_key::DiffCacheKey;
 use crate::diff_store::MAX_ENTRY_DIVISOR;
 use crate::highlight::Highlighter;
 use crate::history::CommitInfo;
-use crate::{DiffCacheKey, DiffDeps, build_or_load, mem, spawn_guarded, store_of, textconv_for};
+use crate::{DiffDeps, build_or_load, mem, spawn_guarded, store_of, textconv_for};
 
 /// Lines one prefetch dispatch may build before it stops and drops the rest of its
 /// band.

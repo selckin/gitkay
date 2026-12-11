@@ -13,7 +13,7 @@ use git2::Repository;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 
 mod apply;
@@ -24,8 +24,10 @@ mod datefmt;
 mod diff;
 mod diff_cache;
 mod diff_highlight;
+mod diff_key;
 mod diff_store;
 mod diffstat;
+mod epoch;
 mod graph;
 mod highlight;
 mod history;
@@ -46,15 +48,19 @@ use diff::{
     BuildEnv, CommitKind, DiffAnchor, DiffData, DiffLines, DiffPhase, DiffProgress,
     DiffProgressReport, DiffSettings, DiffSource, FileEntry, LineKind, LineNoGutter, LineRef,
     RowScope, capture_anchor, emphasize_rows, file_index_at_line, file_index_at_line_opt,
-    file_line_starts, get_diff_data, hash_diff_content, is_real_commit, next_file_line,
-    resolve_anchor,
+    file_line_starts, get_diff_data, is_real_commit, next_file_line, resolve_anchor,
 };
 use diff_cache::DiffCache;
 use diff_highlight::{
     HighlightJob, HighlightMsg, HighlightService, band_warmable, highlight_on_frame_loop,
     highlight_worker, pending_files, spawn_prewarm,
 };
+use diff_key::{
+    DiffCacheKey, KeyBasis, built_under, finalize_diff_key, respan, spans_alone_moved,
+    spans_outlived,
+};
 use diff_store::DiffStore;
+use epoch::Epoch;
 use graph::{GraphLayoutState, GraphRow, layout_graph_rows};
 use highlight::{DiffBg, Highlighter};
 use history::{
@@ -67,40 +73,12 @@ use prefetch::{
     StatsResult, WarmResult, adopt_warm, is_claimed, lock_inflight, prefetch_anchor,
     prefetch_targets, spawn_prefetch_pool, unadopt_warm, view_moved_enough, warm_band,
 };
-use stats_ledger::{BuiltUnder, StatsLedger, Submission};
+use stats_ledger::{StatsLedger, Submission};
 use textconv::Textconv;
 use workers::{
     DiffLoadJob, DiffLoadResult, ForegroundJob, HistoryJob, HistoryJobKind, HistoryLoad,
     HistoryResult, PreHighlight, next_history_page, run_foreground_job, spawn_foreground_workers,
 };
-
-/// A monotonic supersession token shared between the UI thread and a background worker.
-/// The UI calls `bump()` on each dispatch to get a fresh token that supersedes every
-/// earlier one; a worker (holding a clone) keeps its dispatch token and calls
-/// `is_current(token)` to check it hasn't been superseded — before running and before
-/// applying its result. Arc-backed, so it clones cheaply into worker closures. Replaces
-/// the three hand-rolled `Arc<AtomicU64>` counters, so the "bump once per dispatch;
-/// workers compare, never write" invariant lives in one place.
-#[derive(Clone, Default)]
-struct Epoch(Arc<AtomicU64>);
-
-impl Epoch {
-    /// Advance to a fresh token, superseding all earlier ones, and return it.
-    fn bump(&self) -> u64 {
-        self.0.fetch_add(1, Ordering::Relaxed) + 1
-    }
-
-    /// The latest token issued (0 before any `bump`). For callers that remember a value
-    /// and watch it change, rather than validating a token they hold.
-    fn current(&self) -> u64 {
-        self.0.load(Ordering::Relaxed)
-    }
-
-    /// Whether `token` is still the latest issued — i.e. no later `bump()` has run.
-    fn is_current(&self, token: u64) -> bool {
-        self.current() == token
-    }
-}
 
 /// The visible diff-file range the UI publishes (lock-free) for the background
 /// worker to prioritise. `lo..=hi` are the on-screen files; `page_lo..=page_hi`
@@ -470,88 +448,6 @@ const _: () = {
     // left here is the pair that compares a UI sample against something else's width,
     // because the samples are the UI's own.
 };
-
-/// Everything a cached diff's content + spans depend on. `diff_bg` is excluded
-/// (it's a render-time tint, not baked into spans). `content` is what pins the row's
-/// contents when its oid does not: 0 for real commits (the immutable oid already
-/// pins it), a hash of the ENDPOINTS for the combined range row (two fixed oids naming
-/// two immutable trees), and a hash of the generated diff text for the uncommitted and
-/// staged entries — whose content tracks the working tree, so the same sentinel oid
-/// must not serve a stale highlighted diff. Only that last pair can be hashed after
-/// the fact; see `CommitKind::content_hashed_after_diff`.
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct DiffCacheKey {
-    oid: git2::Oid,
-    /// The diff-shaping options (context, whitespace, stats, rename/copy detection).
-    /// Embedding the whole `DiffSettings` — rather than copying its fields out — keeps a
-    /// new diff-affecting setting to a single edit site and stops the cache key from
-    /// drifting out of sync with the diff it keys.
-    settings: DiffSettings,
-    theme: highlight::EmbeddedThemeName,
-    enabled: bool,
-    content: u64,
-    /// The repo's textconv drivers, as `Textconv` fingerprints them — `0` until one
-    /// has been re-resolved and found to have MOVED (`GitkApp::diff_drivers`).
-    ///
-    /// A driver decides a driven file's whole body, so an edited `diff.<name>.textconv`
-    /// changes the diff without touching the oid or any setting here — the same shape
-    /// as the attributes and config inputs `diff_store::StoreContext` folds in, and for
-    /// the same reason: an entry built under the old command must MISS rather than be
-    /// swept up by an eviction that has to be remembered everywhere. It is what stops a
-    /// warm still running under the pre-edit map from landing back in the cache the
-    /// edit just cleared, and what lets `load_selected_diff` rebuild the pane the reader
-    /// is looking at instead of early-returning on an identical key.
-    drivers: u64,
-    /// `[diff.languages]`, as `highlight::languages_fingerprint` reduces it.
-    ///
-    /// The map decides which grammar a file is tokenized with, so an edited one
-    /// changes a cached diff's SPANS without moving the oid or any setting here. In
-    /// the key for exactly the reason `drivers` is: an entry tokenized under the old
-    /// map misses, instead of needing an eviction that every dispatch site and every
-    /// in-flight worker has to be told about.
-    ///
-    /// It is the last of the four span settings that needed one. `theme` and `enabled`
-    /// are their own fields above; `diff_bg` is NOT here and does not belong here,
-    /// because it reaches no span at all — it decides `DiffPalette::added_bg` /
-    /// `deleted_bg`, which `diff_row_job` reads live from `self.diff_palette` at render
-    /// time, and the one palette-derived span (`tokenize`'s grammar-hiccup fallback)
-    /// takes `foreground`, which is theme-derived. So a `diff_bg` change recolours
-    /// rows without invalidating anything, which is why the reload no longer clears
-    /// the cache.
-    languages: u64,
-}
-
-/// What `key`'s diff was built under, as far as its counts go — the facts the stats
-/// ledger asks of a diff before it lets it speak for a row.
-const fn built_under(key: &DiffCacheKey) -> BuiltUnder {
-    BuiltUnder {
-        settings: key.settings,
-        drivers: key.drivers,
-    }
-}
-
-impl DiffCacheKey {
-    /// True when the keys are identical apart from their content hash — i.e. they name
-    /// the same (virtual) diff at possibly different working-tree states. Destructures
-    /// exhaustively so a newly added key field can't silently be left out.
-    fn same_modulo_content(&self, other: &Self) -> bool {
-        let Self {
-            oid,
-            settings,
-            theme,
-            enabled,
-            content: _,
-            drivers,
-            languages,
-        } = other;
-        self.oid == *oid
-            && self.settings == *settings
-            && self.theme == *theme
-            && self.enabled == *enabled
-            && self.drivers == *drivers
-            && self.languages == *languages
-    }
-}
 
 /// The four settings that decide a diff's SPANS: whether to tokenize at all, and
 /// with which theme, row backgrounds and extension→grammar map.
@@ -2089,19 +1985,6 @@ fn show_virtualized_diff(
             ui.painter().galley(rect.min, galley, fallback);
         }
     });
-}
-
-/// Finalize a freshly computed diff's cache key. The working-tree rows are the only
-/// ones whose `content` could not be filled in when the key was built, so mix a hash of
-/// the diff text in here — a working-tree edit then re-keys and can't be served a stale
-/// cached diff. A real commit's oid pins its content and the range row's endpoints pin
-/// its own (`GitkApp::diff_cache_key` hashed them already), so both are left alone. The
-/// single place the "content only knowable from the diff" rule lives.
-fn finalize_diff_key(mut key: DiffCacheKey, kind: CommitKind, data: &DiffData) -> DiffCacheKey {
-    if kind.content_hashed_after_diff() {
-        key.content = hash_diff_content(data);
-    }
-    key
 }
 
 /// Spawn a named detached thread running `f`, catching (and logging, with `panic_msg`) a
@@ -3986,21 +3869,6 @@ fn waits_on_adopted(
     load.is_some_and(|l| l.adopted && l.oid == oid) && selected == Some(oid)
 }
 
-/// Whether `arrived` differs from `current` in the span fields alone — theme, syntax
-/// on/off, the grammar map — which decide a diff's colours and nothing about its rows.
-/// Such a result is still the diff its key's row shows today, once re-keyed.
-///
-/// Built by overwriting exactly those fields, so a key field added later counts as
-/// diff-shaping until someone shows otherwise — the safe direction.
-fn spans_alone_moved(arrived: &DiffCacheKey, current: &DiffCacheKey) -> bool {
-    DiffCacheKey {
-        theme: current.theme,
-        enabled: current.enabled,
-        languages: current.languages,
-        ..arrived.clone()
-    } == *current
-}
-
 /// Whether an arriving result for `key` is the diff the reader is waiting on: a load is
 /// armed, its row is selected, and `key` differs from the `current` key at most in span
 /// fields. A span-settings reload (theme, syntax on/off, grammar map) moves the current
@@ -4019,39 +3887,6 @@ fn awaits(
     current: &DiffCacheKey,
 ) -> bool {
     load_armed && selected == Some(key.oid) && spans_alone_moved(key, current)
-}
-
-/// `built` — the key a diff was built (or last re-keyed) under — with its SPAN fields
-/// (theme, syntax on/off, grammar map) taken from `fresh`, the key the current state
-/// would give. Everything the content was built under (settings, drivers, its content
-/// hash) stays `built`'s: re-keying the displayed diff from `diff_cache_key` wholesale
-/// gave old-settings rows the settings a still-pending toolbar rebuild was for, and
-/// that rebuild then looked "already shown" and was dropped. Exhaustive on purpose — a
-/// field added to `DiffCacheKey` fails to compile here until it is classified.
-const fn respan(built: &DiffCacheKey, fresh: &DiffCacheKey) -> DiffCacheKey {
-    let &DiffCacheKey {
-        oid,
-        settings,
-        content,
-        drivers,
-        theme: _,
-        enabled: _,
-        languages: _,
-    } = built;
-    DiffCacheKey {
-        oid,
-        settings,
-        content,
-        drivers,
-        ..*fresh
-    }
-}
-
-/// Whether a result built under `from` carries spans that are wrong under `to`: the
-/// theme, syntax on/off, or the grammar map moved between them. Shared by both
-/// re-keying installs (`GitkApp::rekey_for_install`).
-fn spans_outlived(from: &DiffCacheKey, to: &DiffCacheKey) -> bool {
-    from.theme != to.theme || from.enabled != to.enabled || from.languages != to.languages
 }
 
 /// The foreground drain's line for a result that computed but never reached the
@@ -5042,17 +4877,21 @@ impl GitkApp {
     /// `finalize_diff_key` fills theirs in afterwards. See
     /// `CommitKind::content_hashed_after_diff`.
     fn diff_cache_key(&self, oid: git2::Oid) -> DiffCacheKey {
-        DiffCacheKey {
-            oid,
+        self.key_basis().key(oid)
+    }
+
+    /// What every row's key is made of, as the app stands now (`KeyBasis`).
+    fn key_basis(&self) -> KeyBasis {
+        KeyBasis {
             settings: self.diff_settings,
             theme: self.span_settings.theme,
             enabled: self.span_settings.enabled,
-            content: self
-                .row_source(oid)
-                .range()
-                .map_or(0, diff::hash_range_ends),
             drivers: self.drivers_fingerprint(),
             languages: self.languages_fingerprint,
+            range_content: self
+                .row_source(diff::oid_range())
+                .range()
+                .map_or(0, diff::hash_range_ends),
         }
     }
 

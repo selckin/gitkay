@@ -22,8 +22,9 @@
 use std::sync::{Arc, mpsc};
 
 use crate::diff::{DiffLines, FileEntry, RowSpans, file_line_ranges};
+use crate::epoch::Epoch;
 use crate::highlight::{self, DiffBg, FileState, Highlighter};
-use crate::{Epoch, FileWindow, VisibleRange, config, spawn_guarded};
+use crate::{FileWindow, VisibleRange, config, spawn_guarded};
 
 /// Prewarm: most files scanned in the HEAD tree to rank languages by frequency.
 /// Frequencies converge long before this, so the top languages are the same on a

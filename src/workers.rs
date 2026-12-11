@@ -22,6 +22,8 @@ use git2::Repository;
 use crate::cli;
 use crate::diff::{BuildEnv, DiffAnchor, DiffData, DiffProgress, RowScope, anchor_hint};
 use crate::diff_highlight::{HighlightBudget, highlight_diff_within};
+use crate::diff_key::DiffCacheKey;
+use crate::epoch::Epoch;
 use crate::highlight::Highlighter;
 use crate::history::{
     CommitInfo, HISTORY_OID_CAP, HistoryWalk, Seek, SeekMiss, SeekQuery, TipPaths,
@@ -30,8 +32,8 @@ use crate::history::{
 use crate::prefetch::InflightClaim;
 use crate::textconv::Textconv;
 use crate::{
-    DerivedHistory, DiffCacheKey, DiffDeps, Epoch, LOAD_BATCH, build_or_load, derive_from_commits,
-    finalize_diff_key, store_of, textconv_for,
+    DerivedHistory, DiffDeps, LOAD_BATCH, build_or_load, derive_from_commits, finalize_diff_key,
+    store_of, textconv_for,
 };
 
 /// Time backstop for the pre-highlight pass. The pass is bounded by **rows** —
