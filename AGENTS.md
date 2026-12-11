@@ -460,8 +460,9 @@ own module beside it, so what remains in `main.rs` is the UI and the wiring.
   `PanePosition` — and frees nothing on the frame loop. `SidebarCache` keys on the layout
   generation.
 - **`src/pane_loader.rs`** — `PaneLoader`, the pane's wait: which diff is shown (and
-  whether it is still right — `git_reloaded` stales a fallback on screen, which the
-  loader recorded at its install), which one it waits for (`Wait`: start instant,
+  whether it is still right — `git_reloaded` stales a fallback on screen, which
+  `install` records off the copy that lands there: the arrival, unless the LRU's
+  faithful copy is shown instead), which one it waits for (`Wait`: start instant,
   progress handle, rebuild flag, row, adopted), the foreground loads running per key,
   the adopted warm's key, and the epoch. Events in (`select`, `dispatch`/`queued`,
   `arrive`, `install`, `fail`, `abandon`, `open_warm_drain`/`close_warm_drain`,

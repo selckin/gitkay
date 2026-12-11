@@ -3331,7 +3331,11 @@ impl GitkApp {
     /// diff still settled the band would dispatch in the same frame,
     /// before the new diff's colour pass has started.
     fn install(&mut self, key: &DiffCacheKey, mut data: DiffData) {
-        let installed = self.pane.install(key, &mut data, &self.key_basis());
+        let basis = self.key_basis();
+        let cache = &self.diff_cache;
+        let installed = self
+            .pane
+            .install(key, &mut data, &basis, |k| cache.contains(k));
         self.show_installed(installed, data);
         self.colour.installed();
         self.egui_ctx.request_repaint();

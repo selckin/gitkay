@@ -256,11 +256,13 @@ pub struct PaneLoader {
     ///
     /// Cleared whenever `shown` is set or emptied.
     shown_stale: bool,
-    /// The content on screen fell back (`BuildOutcome::Incomplete`): a textconv driver
-    /// could not be run, so what a `.git` reload re-arms may make a rebuild faithful
-    /// (`git_reloaded`). Recorded off the diff each install puts on screen, kept by a
-    /// re-key of the same content (`respan_shown`), and cleared whenever `shown` is
-    /// emptied.
+    /// The content on screen fell back (`BuildOutcome::Incomplete`), so a rebuild after
+    /// a `.git` reload may come out faithful (`git_reloaded`). Recorded off the copy
+    /// each install actually puts on screen: the arriving diff, unless the LRU holds
+    /// its key — `show_installed` then shows the LRU's copy, and the LRU holds only
+    /// faithful builds (`the_diff_cache_keeps_only_a_faithful_build`). Kept by an
+    /// identical-key install (the copy on screen stays) and by a re-key of the same
+    /// content (`respan_shown`); cleared whenever `shown` is emptied.
     shown_incomplete: bool,
     /// The wait, while one is armed.
     wait: Option<Wait>,
@@ -495,12 +497,15 @@ impl PaneLoader {
     /// Re-keys it first: span fields follow `basis`, and what the rows were BUILT
     /// under (settings, drivers, content hash) stays (`respan`); spans coloured under
     /// span settings that have since moved are blanked. Then supersedes every other
-    /// load in flight, and ends the wait.
+    /// load in flight, and ends the wait. `cached` answers whether the LRU holds the
+    /// re-keyed key: the app shows that copy instead of `data` (`show_installed`), so
+    /// it decides whether what lands on screen fell back (`shown_incomplete`).
     pub fn install(
         &mut self,
         key: &DiffCacheKey,
         data: &mut DiffData,
         basis: &KeyBasis,
+        cached: impl FnOnce(&DiffCacheKey) -> bool,
     ) -> Installed {
         let fresh = finalize_diff_key(
             respan(key, &basis.key(key.oid)),
@@ -511,12 +516,13 @@ impl PaneLoader {
             reaper::dispose(data.spans.take_all());
         }
         self.epoch.bump();
-        self.place(fresh, data.outcome() == BuildOutcome::Incomplete)
+        let incomplete = data.outcome() == BuildOutcome::Incomplete && !cached(&fresh);
+        self.place(fresh, incomplete)
     }
 
     /// `key` goes on screen, as it is: the half of `install` after the re-key.
-    /// `incomplete` is whether its content fell back, recorded only if it replaces
-    /// what is shown — a kept copy keeps its own.
+    /// `incomplete` is whether the copy that goes on screen fell back, recorded only if
+    /// it replaces what is shown — a kept copy keeps its own.
     fn place(&mut self, key: DiffCacheKey, incomplete: bool) -> Installed {
         if self.shows_current(&key) {
             self.end_wait(Some(&key));
@@ -623,7 +629,8 @@ impl PaneLoader {
     /// The `.git` reload re-armed the textconv latch; `true` when the content on screen
     /// fell back and must be rebuilt.
     ///
-    /// A fallback is not an answer once the latch is re-armed: the driver may run now.
+    /// A fallback (`BuildOutcome::Incomplete`) is not an answer once the reload has
+    /// re-armed what it fell back on: a rebuild may come out faithful now.
     /// The build's outcome is not part of `DiffCacheKey`, so without this the next
     /// selection's identical-key return, and an identical-key install, would keep the
     /// fallback on screen while the band caches the converted patch. So the content is
@@ -870,7 +877,7 @@ mod tests {
 
     /// `oid`'s diff, put on screen under `b` as an install from any drain would.
     fn show(l: &mut PaneLoader, b: &KeyBasis, o: Oid) {
-        let installed = l.install(&b.key(o), &mut data(), b);
+        let installed = l.install(&b.key(o), &mut data(), b, |_| false);
         assert!(matches!(installed, Installed::Replaces { .. }), "control");
     }
 
@@ -1197,8 +1204,8 @@ mod tests {
         );
     }
 
-    /// A diff with rows, faithful unless `incomplete` — what a driver that could not run
-    /// leaves behind (`BuildOutcome::Incomplete`).
+    /// A diff with rows, faithful unless `incomplete` — a build that fell back
+    /// (`BuildOutcome::Incomplete`).
     fn rows(incomplete: bool) -> DiffData {
         let data = DiffData::new(
             vec![crate::diff::DiffLine::new(
@@ -1218,12 +1225,12 @@ mod tests {
     fn a_git_reload_stales_only_a_fallback_on_screen() {
         let b = basis();
         let mut l = loader();
-        let installed = l.install(&b.key(oid(1)), &mut rows(false), &b);
+        let installed = l.install(&b.key(oid(1)), &mut rows(false), &b, |_| false);
         assert!(matches!(installed, Installed::Replaces { .. }), "control");
         assert!(!l.git_reloaded(), "a faithful diff is still right");
         assert!(matches!(l.select(Some(oid(1)), &b), Select::Shown));
 
-        let installed = l.install(&b.key(oid(2)), &mut rows(true), &b);
+        let installed = l.install(&b.key(oid(2)), &mut rows(true), &b, |_| false);
         assert!(matches!(installed, Installed::Replaces { .. }), "control");
         assert!(l.git_reloaded(), "a fallback must be rebuilt");
         let Select::Load { key, plan, .. } = l.select(Some(oid(2)), &b) else {
@@ -1232,13 +1239,54 @@ mod tests {
         assert!(key == b.key(oid(2)));
         assert_eq!(plan, ScrollPlan::Anchor);
 
-        let installed = l.install(&key, &mut rows(false), &b);
+        let installed = l.install(&key, &mut rows(false), &b, |_| false);
         assert!(
             matches!(installed, Installed::Replaces { .. }),
             "the rebuild replaces the stale copy"
         );
         assert!(!l.git_reloaded(), "the rebuild's faithful result stands");
         assert!(matches!(l.select(Some(oid(2)), &b), Select::Shown));
+    }
+
+    /// The fallback flag describes the copy that ends up on screen: not a fallback the
+    /// app swaps for the LRU's faithful copy, not after the pane is emptied either way,
+    /// and still the copy on screen when an identical-key arrival is kept instead.
+    #[test]
+    fn the_fallback_flag_follows_the_copy_on_screen() {
+        let b = basis();
+        let mut themed = b.clone();
+        themed.theme = T::CatppuccinLatte;
+        let mut l = loader();
+        let mut asked = None;
+        let installed = l.install(&b.key(oid(1)), &mut rows(true), &themed, |k| {
+            asked = Some(k.clone());
+            true
+        });
+        assert!(matches!(installed, Installed::Replaces { .. }), "control");
+        assert!(
+            asked == Some(themed.key(oid(1))),
+            "the LRU is asked for the re-keyed key"
+        );
+        assert!(
+            !l.git_reloaded(),
+            "the LRU's faithful copy is what is shown"
+        );
+
+        let mut l = loader();
+        let _ = l.install(&b.key(oid(1)), &mut rows(true), &b, |_| false);
+        assert!(matches!(l.select(None, &b), Select::Cleared { .. }));
+        assert!(!l.git_reloaded(), "an emptied pane shows no fallback");
+
+        let mut l = loader();
+        let _ = l.install(&b.key(oid(1)), &mut rows(true), &b, |_| false);
+        assert!(l.fail().is_some(), "control");
+        assert!(!l.git_reloaded(), "a failed load empties the pane");
+
+        let mut l = loader();
+        let _ = l.install(&b.key(oid(1)), &mut rows(true), &b, |_| false);
+        let installed = l.install(&b.key(oid(1)), &mut rows(false), &b, |_| false);
+        assert!(matches!(installed, Installed::Kept { .. }), "control");
+        assert!(l.git_reloaded(), "the kept copy is still the fallback");
     }
 
     /// The pane's half of an install: an identical key already on screen keeps that
@@ -1251,14 +1299,14 @@ mod tests {
         let ticket = build(&mut l, &b, oid(1));
         let Installed::Replaces {
             outgoing, waited, ..
-        } = l.install(&ticket.key, &mut data(), &b)
+        } = l.install(&ticket.key, &mut data(), &b, |_| false)
         else {
             panic!("nothing was on screen");
         };
         assert!(outgoing.is_none() && waited.is_some());
         let _ = build(&mut l, &b, oid(2));
         assert!(matches!(
-            l.install(&b.key(oid(1)), &mut data(), &b),
+            l.install(&b.key(oid(1)), &mut data(), &b, |_| false),
             Installed::Kept { .. }
         ));
         assert!(
@@ -1267,7 +1315,7 @@ mod tests {
         );
         let Installed::Replaces {
             outgoing, waited, ..
-        } = l.install(&b.key(oid(3)), &mut data(), &b)
+        } = l.install(&b.key(oid(3)), &mut data(), &b, |_| false)
         else {
             panic!("another row");
         };
@@ -1285,7 +1333,7 @@ mod tests {
         let ticket = build(&mut l, &b, oid(1));
         let mut themed = b.clone();
         themed.theme = T::CatppuccinLatte;
-        let installed = l.install(&b.key(oid(2)), &mut data(), &themed);
+        let installed = l.install(&b.key(oid(2)), &mut data(), &themed, |_| false);
         assert!(*installed.key() == themed.key(oid(2)));
         assert!(!ticket.current.is_current(ticket.epoch));
     }
@@ -1359,7 +1407,7 @@ mod tests {
             warm(&mut l, &adopted, Some(oid(1)), &reloaded),
             Arrival::Install
         );
-        let installed = l.install(&adopted, &mut data(), &reloaded);
+        let installed = l.install(&adopted, &mut data(), &reloaded, |_| false);
         assert!(*installed.key() == current, "re-keyed to now");
         assert!(l.wait().is_none());
         assert!(claim.adopted(), "it delivered: nothing to hand back");
@@ -1375,7 +1423,7 @@ mod tests {
         waits(&mut l, &b, oid(1));
         let mut shaped = b.clone();
         shaped.settings.context += 1;
-        let _ = l.install(&shaped.key(oid(1)), &mut data(), &shaped);
+        let _ = l.install(&shaped.key(oid(1)), &mut data(), &shaped, |_| false);
         assert!(!claim.adopted());
     }
 
@@ -1393,7 +1441,7 @@ mod tests {
         waits(&mut l, &b, oid(2));
         assert!(claim.adopted());
         assert!(matches!(
-            l.install(&b.key(oid(1)), &mut data(), &b),
+            l.install(&b.key(oid(1)), &mut data(), &b, |_| false),
             Installed::Kept { .. }
         ));
         assert!(l.wait().is_none());
@@ -1427,7 +1475,7 @@ mod tests {
 
         let drain = l.open_warm_drain();
         assert_eq!(warm(&mut l, &key, Some(oid(1)), &b), Arrival::Install);
-        let _ = l.install(&key, &mut data(), &b);
+        let _ = l.install(&key, &mut data(), &b, |_| false);
         assert!(!l.close_warm_drain(drain, Some(oid(1))), "delivered");
     }
 
