@@ -37,11 +37,7 @@ pub struct CommitList {
     /// the view nears the end, and an append must stay O(tail).
     real: usize,
     last_real: Option<git2::Oid>,
-    graph_rows: Vec<GraphRow>,
-    graph_max_cols: usize,
-    index_by_oid: HashMap<git2::Oid, usize>,
-    first_child_of: HashMap<git2::Oid, usize>,
-    layout_state: GraphLayoutState,
+    derived: DerivedHistory,
     selected: Option<usize>,
     /// Rows on the selected row's branch, drawn bright; empty when that would be every
     /// row (or nothing is selected, or in reflog mode).
@@ -66,13 +62,6 @@ impl CommitList {
     /// An empty list, its derived state taken from `derive` itself so it cannot drift
     /// from what one frame of the real function would produce.
     pub fn new(reflog: bool, combined: bool, resumable: bool) -> Self {
-        let DerivedHistory {
-            graph_rows,
-            graph_max_cols,
-            commit_index_by_oid,
-            first_child_of,
-            layout_state,
-        } = derive(&[]);
         Self {
             reflog,
             combined,
@@ -80,11 +69,7 @@ impl CommitList {
             commits: Vec::new(),
             real: 0,
             last_real: None,
-            graph_rows,
-            graph_max_cols,
-            index_by_oid: commit_index_by_oid,
-            first_child_of,
-            layout_state,
+            derived: derive(&[]),
             selected: None,
             branch_highlight: HashSet::new(),
             query: String::new(),
@@ -124,11 +109,13 @@ impl CommitList {
         let derived = derive(&commits);
         self.commits = commits;
         self.recount();
-        self.install_derived(derived);
+        self.derived = derived;
         self.provisional = provisional;
         // A query typed while the list was empty matched nothing.
         self.rematch();
-        if let Some(i) = chosen_by_reader.and_then(|oid| self.index_by_oid.get(&oid).copied()) {
+        if let Some(i) =
+            chosen_by_reader.and_then(|oid| self.derived.index_by_oid.get(&oid).copied())
+        {
             self.auto_selected = None;
             self.reselect_at(i);
         } else {
@@ -146,7 +133,7 @@ impl CommitList {
         self.provisional = false;
         self.commits = commits;
         self.recount();
-        self.install_derived(derived);
+        self.derived = derived;
         self.reselect(previous);
         self.real_count()
     }
@@ -160,12 +147,12 @@ impl CommitList {
     /// a relayout can add; the selection is then kept as a rebuild keeps it. Answers the
     /// real-commit count.
     pub fn append(&mut self, new: Vec<CommitInfo>) -> usize {
-        if self.layout_state.resume_unsound_for(&new) {
+        if self.derived.layout_state.resume_unsound_for(&new) {
             let previous = self.selection_anchor();
             self.commits.extend(new);
             self.recount();
             let derived = derive(&self.commits);
-            self.install_derived(derived);
+            self.derived = derived;
             self.reselect(previous);
             return self.real_count();
         }
@@ -173,12 +160,22 @@ impl CommitList {
         // The tail's own oids are the correct in-scope set: the walk is topological, so
         // a tail commit's parent is never in the prefix (see `layout_graph_rows`).
         let tail_oids: HashSet<git2::Oid> = new.iter().map(|c| c.oid).collect();
-        let rows = layout_graph_rows(&new, |oid| tail_oids.contains(oid), &mut self.layout_state);
-        self.graph_max_cols = self
+        let rows = layout_graph_rows(
+            &new,
+            |oid| tail_oids.contains(oid),
+            &mut self.derived.layout_state,
+        );
+        self.derived.graph_max_cols = self
+            .derived
             .graph_max_cols
             .max(rows.iter().map(|r| r.num_cols).max().unwrap_or(1));
-        self.graph_rows.extend(rows);
-        extend_commit_indexes(&mut self.index_by_oid, &mut self.first_child_of, &new, base);
+        self.derived.graph_rows.extend(rows);
+        extend_commit_indexes(
+            &mut self.derived.index_by_oid,
+            &mut self.derived.first_child_of,
+            &new,
+            base,
+        );
         // Appending can only add matches, so extend rather than rescan: the cursor
         // stays valid, no match having moved or vanished.
         if !self.query.is_empty() {
@@ -207,14 +204,6 @@ impl CommitList {
         self.last_real = last_real_oid(&self.commits);
     }
 
-    fn install_derived(&mut self, derived: DerivedHistory) {
-        self.graph_rows = derived.graph_rows;
-        self.graph_max_cols = derived.graph_max_cols;
-        self.index_by_oid = derived.commit_index_by_oid;
-        self.first_child_of = derived.first_child_of;
-        self.layout_state = derived.layout_state;
-    }
-
     /// What a replaced list restores the selection from.
     fn selection_anchor(&self) -> Anchor {
         Anchor {
@@ -227,7 +216,12 @@ impl CommitList {
     /// (`reselect_row`), then the matches over the new rows.
     fn reselect(&mut self, previous: Anchor) {
         self.rematch();
-        if let Some(i) = reselect_row(&self.commits, &self.index_by_oid, self.reflog, previous) {
+        if let Some(i) = reselect_row(
+            &self.commits,
+            &self.derived.index_by_oid,
+            self.reflog,
+            previous,
+        ) {
             self.reselect_at(i);
         } else {
             self.selected = None;
@@ -245,8 +239,12 @@ impl CommitList {
             self.branch_highlight.clear();
             return;
         }
-        let highlight =
-            compute_branch_highlight(&self.commits, idx, &self.index_by_oid, &self.first_child_of);
+        let highlight = compute_branch_highlight(
+            &self.commits,
+            idx,
+            &self.derived.index_by_oid,
+            &self.derived.first_child_of,
+        );
         self.branch_highlight = if highlight.len() < self.commits.len() {
             highlight
         } else {
@@ -334,11 +332,11 @@ impl CommitList {
     }
 
     pub fn graph_rows(&self) -> &[GraphRow] {
-        &self.graph_rows
+        &self.derived.graph_rows
     }
 
     pub const fn graph_max_cols(&self) -> usize {
-        self.graph_max_cols
+        self.derived.graph_max_cols
     }
 
     pub const fn selected(&self) -> Option<usize> {
@@ -359,7 +357,7 @@ impl CommitList {
     }
 
     pub fn index_of(&self, oid: git2::Oid) -> Option<usize> {
-        self.index_by_oid.get(&oid).copied()
+        self.derived.index_by_oid.get(&oid).copied()
     }
 
     /// Is row `idx` on the selected row's branch?
@@ -513,7 +511,7 @@ pub fn extend_commit_indexes(
 pub struct DerivedHistory {
     pub graph_rows: Vec<GraphRow>,
     pub graph_max_cols: usize,
-    pub commit_index_by_oid: HashMap<git2::Oid, usize>,
+    pub index_by_oid: HashMap<git2::Oid, usize>,
     pub first_child_of: HashMap<git2::Oid, usize>,
     pub layout_state: GraphLayoutState,
 }
@@ -522,18 +520,18 @@ pub fn derive(commits: &[CommitInfo]) -> DerivedHistory {
     // Built FIRST so the layout's in-scope test can read it: its keys are every
     // commit's oid, which is exactly the set the layout needs, and building a
     // `HashSet` beside it hashed the whole list a second time.
-    let (commit_index_by_oid, first_child_of) = build_commit_indexes(commits);
+    let (index_by_oid, first_child_of) = build_commit_indexes(commits);
     let mut layout_state = GraphLayoutState::default();
     let graph_rows = layout_graph_rows(
         commits,
-        |oid| commit_index_by_oid.contains_key(oid),
+        |oid| index_by_oid.contains_key(oid),
         &mut layout_state,
     );
     let graph_max_cols = graph_rows.iter().map(|r| r.num_cols).max().unwrap_or(1);
     DerivedHistory {
         graph_rows,
         graph_max_cols,
-        commit_index_by_oid,
+        index_by_oid,
         first_child_of,
         layout_state,
     }
@@ -863,7 +861,10 @@ mod tests {
         let mut list = plain();
         let _ = list.install_startup(all[..2].to_vec(), false);
         let _ = list.select(1);
-        assert!(list.layout_state.resume_unsound_for(&all[2..]), "control");
+        assert!(
+            list.derived.layout_state.resume_unsound_for(&all[2..]),
+            "control"
+        );
         let _ = list.append(all[2..].to_vec());
         assert_eq!(list.graph_rows(), derive(&all).graph_rows.as_slice());
         assert_eq!(list.selected_oid(), Some(oid(3)));
