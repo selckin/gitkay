@@ -136,7 +136,7 @@ Linux tarballs, repacks the x86_64 binary into an RPM and a deb, and uploads all
   (`strings target/release/gitkay`) are stated by hand, in TWO places — the spec and
   `debian/control` — that the repack scripts read; an empty reading is a REFUSAL (the
   parser stopped early). Wayland + EGL + xkbcommon are `Depends`/`Requires`; the X11
-  fallback set is `Recommends`, as is `libfontconfig.so.1` (egui 0.37's `system_fonts`
+  fallback set is `Recommends`, as is `libfontconfig.so.1` (egui's `system_fonts`
   dlopens it to fill missing glyphs). Two lists, not one: the rpm side states
   **sonames** (package names differ per distro; every rpm distro auto-provides the
   soname) with a hardcoded `()(64bit)` suffix, which no macro renders for both widths.
@@ -196,7 +196,7 @@ builds its bundled libgit2 with `cc`. libgit2 and zlib are compiled in unless
 
 **The MSRV is 1.95, and it is the first one gitkay does not set itself.** gitkay's own
 floor is **1.91** (edition 2024 needs 1.85, the let-chains 1.88, `diff_store.rs`'s const
-`Duration::from_hours` 1.91); eframe/egui 0.37 declares 1.95.
+`Duration::from_hours` 1.91); eframe/egui 0.38 declares 1.95, as 0.36 and 0.37 did.
 
 - **Read the dependency's floor, do not guess it**:
   `grep rust-version ~/.cargo/registry/src/*/egui-*/Cargo.toml`. Every 0.34.x and 0.35.0
@@ -1951,6 +1951,10 @@ env XDG_CACHE_HOME=(mktemp -d) XDG_DATA_HOME=(mktemp -d) BENCH_REPO=… BENCH_RE
     `clamped_offset()` all the same.
   - 0.37 nests saved window geometry under `normal_geometry` and ignores the 0.36 entry,
     so the first launch after that upgrade opened at the 1200×800 fallback.
+  - 0.38 moved none that gitkay reads: `gui_zoom`, `input_state` and `window_settings`
+    are byte-identical to 0.37's, the scroll and panel changes are a fade-in on hover,
+    and kinetic scrolling still defaults on. Diff those sources, not only the
+    changelog, on the next upgrade.
 - **eframe's restore-time size clamp is OFF under Wayland**
   (`with_clamp_size_to_monitor_size`, keyed on `wayland_session`, winit's own backend
   rule; X11 keeps it). It divides the largest monitor by `scale_factor()`, which on
