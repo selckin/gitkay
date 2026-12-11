@@ -31,6 +31,7 @@ mod epoch;
 mod graph;
 mod highlight;
 mod history;
+mod history_loader;
 mod mem;
 mod pane_loader;
 mod pane_position;
@@ -62,10 +63,10 @@ use epoch::Epoch;
 use graph::{GraphLayoutState, GraphRow, layout_graph_rows};
 use highlight::{DiffBg, Highlighter};
 use history::{
-    CommitInfo, HISTORY_OID_CAP, HistoryWalk, PROVISIONAL_HISTORY_DELAY, RefKind, ScopeNotice,
-    SeekMiss, TipPaths, diff_paths_for, load_history, provisional_commits, provisional_scope,
-    scope_notice,
+    CommitInfo, HistoryWalk, PROVISIONAL_HISTORY_DELAY, RefKind, ScopeNotice, TipPaths,
+    diff_paths_for, load_history, provisional_commits, provisional_scope, scope_notice,
 };
+use history_loader::{HistoryDispatch, HistoryLoader};
 use pane_loader::{
     Arrival, Arriving, Dispatch, DropReason, Installed, PaneLoader, ScrollPlan, Select, Ticket,
 };
@@ -79,7 +80,7 @@ use stats_ledger::{StatsLedger, Submission};
 use textconv::Textconv;
 use workers::{
     DiffLoadJob, DiffLoadResult, ForegroundJob, HistoryJob, HistoryJobKind, HistoryLoad,
-    HistoryResult, PreHighlight, next_history_page, run_foreground_job, spawn_foreground_workers,
+    HistoryResult, PreHighlight, run_foreground_job, spawn_foreground_workers,
 };
 
 /// The visible diff-file range the UI publishes (lock-free) for the background
@@ -394,27 +395,6 @@ fn oid_hex_starts_with(oid: git2::Oid, prefix: &str) -> bool {
         let nibble = if i % 2 == 0 { byte >> 4 } else { byte & 0x0f };
         HEX[nibble as usize] == want
     })
-}
-
-/// The query as a hash prefix worth looking up past the loaded rows: 7–40 chars, all
-/// lowercase hex. `q` is already lowercased.
-///
-/// Seven is git's default abbreviation, and the floor is what keeps a hash being typed
-/// from firing a load per keystroke: `2`, `20`, `20b` would each reach a different
-/// commit.
-fn sha_query(q: &str) -> Option<&str> {
-    ((7..=40).contains(&q.len()) && q.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
-        .then_some(q)
-}
-
-/// The first position at or after `from` in the walk's ordered oids whose hex starts
-/// with `prefix`.
-fn history_position(oids: &[git2::Oid], prefix: &str, from: usize) -> Option<usize> {
-    let after = oids.get(from..)?;
-    let i = after
-        .iter()
-        .position(|&oid| oid_hex_starts_with(oid, prefix))?;
-    Some(from + i)
 }
 
 /// Width in points of `s` laid out on one line in `font` — the measurement the elide
@@ -2712,44 +2692,6 @@ struct StartupHighlight {
     service: Option<HighlightService>,
 }
 
-/// A hash search that has to reach past the loaded rows: what `reveal_unloaded_sha`
-/// started, and what the search bar shows in place of the match count.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ShaReveal {
-    /// Another history load is in flight, and the reveal waits for it. Dispatching
-    /// would supersede it: a watcher rebuild superseded that way is simply lost, with
-    /// nothing to re-arm it. So the reveal check runs again once that load lands,
-    /// against the rows it brought. The load can also be the reveal's own walk for a
-    /// prefix of this query or one extending it, kept across the keystroke
-    /// (`keep_or_abandon_reveal_walk`): its rows are looked in the same way.
-    Queued,
-    /// The reveal's own load is in flight; its result selects the match.
-    Searching,
-    /// The reveal's own load is in flight a second time, after the first was lost:
-    /// it failed, or the walk no longer lined up and came back as a rebuild. Losing
-    /// this one too ends the reveal, so a load that keeps failing is retried once and
-    /// is not re-dispatched for ever.
-    Retrying,
-    /// The search came back without the commit.
-    Missed(SeekMiss),
-}
-
-/// How far into the history a hash search looks: `HISTORY_OID_CAP`, the most oids the
-/// startup walk caches, so the cached route and the walking route stop at the same
-/// place and say the same thing when they do.
-#[cfg(not(test))]
-const fn seek_cap() -> usize {
-    HISTORY_OID_CAP
-}
-
-/// The test build's cap: `HISTORY_OID_CAP`, unless a test has lowered it
-/// (`tests::with_seek_cap`) so that running out of it happens on a fixture of a few
-/// hundred commits. Read on the UI thread, where the reveal is dispatched.
-#[cfg(test)]
-fn seek_cap() -> usize {
-    tests::forced_seek_cap().unwrap_or(HISTORY_OID_CAP)
-}
-
 /// Whether a highlight pass is refused a thread of its own before the spawn is tried:
 /// never, in the app — only thread exhaustion refuses one there.
 #[cfg(not(test))]
@@ -2762,19 +2704,6 @@ const fn pass_thread_refused() -> bool {
 #[cfg(test)]
 fn pass_thread_refused() -> bool {
     tests::forced_pass_thread_refusal()
-}
-
-/// `n` with its thousands separated by commas: `200,000`.
-fn digits_grouped(n: usize) -> String {
-    let digits = n.to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (i, d) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(d);
-    }
-    out
 }
 
 struct GitkApp {
@@ -2838,32 +2767,7 @@ struct GitkApp {
     search_text: String,
     search_matches: Vec<usize>,
     search_cursor: usize,
-    /// Where a hash search past the loaded rows stands (`reveal_unloaded_sha`), and
-    /// what the search bar says about it in place of the match count. Cleared on every
-    /// keystroke in the search box, which also keeps or abandons the reveal's own load
-    /// in flight (`keep_or_abandon_reveal_walk`), and taken by every history result
-    /// that lands.
-    /// A result ends a pending search (`finish_reveal`). A `Missed` answer is put back
-    /// while it is still true: across an extension or a failed load, which change no
-    /// history, and across a rebuild when it is `Capped`. A rebuild re-asks an
-    /// `Absent` one, since new commits may hold it, and any miss gives way to a loaded
-    /// match, which a rebuild jumps to.
-    sha_reveal: Option<ShaReveal>,
-    /// The hash prefix the reveal's own load in flight is for: set by the dispatch
-    /// `reveal_unloaded_sha` makes, and cleared by any other dispatch, by the landing
-    /// of the current result and by abandoning it. So `Some` means the load in flight
-    /// is the reveal's, whatever `sha_reveal` says — a keystroke that still wants it
-    /// leaves the reveal `Queued` behind it (`keep_or_abandon_reveal_walk`), and a
-    /// later keystroke that does not must still find it to abandon.
-    reveal_walk: Option<String>,
-    /// The last hash prefix a search found in no commit of the whole history. A query
-    /// extending it is absent too, so it is answered without walking again; typing
-    /// the rest of a missing hash would otherwise walk the history once a keystroke.
-    /// Forgotten whenever the list is replaced, since a new history may hold it.
-    /// Never set for a capped miss, which says nothing about commits past the cap.
-    absent_prefix: Option<String>,
     copied_toast: Option<std::time::Instant>,
-    all_loaded: bool,
     needs_reload: Arc<AtomicBool>,
     reload_armed_at: Option<std::time::Instant>, // debounce timer for watcher reloads
     /// Debounce timer for a diff load deferred behind a burst of input (see
@@ -2917,11 +2821,6 @@ struct GitkApp {
     /// reader settled on the tip commit" when the real list replaces a provisional
     /// one — see there.
     startup_auto_selected: Option<git2::Oid>,
-    /// The ordered oids the last full walk produced, when the scope has one (see
-    /// `load_commits_inner`). Pages after the first are hydrated from this instead
-    /// of re-walking, which is the difference between ~2ms and a fresh 1.6s
-    /// ordering pass per page.
-    history_oids: Option<Vec<git2::Oid>>,
     /// Workers that own a repo handle each and serve the loads the user waits on.
     /// `None` only if not one could be spawned; every caller then falls back to
     /// loading synchronously, exactly as it did on a spawn failure before.
@@ -3042,8 +2941,9 @@ struct GitkApp {
     /// in-flight flag stops the scroll trigger from re-dispatching every frame.
     history_load_tx: mpsc::Sender<HistoryResult>,
     history_load_rx: mpsc::Receiver<HistoryResult>,
-    history_epoch: Epoch,
-    history_inflight: bool,
+    /// The history loads' epoch and in-flight flag, the cached walk, whether the list
+    /// is complete, and the reveal — see `history_loader`.
+    history: HistoryLoader,
     egui_ctx: egui::Context, // stored Context handle so workers can request a repaint
     /// Applies run off the frame loop (a large file's diff regeneration is not
     /// frame-budget work) and one at a time — the menus disable while in flight.
@@ -3675,14 +3575,10 @@ impl GitkApp {
             search_text: String::new(),
             search_matches: Vec::new(),
             search_cursor: 0,
-            sha_reveal: None,
-            reveal_walk: None,
-            absent_prefix: None,
             copied_toast: None,
             // True for an empty list, exactly as `real_commit_count(&[]) <
             // INITIAL_COMMITS` answered when this was computed here; the install
             // recomputes it for the list it brings.
-            all_loaded: true,
             needs_reload,
             reload_armed_at: None,
             deferred_diff_load_at: None,
@@ -3704,7 +3600,6 @@ impl GitkApp {
             history_wait_since: std::time::Instant::now(),
             history_is_provisional: false,
             startup_auto_selected: None,
-            history_oids: None,
             foreground: foreground_workers,
             config_path,
             needs_config_reload,
@@ -3758,8 +3653,7 @@ impl GitkApp {
             diff_load_rx,
             history_load_tx,
             history_load_rx,
-            history_epoch: Epoch::default(),
-            history_inflight: false,
+            history: HistoryLoader::new(),
             egui_ctx,
             apply_tx,
             apply_rx,
@@ -3797,193 +3691,44 @@ impl GitkApp {
     }
 
     /// The search box's text changed: rematch the loaded rows, jump to the first match,
-    /// and for a hash that matched none of them, look past them.
+    /// and for a hash that matched none of them, look past them
+    /// (`HistoryLoader::query_changed`, which also keeps or abandons a reveal's walk in
+    /// flight).
     fn on_search_changed(&mut self) {
         self.search_cursor = 0;
-        // Whatever the previous text was waiting for is not what this one wants. Its
-        // own walk, if one is in flight, is decided on once this text has been looked
-        // for (`keep_or_abandon_reveal_walk`). Taken now, so a walk this text
-        // dispatches below is not mistaken for one it found running.
-        self.sha_reveal = None;
-        let walking = self.reveal_walk.clone();
         self.refresh_search_matches();
         // Jump to the first match (cursor just reset to 0) — selection and scroll
         // now, the diff after the debounce.
         self.jump_to_current_match_deferred();
-        self.reveal_unloaded_sha();
-        if let Some(walk) = walking {
-            self.keep_or_abandon_reveal_walk(&walk);
-        }
+        let query = self.search_text.to_lowercase();
+        let dispatch = self.history.query_changed(&self.history_rows(&query));
+        self.send_history_load(dispatch);
     }
 
-    /// The search text changed under the reveal's own walk for `walk` (`reveal_walk`):
-    /// keep it if the new text still wants it, and abandon it otherwise. Asked after
-    /// `reveal_unloaded_sha` has looked for the new text, which cannot have dispatched
-    /// past the walk: it was in flight.
-    ///
-    /// It is still wanted when the new query needs a load (`reveal_unloaded_sha` went
-    /// `Queued` behind the walk) and it and the walk's prefix are prefixes of one
-    /// another: typing more of the hash, or backspacing while it is still a hash. Such
-    /// a query matches on the path the walk is taking — a longer one at or after the
-    /// walk's match, a shorter one at or before it — so the walk is progress, and its
-    /// rows are looked in once they land. Restarting it from the loaded tail on every
-    /// keystroke would reach a deep hash last, and on the cached route leave every
-    /// earlier page building beside the reader's diff load.
-    ///
-    /// Anything else abandons it: appended, the rows of a search nobody wants any more
-    /// would grow the list for good, up to the cap. The epoch bump drops its result and
-    /// stops the walk (`history_job`), and `history_inflight` is cleared because no
-    /// result of the current epoch is coming. Only the reveal's OWN load is ever
-    /// abandoned: any other dispatch clears `reveal_walk`, so a load the reveal merely
-    /// waits on is never lost.
-    fn keep_or_abandon_reveal_walk(&mut self, walk: &str) {
-        let q = self.search_text.to_lowercase();
-        let wanted = self.sha_reveal == Some(ShaReveal::Queued)
-            && sha_query(&q).is_some_and(|q| q.starts_with(walk) || walk.starts_with(q));
-        if wanted {
-            return;
-        }
-        self.reveal_walk = None;
-        self.history_epoch.bump();
-        self.history_inflight = false;
-        // It waited on the walk just abandoned, and nothing else is in flight now.
-        if self.sha_reveal == Some(ShaReveal::Queued) {
-            self.reveal_unloaded_sha();
-        }
-    }
-
-    /// Load the rows down to the first commit past the loaded ones whose hash starts
-    /// with the query, so the search can select it. The history only loads a window
-    /// at a time, so without this a hash a few thousand commits down matches nothing
-    /// until the reader has scrolled that far.
-    ///
-    /// A no-op unless the query is SHA-shaped, no loaded row matched it, and the list
-    /// on screen is the real one. A provisional list cannot be extended, and before
-    /// the startup list lands there is nothing to extend; `install_startup_history`
-    /// runs this again for both. Only plain scopes are searched. A path filter's
-    /// rewrite and the reflog's numbering are whole-list computations with no prefix
-    /// to resume, so they keep today's "no match".
-    ///
-    /// Two routes reach the same `Extend`. With the walk's oids cached, the position
-    /// is looked up and the page served from the cache; without them (the lazy walk
-    /// caches none), a `Seek` resumes the walk on a worker to find it.
+    /// Look for a hash query past the loaded rows (`HistoryLoader::look`).
     fn reveal_unloaded_sha(&mut self) {
-        let q = self.search_text.to_lowercase();
-        let Some(prefix) = sha_query(&q) else { return };
-        if !self.search_matches.is_empty()
-            || self.scope.reflog
-            || !self.scope.paths.is_empty()
-            || self.pending_history.is_some()
-            || self.history_is_provisional
-        {
-            return;
-        }
-        let known_absent = self
-            .absent_prefix
-            .as_deref()
-            .is_some_and(|absent| prefix.starts_with(absent));
-        // Every commit is already a row and none matched, or a shorter prefix of this
-        // one is in no commit at all.
-        if self.all_loaded || known_absent {
-            self.record_miss(SeekMiss::Absent);
-            return;
-        }
-        if self.history_inflight {
-            self.sha_reveal = Some(ShaReveal::Queued);
-            return;
-        }
-        let Some(last_real) = self.commits.iter().rev().find(|c| is_real_commit(c.oid)) else {
-            return;
-        };
-        let skip = real_commit_count(&self.commits);
-        let cap = seek_cap();
-        let kind = if let Some(oids) = self.history_oids.as_deref() {
-            let searched = &oids[..oids.len().min(cap)];
-            let Some(position) = history_position(searched, prefix, skip) else {
-                // A cache shorter than the cap is the whole history; one that
-                // reached it stopped where the walk did.
-                let miss = if oids.len() >= cap {
-                    SeekMiss::Capped
-                } else {
-                    SeekMiss::Absent
-                };
-                self.record_miss(miss);
-                return;
-            };
-            // Through the match and a page past it, so it can be centred rather than
-            // sit on the last row. A cache that ends sooner hands over a short page,
-            // which reads as the end of the history only where the cache is complete
-            // (`next_history_page`).
-            let max_new = position + 1 - skip + LOAD_BATCH;
-            next_history_page(Some(oids), skip, last_real.oid, max_new)
-        } else {
-            HistoryJobKind::Seek {
-                prefix: prefix.to_string(),
-                skip,
-                expect_last: last_real.oid,
-                cap,
-            }
-        };
-        self.dispatch_history_load(kind);
-        self.sha_reveal = Some(ShaReveal::Searching);
-        self.reveal_walk = Some(prefix.to_string());
+        let query = self.search_text.to_lowercase();
+        let dispatch = self.history.look(&self.history_rows(&query));
+        self.send_history_load(dispatch);
     }
 
-    /// What the search bar says in place of the match count while a hash is searched
-    /// for past the loaded rows, or once that search came back without it.
-    fn reveal_status(&self) -> Option<String> {
-        self.sha_reveal.map(|reveal| match reveal {
-            ShaReveal::Queued | ShaReveal::Searching | ShaReveal::Retrying => {
-                "searching history…".to_string()
-            }
-            ShaReveal::Missed(SeekMiss::Absent) => "not in this history".to_string(),
-            ShaReveal::Missed(SeekMiss::Capped) => {
-                format!("not in the first {} commits", digits_grouped(seek_cap()))
-            }
-        })
-    }
-
-    /// The search came back without the commit: say so, and remember an absent
-    /// prefix so that typing more of it walks nothing (`absent_prefix`).
-    fn record_miss(&mut self, miss: SeekMiss) {
-        if miss == SeekMiss::Absent
-            && let Some(query) = sha_query(&self.search_text.to_lowercase())
-            // Keep the SHORTER prefix: it answers for every query the longer one
-            // does, and for the ones backspacing returns to as well.
-            && !self
-                .absent_prefix
-                .as_deref()
-                .is_some_and(|absent| query.starts_with(absent))
-        {
-            self.absent_prefix = Some(query.to_string());
-        }
-        self.sha_reveal = Some(ShaReveal::Missed(miss));
-    }
-
-    /// A history result has landed while a reveal was pending: select the match it
-    /// brought, or look again.
-    ///
-    /// A reveal looks again when it was waiting on another load (`Queued`), and when
-    /// its own load was `lost`: the worker failed, or the walk no longer lined up and
-    /// a rebuild came back in its place. The second look after a loss is `Retrying`,
-    /// and a loss there ends the reveal. Every look is one dispatch for one landed
-    /// result, and only `Queued` (another load having landed) resets the retry, so a
-    /// load that keeps failing is retried once rather than once a frame.
-    fn finish_reveal(&mut self, reveal: ShaReveal, lost: bool) {
-        if !self.search_matches.is_empty() {
-            self.search_cursor = 0;
-            self.jump_to_current_match_deferred();
-            return;
-        }
-        match reveal {
-            ShaReveal::Queued => self.reveal_unloaded_sha(),
-            ShaReveal::Searching if lost => {
-                self.reveal_unloaded_sha();
-                if self.sha_reveal == Some(ShaReveal::Searching) {
-                    self.sha_reveal = Some(ShaReveal::Retrying);
-                }
-            }
-            ShaReveal::Searching | ShaReveal::Retrying | ShaReveal::Missed(_) => {}
+    /// What the history loader needs to know about the commit list, for `query`
+    /// (the search text, lowercased).
+    fn history_rows<'a>(&self, query: &'a str) -> history_loader::Rows<'a> {
+        history_loader::Rows {
+            query,
+            matched: !self.search_matches.is_empty(),
+            real: real_commit_count(&self.commits),
+            last_real: self
+                .commits
+                .iter()
+                .rev()
+                .find(|c| is_real_commit(c.oid))
+                .map(|c| c.oid),
+            // Not the provisional list, and not before the startup list has landed —
+            // `install_startup_history` looks again for both.
+            real_list: self.pending_history.is_none() && !self.history_is_provisional,
+            plain_scope: !self.scope.reflog && self.scope.paths.is_empty(),
         }
     }
 
@@ -5303,25 +5048,22 @@ impl GitkApp {
     /// `drain_history_results`. On thread-spawn failure the worker runs inline so the
     /// feature still works (accepting the UI stall).
     fn dispatch_history_load(&mut self, kind: HistoryJobKind) {
-        let epoch = self.history_epoch.bump();
-        self.history_inflight = true;
-        // This supersedes a reveal's load as surely as any other, so the reveal goes
-        // back to waiting, and runs again against whatever this one brings.
-        // `reveal_unloaded_sha` marks its own dispatch after this returns.
-        self.reveal_walk = None;
-        if matches!(
-            self.sha_reveal,
-            Some(ShaReveal::Searching | ShaReveal::Retrying)
-        ) {
-            self.sha_reveal = Some(ShaReveal::Queued);
-        }
+        let dispatch = self.history.dispatch(kind);
+        self.send_history_load(Some(dispatch));
+    }
+
+    /// Hand a load the history loader decided on to a worker.
+    fn send_history_load(&self, dispatch: Option<HistoryDispatch>) {
+        let Some(HistoryDispatch { kind, epoch }) = dispatch else {
+            return;
+        };
         // `kind` now carries a Vec (Hydrate's page), so the job builder clones it
         // rather than copying — the sync fallback below builds a second job.
         let make_job = |kind: HistoryJobKind| HistoryJob {
             scope: self.scope.clone(),
             kind,
             epoch,
-            current_epoch: self.history_epoch.clone(),
+            current_epoch: self.history.epoch().clone(),
             tx: self.history_load_tx.clone(),
             ctx: self.egui_ctx.clone(),
         };
@@ -5374,22 +5116,14 @@ impl GitkApp {
     /// computed. Results superseded by a newer dispatch are dropped.
     fn drain_history_results(&mut self) {
         while let Ok(result) = self.history_load_rx.try_recv() {
-            if !self.history_epoch.is_current(result.epoch) {
+            let query = self.search_text.to_lowercase();
+            let landing = history_loader::Landing::of(result.load.as_ref());
+            let Some(arrival) = self.history.arrive(result.epoch, landing, &query) else {
                 // Superseded; the newer dispatch is still in flight. Logged: the
                 // walk this result came from was wasted work.
                 log::debug!("history-load: drop superseded result");
                 continue;
-            }
-            self.history_inflight = false;
-            // Every result that lands ends a pending reveal: its own result brings
-            // the match or the miss, and any other load leaves it to look again.
-            let mut reveal = self.sha_reveal.take();
-            // The prefix this result was walked for, when it is the reveal's own.
-            let walk = self.reveal_walk.take();
-            // A failed load, or a rebuild in place of the page the reveal asked for
-            // (its walk no longer lined up), brought it nothing to select.
-            let rebuilt = matches!(result.load, Some(HistoryLoad::Rebuild { .. }));
-            let lost = rebuilt || result.load.is_none();
+            };
             // A failed worker (logged there) leaves the commit list alone — a
             // scroll re-triggers the extension — but the diff refresh below still
             // has to run. The reload `drain_apply_results` armed is the ONLY
@@ -5399,26 +5133,8 @@ impl GitkApp {
             // changed, and clicking Revert again would then fail with "no longer
             // matches that commit".
             match result.load {
-                None => {}
-                Some(HistoryLoad::Missed(miss)) => {
-                    // Only the reveal that is still waiting on it gets to say so; a
-                    // miss for text since retyped is nobody's answer. Unless the text
-                    // only grew: a walk kept across the keystrokes that typed more of
-                    // its hash found no commit with the shorter prefix, so none has
-                    // the longer one either, absent or within the cap alike.
-                    let answers = match reveal {
-                        Some(ShaReveal::Searching | ShaReveal::Retrying) => true,
-                        Some(ShaReveal::Queued) => walk.as_deref().is_some_and(|w| {
-                            sha_query(&self.search_text.to_lowercase())
-                                .is_some_and(|q| q.starts_with(w))
-                        }),
-                        Some(ShaReveal::Missed(_)) | None => false,
-                    };
-                    if answers {
-                        self.record_miss(miss);
-                        reveal = self.sha_reveal;
-                    }
-                }
+                // A miss is the reveal's alone, and `arrive` has taken it.
+                None | Some(HistoryLoad::Missed(_)) => {}
                 Some(HistoryLoad::Extend { new, max_new }) => {
                     let requested = real_commit_count(&self.commits) + max_new;
                     self.append_commits(new, requested);
@@ -5442,17 +5158,11 @@ impl GitkApp {
                     self.pending_history = None;
                     self.pending_provisional = None;
                     self.history_is_provisional = false;
-                    // A new history may hold what the old one lacked.
-                    self.absent_prefix = None;
                     let previous_oid = self.selected_oid();
                     let previous_index = self.selected;
                     self.commits = commits;
-                    // Assigned, not merged: the rebuilt rows and the cached oids
-                    // must describe the same walk, and a `None` here (reflog, path
-                    // filter) means this scope has no cacheable prefix — keeping an
-                    // older list would leave `next_history_page` serving pages for
-                    // a history nobody is looking at.
-                    self.history_oids = oids;
+                    // The cached oids describe this walk now (`HistoryLoader::rebuilt`).
+                    self.history.rebuilt(oids);
                     self.install_derived(*derived);
                     self.refresh_scope_notice(&tip);
                     self.finish_resync(count, None, previous_oid, previous_index);
@@ -5464,39 +5174,13 @@ impl GitkApp {
             self.load_selected_diff();
             // After the refresh, so a revealed match's diff waits out the search
             // debounce like any other keystroke's.
-            match reveal {
-                Some(reveal @ (ShaReveal::Queued | ShaReveal::Searching | ShaReveal::Retrying)) => {
-                    self.finish_reveal(reveal, lost);
-                }
-                Some(missed @ ShaReveal::Missed(miss)) => {
-                    if !self.search_matches.is_empty() {
-                        // The query matches a loaded row now, so the miss is no longer
-                        // true. A rebuild that loaded the commit gets the reveal's
-                        // jump; an extension only adds rows below, and does not move
-                        // the reader.
-                        if rebuilt {
-                            self.search_cursor = 0;
-                            self.jump_to_current_match_deferred();
-                        }
-                    } else if rebuilt && miss == SeekMiss::Absent {
-                        // An absent hash may be among the new commits.
-                        self.reveal_unloaded_sha();
-                    } else {
-                        // Still the answer. An extension or a failed load changes no
-                        // history; a capped answer survives a rebuild because new
-                        // commits almost never move it, and asking again would walk
-                        // up to the cap on every `.git` change.
-                        self.sha_reveal = Some(missed);
-                    }
-                }
-                // Nothing was pending, but a rebuild installs a new history, as
-                // `install_startup_history` does. A hash typed before the real list
-                // arrived was not looked for yet: a watcher rebuild can retire the
-                // startup walk, so `install_startup_history` never runs to look for
-                // it.
-                None if rebuilt => self.reveal_unloaded_sha(),
-                None => {}
+            let query = self.search_text.to_lowercase();
+            let settle = self.history.settle(arrival, &self.history_rows(&query));
+            if settle.jump {
+                self.search_cursor = 0;
+                self.jump_to_current_match_deferred();
             }
+            self.send_history_load(settle.dispatch);
         }
     }
 
@@ -5577,7 +5261,8 @@ impl GitkApp {
             );
         }
         self.commits.extend(new);
-        self.all_loaded = real_commit_count(&self.commits) < requested;
+        self.history
+            .loaded(real_commit_count(&self.commits), requested);
         // The tail can extend the selected branch's ancestry — recompute the
         // highlight through the same path a selection takes (mirroring
         // finish_resync, including its select-row-0 fallback).
@@ -5619,7 +5304,7 @@ impl GitkApp {
     ) {
         // `count` budgets real commits; compare against the real count so the virtual
         // rows don't make a fully-loaded history read as "more available".
-        self.all_loaded = real_commit_count(&self.commits) < count;
+        self.history.loaded(real_commit_count(&self.commits), count);
         self.refresh_search_matches();
 
         // Reflog entries routinely share oids (reset-and-back, amends), so restoring
@@ -6743,20 +6428,10 @@ impl GitkApp {
                         // approximate, and `load_commits_tail` resumes by skipping a
                         // prefix it assumes the real walk produced. The real walk is
                         // already in flight and replaces the whole list.
-                        if !self.all_loaded
-                            && !self.history_is_provisional
-                            && last_row + 50 >= num_commits
-                            && !self.history_inflight
-                            && let Some(last_real) =
-                                self.commits.iter().rev().find(|c| is_real_commit(c.oid))
-                        {
-                            let skip = real_commit_count(&self.commits);
-                            self.dispatch_history_load(next_history_page(
-                                self.history_oids.as_deref(),
-                                skip,
-                                last_real.oid,
-                                LOAD_BATCH,
-                            ));
+                        if last_row + 50 >= num_commits {
+                            let query = self.search_text.to_lowercase();
+                            let page = self.history.page(&self.history_rows(&query));
+                            self.send_history_load(page);
                         }
                     });
             });
@@ -7256,21 +6931,20 @@ impl GitkApp {
         if !provisional {
             self.refresh_scope_notice(&tip);
         }
-        // A provisional list is never "all there is", however short: the real walk
-        // decides that. Leaving it true would also let the scroll extension run
-        // against a prefix load_commits_tail cannot resume from.
-        self.all_loaded = !provisional && real_commit_count(&self.commits) < INITIAL_COMMITS;
+        // Never "all there is" if provisional, and no cached walk — see
+        // `HistoryLoader::installed_startup`.
+        self.history.installed_startup(
+            provisional,
+            real_commit_count(&self.commits),
+            INITIAL_COMMITS,
+            oids,
+        );
         self.history_is_provisional = provisional;
-        // A provisional list has no cacheable walk behind it; the real one that
-        // replaces it brings the oids with it.
-        self.history_oids = oids;
         // A query typed while the list was empty matched nothing; re-run it now
         // that there are rows to match — and, for a hash none of them holds, look
         // past them, which `reveal_unloaded_sha` declined to do before the real list
-        // was here. Any reveal state was about the list this one replaces.
+        // was here.
         self.refresh_search_matches();
-        self.sha_reveal = None;
-        self.absent_prefix = None;
         self.reveal_unloaded_sha();
         // The selection, and with it the branch highlight, which holds row INDICES.
         // This list is a different list: the real one prepends the working-tree rows
@@ -8068,7 +7742,7 @@ impl eframe::App for GitkApp {
                     let ui_font = self.fonts.font_id(Role::Ui);
                     // Leave space for the match count, or for the reveal's status, which
                     // can be wider than it.
-                    let reserve = self.reveal_status().map_or(120.0, |status| {
+                    let reserve = self.history.status().map_or(120.0, |status| {
                         f32::max(120.0, text_width(ui.painter(), &status, &ui_font) + 16.0)
                     });
                     let avail = ui.available_width() - reserve;
@@ -8092,7 +7766,7 @@ impl eframe::App for GitkApp {
                         resp.request_focus();
                     }
                     let count = if self.search_matches.is_empty() {
-                        self.reveal_status()
+                        self.history.status()
                     } else {
                         Some(format!(
                             "{}/{}",
@@ -8777,7 +8451,8 @@ mod tests {
     use super::*;
     use crate::diff::{DiffLine, RowSpans};
     use crate::diff_highlight::{file_fully_highlighted, pending_files, pick_file, requeue_file};
-    use crate::history::load_commits;
+    use crate::history::{SeekMiss, load_commits};
+    use crate::history_loader::ShaReveal;
     use crate::test_repo::{
         commit_file, commit_index, commit_rename, rename_file, temp_repo, write_commit_graph,
     };
@@ -10659,18 +10334,6 @@ mod tests {
     }
 
     thread_local! {
-        /// Set by `with_seek_cap` while a test wants a hash search to stop early.
-        /// Read by `seek_cap` on the UI thread, which in a headless test is the
-        /// test's own.
-        static FORCE_SEEK_CAP: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
-    }
-
-    /// The forced hash-search cap, if a test is asking for one.
-    pub fn forced_seek_cap() -> Option<usize> {
-        FORCE_SEEK_CAP.with(std::cell::Cell::get)
-    }
-
-    thread_local! {
         /// Set by `with_pass_thread_refused` while a test wants a highlight pass to find
         /// no thread of its own. Read by `pass_thread_refused` on the UI thread, which in
         /// a headless test is the test's own.
@@ -10694,20 +10357,6 @@ mod tests {
         }
         let _restore = Restore(FORCE_PASS_THREAD_REFUSED.with(std::cell::Cell::get));
         FORCE_PASS_THREAD_REFUSED.with(|c| c.set(true));
-        f()
-    }
-
-    /// Run `f` with every hash search it starts stopping at `cap` oids. Restores the
-    /// previous setting on the way out, panic included, as `with_build_limits` does.
-    fn with_seek_cap<T>(cap: usize, f: impl FnOnce() -> T) -> T {
-        struct Restore(Option<usize>);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                FORCE_SEEK_CAP.with(|c| c.set(self.0));
-            }
-        }
-        let _restore = Restore(FORCE_SEEK_CAP.with(std::cell::Cell::get));
-        FORCE_SEEK_CAP.with(|c| c.set(Some(cap)));
         f()
     }
 
@@ -12308,51 +11957,6 @@ mod tests {
         assert!(!data.lines.is_empty());
     }
 
-    #[test]
-    fn a_sha_query_is_seven_to_forty_hex_characters() {
-        assert_eq!(
-            sha_query("20b175"),
-            None,
-            "six is short of git's abbreviation"
-        );
-        assert_eq!(sha_query("20b1752"), Some("20b1752"));
-        assert_eq!(sha_query(&"a".repeat(40)), Some("a".repeat(40).as_str()));
-        assert_eq!(sha_query(&"a".repeat(41)), None, "longer than any oid");
-        assert_eq!(sha_query("20b175g"), None, "not hex");
-        assert_eq!(sha_query("20b1752 "), None, "a space is not hex either");
-    }
-
-    #[test]
-    fn a_history_position_is_the_first_match_at_or_after_from() {
-        let oids: Vec<git2::Oid> = [
-            "aaaa000000000000000000000000000000000000",
-            "bbbb000000000000000000000000000000000000",
-            "aaaa111111111111111111111111111111111111",
-            "cccc000000000000000000000000000000000000",
-        ]
-        .iter()
-        .map(|h| git2::Oid::from_str(h).unwrap())
-        .collect();
-        assert_eq!(history_position(&oids, "aaaa", 0), Some(0));
-        assert_eq!(
-            history_position(&oids, "aaaa", 1),
-            Some(2),
-            "a match before `from` is already loaded and not the one wanted"
-        );
-        assert_eq!(history_position(&oids, "cccc", 3), Some(3));
-        assert_eq!(history_position(&oids, "dddd", 0), None);
-        assert_eq!(history_position(&oids, "aaaa", 9), None, "past the end");
-    }
-
-    #[test]
-    fn digits_are_grouped_in_thousands() {
-        assert_eq!(digits_grouped(0), "0");
-        assert_eq!(digits_grouped(210), "210");
-        assert_eq!(digits_grouped(1_000), "1,000");
-        assert_eq!(digits_grouped(HISTORY_OID_CAP), "200,000");
-        assert_eq!(digits_grouped(1_234_567), "1,234,567");
-    }
-
     /// Where a reveal fixture's target sits in the walk: past the startup window and
     /// inside the history, so it is reachable but not loaded.
     const REVEAL_TARGET_POSITION: usize = INITIAL_COMMITS + 40;
@@ -12398,7 +12002,7 @@ mod tests {
             h.frame();
         }
         assert_eq!(
-            h.app.history_oids.is_some(),
+            h.app.history.cached(),
             cached,
             "the route under test: a plain walk caches its oids, the lazy one does not"
         );
@@ -12474,7 +12078,11 @@ mod tests {
             Some((idx, Some(egui::Align::Center))),
             "the list is told to centre the match"
         );
-        assert_eq!(h.app.sha_reveal, None, "the pending reveal is cleared");
+        assert_eq!(
+            h.app.history.reveal(),
+            None,
+            "the pending reveal is cleared"
+        );
         assert_eq!(h.app.search_matches.get(h.app.search_cursor), Some(&idx));
         assert_centred_on_screen(h, idx);
     }
@@ -12549,8 +12157,11 @@ mod tests {
         );
 
         search(&mut h, &target.to_string()[..8]);
-        assert_eq!(h.app.sha_reveal, Some(ShaReveal::Searching));
-        assert_eq!(h.app.reveal_status().as_deref(), Some("searching history…"));
+        assert_eq!(h.app.history.reveal(), Some(ShaReveal::Searching));
+        assert_eq!(
+            h.app.history.status().as_deref(),
+            Some("searching history…")
+        );
         let polls = poll_history(&mut h, |a| a.selected_oid() == Some(target));
         assert!(
             polls.is_some(),
@@ -12562,7 +12173,7 @@ mod tests {
             "graph={graph} len={len}: loaded through the match and a page past it"
         );
         assert_eq!(
-            h.app.all_loaded,
+            h.app.history.all_loaded(),
             len <= reveal_loads(position),
             "graph={graph} len={len}: the list is complete only if the history ended"
         );
@@ -12574,34 +12185,6 @@ mod tests {
         assert_revealed(&mut h, target);
     }
 
-    /// A hash no commit has is answered from the cache with no load at all, because a
-    /// complete cache is the whole history.
-    #[test]
-    fn a_hash_in_no_commit_is_answered_from_the_cache_without_a_load() {
-        let (dir, walk) = reveal_fixture(false);
-        let mut h = open_fixture(&dir, cli::Scope::default(), true);
-        let rows = h.app.commits.len();
-        let absent = "deadbeefdeadbeef";
-        assert!(
-            !walk.iter().any(|&o| oid_hex_starts_with(o, absent)),
-            "control: no commit has the hash"
-        );
-
-        search(&mut h, absent);
-        assert!(!h.app.history_inflight, "no load was dispatched");
-        assert_eq!(h.app.sha_reveal, Some(ShaReveal::Missed(SeekMiss::Absent)));
-        assert_eq!(
-            h.app.reveal_status().as_deref(),
-            Some("not in this history")
-        );
-        for _ in 0..3 {
-            h.frame();
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        assert!(!h.app.history_inflight);
-        assert_eq!(h.app.commits.len(), rows, "nothing was appended");
-    }
-
     /// With no cache, the same answer takes a walk to the end of the history, and
     /// appends nothing.
     #[test]
@@ -12611,14 +12194,17 @@ mod tests {
         let rows = h.app.commits.len();
 
         search(&mut h, "deadbeefdeadbeef");
-        assert_eq!(h.app.sha_reveal, Some(ShaReveal::Searching));
+        assert_eq!(h.app.history.reveal(), Some(ShaReveal::Searching));
         assert!(
-            poll_history(&mut h, |a| a.sha_reveal != Some(ShaReveal::Searching)).is_some(),
+            poll_history(&mut h, |a| a.history.reveal() != Some(ShaReveal::Searching)).is_some(),
             "the walk never answered"
         );
-        assert_eq!(h.app.sha_reveal, Some(ShaReveal::Missed(SeekMiss::Absent)));
         assert_eq!(
-            h.app.reveal_status().as_deref(),
+            h.app.history.reveal(),
+            Some(ShaReveal::Missed(SeekMiss::Absent))
+        );
+        assert_eq!(
+            h.app.history.status().as_deref(),
             Some("not in this history")
         );
         assert_eq!(h.app.commits.len(), rows, "nothing was appended");
@@ -12629,7 +12215,7 @@ mod tests {
     #[test]
     fn a_hash_past_the_cap_says_how_far_the_search_looked() {
         for graph in [false, true] {
-            with_seek_cap(INITIAL_COMMITS + 10, || {
+            history_loader::with_seek_cap(INITIAL_COMMITS + 10, || {
                 let (dir, walk) = reveal_fixture(graph);
                 let mut h = open_fixture(&dir, cli::Scope::default(), !graph);
                 let rows = h.app.commits.len();
@@ -12637,35 +12223,23 @@ mod tests {
                 search(&mut h, &walk[REVEAL_TARGET_POSITION].to_string()[..8]);
                 assert!(
                     poll_history(&mut h, |a| !matches!(
-                        a.sha_reveal,
+                        a.history.reveal(),
                         Some(ShaReveal::Searching | ShaReveal::Queued)
                     ))
                     .is_some(),
                     "graph={graph}: the search never answered"
                 );
-                assert_eq!(h.app.sha_reveal, Some(ShaReveal::Missed(SeekMiss::Capped)));
                 assert_eq!(
-                    h.app.reveal_status().as_deref(),
+                    h.app.history.reveal(),
+                    Some(ShaReveal::Missed(SeekMiss::Capped))
+                );
+                assert_eq!(
+                    h.app.history.status().as_deref(),
                     Some("not in the first 210 commits")
                 );
                 assert_eq!(h.app.commits.len(), rows, "graph={graph}: nothing appended");
             });
         }
-    }
-
-    /// A hash already on screen is today's search: found among the loaded rows, with
-    /// no load and no reveal.
-    #[test]
-    fn a_hash_of_a_loaded_row_needs_no_load() {
-        let (dir, walk) = reveal_fixture(false);
-        let mut h = open_fixture(&dir, cli::Scope::default(), true);
-        let loaded = walk[10];
-
-        search(&mut h, &loaded.to_string()[..8]);
-        assert_eq!(h.app.selected_oid(), Some(loaded));
-        assert!(!h.app.history_inflight, "no load was dispatched");
-        assert_eq!(h.app.sha_reveal, None);
-        assert_eq!(h.app.reveal_status(), None);
     }
 
     /// A path-filtered scope has no cache and no walk to resume, so a hash past its
@@ -12683,8 +12257,8 @@ mod tests {
         assert!(!h.app.commit_index_by_oid.contains_key(&target));
 
         search(&mut h, &target.to_string()[..8]);
-        assert_eq!(h.app.sha_reveal, None);
-        assert!(!h.app.history_inflight, "no load was dispatched");
+        assert_eq!(h.app.history.reveal(), None);
+        assert!(!h.app.history.inflight(), "no load was dispatched");
         for _ in 0..3 {
             h.frame();
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -12711,12 +12285,12 @@ mod tests {
         commit_file(&repo, "f.txt", "moved\n", "moved");
 
         search(&mut h, &target.to_string()[..8]);
-        assert_eq!(h.app.sha_reveal, Some(ShaReveal::Searching));
+        assert_eq!(h.app.history.reveal(), Some(ShaReveal::Searching));
         assert!(
             poll_history(&mut h, |a| a.selected_oid() == Some(target)).is_some(),
             "the target was never selected after the rebuild"
         );
-        assert_eq!(h.app.sha_reveal, None);
+        assert_eq!(h.app.history.reveal(), None);
     }
 
     /// A hash search the reader abandons — the box cleared, or a word typed over the
@@ -12746,17 +12320,17 @@ mod tests {
         let rows = h.app.commits.len();
 
         search(&mut h, &hex[..8]);
-        assert_eq!(h.app.sha_reveal, Some(ShaReveal::Searching));
-        let walking = h.app.history_epoch.current();
+        assert_eq!(h.app.history.reveal(), Some(ShaReveal::Searching));
+        let walking = h.app.history.epoch().current();
         if kept_first {
             search(&mut h, &hex[..9]);
-            assert_eq!(h.app.history_epoch.current(), walking, "{case}: control");
+            assert_eq!(h.app.history.epoch().current(), walking, "{case}: control");
         }
         search(&mut h, typed_over);
-        assert_eq!(h.app.sha_reveal, None, "{case}");
-        assert_eq!(h.app.reveal_status(), None, "{case}");
+        assert_eq!(h.app.history.reveal(), None, "{case}");
+        assert_eq!(h.app.history.status(), None, "{case}");
         assert!(
-            !h.app.history_inflight,
+            !h.app.history.inflight(),
             "{case}: the extension's gate is open"
         );
 
@@ -12772,22 +12346,12 @@ mod tests {
         assert!(!h.app.commit_index_by_oid.contains_key(&target), "{case}");
 
         // The scroll extension, as the list dispatches it near its bottom.
-        let last = h
-            .app
-            .commits
-            .iter()
-            .rev()
-            .find(|c| is_real_commit(c.oid))
-            .unwrap()
-            .oid;
-        h.app.dispatch_history_load(next_history_page(
-            h.app.history_oids.as_deref(),
-            real_commit_count(&h.app.commits),
-            last,
-            LOAD_BATCH,
-        ));
+        let query = h.app.search_text.to_lowercase();
+        let page = h.app.history.page(&h.app.history_rows(&query));
+        assert!(page.is_some(), "{case}: the extension's gate is open");
+        h.app.send_history_load(page);
         assert!(
-            poll_history(&mut h, |a| !a.history_inflight).is_some(),
+            poll_history(&mut h, |a| !a.history.inflight()).is_some(),
             "{case}: the extension never landed"
         );
         assert_eq!(
@@ -12795,7 +12359,7 @@ mod tests {
             REVEAL_HISTORY,
             "{case}: the extension loaded the rest"
         );
-        assert!(h.app.all_loaded, "{case}");
+        assert!(h.app.history.all_loaded(), "{case}");
     }
 
     /// Typing more of a hash, or backspacing while it is still one, keeps the walk
@@ -12813,369 +12377,30 @@ mod tests {
                 let mut h = open_fixture(&dir, cli::Scope::default(), !graph);
 
                 search(&mut h, &hex[..8]);
-                let walking = h.app.history_epoch.current();
+                let walking = h.app.history.epoch().current();
                 search(&mut h, &hex[..len]);
                 assert!(
                     h.app.search_matches.is_empty(),
                     "control: no loaded row has the prefix"
                 );
                 assert_eq!(
-                    h.app.history_epoch.current(),
+                    h.app.history.epoch().current(),
                     walking,
                     "graph={graph} len={len}: the walk was kept, not restarted"
                 );
-                assert_eq!(h.app.sha_reveal, Some(ShaReveal::Queued));
-                assert!(h.app.history_inflight);
+                assert_eq!(h.app.history.reveal(), Some(ShaReveal::Queued));
+                assert!(h.app.history.inflight());
                 assert!(
                     poll_history(&mut h, |a| a.selected_oid() == Some(target)).is_some(),
                     "graph={graph} len={len}: the target was never selected"
                 );
                 assert_eq!(
-                    h.app.history_epoch.current(),
+                    h.app.history.epoch().current(),
                     walking,
                     "graph={graph} len={len}: from the kept walk's rows alone"
                 );
                 assert_revealed(&mut h, target);
             }
-        }
-    }
-
-    /// A kept walk that finds no commit with its prefix has found none with the
-    /// longer one typed since, so that answer is shown, and remembered, without a
-    /// second walk.
-    #[test]
-    fn typing_more_of_an_absent_hash_takes_its_walks_answer() {
-        let (dir, _walk) = reveal_fixture(true);
-        let mut h = open_fixture(&dir, cli::Scope::default(), false);
-        search(&mut h, "deadbeefdead");
-        let walking = h.app.history_epoch.current();
-        search(&mut h, "deadbeefdeadb");
-        assert_eq!(h.app.sha_reveal, Some(ShaReveal::Queued));
-        assert!(poll_history(&mut h, |a| !a.history_inflight).is_some());
-        assert_eq!(h.app.sha_reveal, Some(ShaReveal::Missed(SeekMiss::Absent)));
-        assert_eq!(h.app.history_epoch.current(), walking, "no second walk");
-        assert_eq!(h.app.absent_prefix.as_deref(), Some("deadbeefdeadb"));
-    }
-
-    /// Land a failed history load (a worker that reported no result) on a reveal in
-    /// the given state, as the result of the load it is waiting on. Returns the epoch
-    /// it landed under.
-    fn land_failed_load(h: &mut HeadlessApp, reveal: ShaReveal) -> u64 {
-        let epoch = h.app.history_epoch.bump();
-        h.app.history_inflight = true;
-        h.app.sha_reveal = Some(reveal);
-        h.app
-            .history_load_tx
-            .send(HistoryResult { epoch, load: None })
-            .unwrap();
-        h.app.drain_history_results();
-        epoch
-    }
-
-    /// A reveal whose load fails is retried, once: the retry reaches the target, and
-    /// a retry that fails too ends the reveal with no further load. A failure that
-    /// re-dispatched every time would re-walk on every frame for as long as the
-    /// worker kept failing.
-    #[test]
-    fn a_failed_reveal_load_is_retried_once() {
-        let (dir, walk) = reveal_fixture(true);
-        let target = walk[REVEAL_TARGET_POSITION];
-        let mut h = open_fixture(&dir, cli::Scope::default(), false);
-        h.app.search_text = target.to_string()[..8].to_string();
-
-        // What the first loss leaves is asserted by the dispatch it makes, not by the
-        // `Retrying` state: the drain keeps receiving, so a retry whose worker finishes
-        // before the drain's next `try_recv` lands in the SAME call, and the reveal is
-        // already answered when this returns. The epoch moves synchronously.
-        let failed = land_failed_load(&mut h, ShaReveal::Searching);
-        assert_ne!(
-            h.app.history_epoch.current(),
-            failed,
-            "the retry dispatched a real load"
-        );
-        assert!(
-            poll_history(&mut h, |a| a.selected_oid() == Some(target)).is_some(),
-            "the retry never selected the target"
-        );
-
-        let mut h = open_fixture(&dir, cli::Scope::default(), false);
-        h.app.search_text = target.to_string()[..8].to_string();
-        let failed = land_failed_load(&mut h, ShaReveal::Retrying);
-        assert_eq!(h.app.sha_reveal, None, "a second loss ends the reveal");
-        assert_eq!(h.app.history_epoch.current(), failed, "no load dispatched");
-        assert!(!h.app.history_inflight, "and dispatches nothing");
-    }
-
-    /// A hash typed while the startup walk is still pending is not looked for yet.
-    /// When that walk is then replaced by a rebuild (a watcher reload retires it),
-    /// `install_startup_history` never runs, so the rebuild has to look instead.
-    #[test]
-    fn a_hash_typed_before_the_list_is_revealed_by_the_rebuild_that_replaces_it() {
-        let (dir, walk) = reveal_fixture(true);
-        let target = walk[REVEAL_TARGET_POSITION];
-        let mut h = open_fixture(&dir, cli::Scope::default(), false);
-        let (_walking, pending) = mpsc::channel();
-        h.app.pending_history = Some(pending);
-
-        search(&mut h, &target.to_string()[..8]);
-        assert_eq!(h.app.sha_reveal, None, "control: not before the real list");
-        h.app.dispatch_history_load(HistoryJobKind::Rebuild {
-            count: INITIAL_COMMITS,
-        });
-        assert!(
-            poll_history(&mut h, |a| a.selected_oid() == Some(target)).is_some(),
-            "the rebuild never revealed the target"
-        );
-    }
-
-    /// Wait for a walking reveal to answer.
-    fn poll_until_answered(h: &mut HeadlessApp) {
-        assert!(
-            poll_history(h, |a| !matches!(
-                a.sha_reveal,
-                Some(ShaReveal::Searching | ShaReveal::Retrying | ShaReveal::Queued)
-            ))
-            .is_some(),
-            "the search never answered"
-        );
-    }
-
-    /// A hash that extends one the whole history lacks is lacking too, so it is
-    /// answered without walking the history again: typing the rest of a missing hash
-    /// would otherwise walk it once a keystroke. A capped miss proves nothing about a
-    /// longer prefix past the cap, and a rebuilt history may hold what the old one
-    /// did not, so neither is remembered.
-    #[test]
-    fn an_absent_prefix_answers_its_extensions_without_a_walk() {
-        let (dir, _walk) = reveal_fixture(true);
-        let mut h = open_fixture(&dir, cli::Scope::default(), false);
-
-        search(&mut h, "deadbeefdead");
-        poll_until_answered(&mut h);
-        assert_eq!(h.app.sha_reveal, Some(ShaReveal::Missed(SeekMiss::Absent)));
-
-        search(&mut h, "deadbeefdeadb");
-        assert_eq!(h.app.sha_reveal, Some(ShaReveal::Missed(SeekMiss::Absent)));
-        assert!(!h.app.history_inflight, "an extension walks nothing");
-
-        search(&mut h, "deadbeefdeac");
-        assert_eq!(
-            h.app.sha_reveal,
-            Some(ShaReveal::Searching),
-            "control: a different prefix still walks"
-        );
-        poll_until_answered(&mut h);
-
-        // A rebuild replaces the history the answer was about.
-        search(&mut h, "");
-        h.app.dispatch_history_load(HistoryJobKind::Rebuild {
-            count: INITIAL_COMMITS,
-        });
-        assert!(poll_history(&mut h, |a| !a.history_inflight).is_some());
-        search(&mut h, "deadbeefdeac0");
-        assert_eq!(
-            h.app.sha_reveal,
-            Some(ShaReveal::Searching),
-            "the rebuild forgot the absent prefix"
-        );
-    }
-
-    /// Dispatch a rebuild, as a watcher reload does, and drain until it has landed
-    /// over the miss `shown`: the shown answer changed, or no load is in flight.
-    fn land_rebuild_over(h: &mut HeadlessApp, shown: SeekMiss) -> u64 {
-        h.app.dispatch_history_load(HistoryJobKind::Rebuild {
-            count: INITIAL_COMMITS,
-        });
-        let rebuild = h.app.history_epoch.current();
-        assert!(
-            poll_history(h, |a| a.sha_reveal != Some(ShaReveal::Missed(shown))
-                || !a.history_inflight)
-            .is_some(),
-            "the rebuild never landed"
-        );
-        rebuild
-    }
-
-    /// A rebuild is a new history. A commit absent from the old one may be in it, so
-    /// an absent hash is searched for again. A capped answer almost never changes,
-    /// and searching again is a walk of up to the cap per `.git` change, so it stays
-    /// on screen with no walk.
-    #[test]
-    fn a_rebuild_searches_an_absent_hash_again_but_keeps_a_capped_answer() {
-        let (dir, walk) = reveal_fixture(true);
-        let mut h = open_fixture(&dir, cli::Scope::default(), false);
-        search(&mut h, "deadbeefdead");
-        poll_until_answered(&mut h);
-        assert_eq!(h.app.sha_reveal, Some(ShaReveal::Missed(SeekMiss::Absent)));
-        // Asserted by the dispatch, not by `Searching`: the drain keeps receiving, so a
-        // re-search whose worker finishes before the drain's next `try_recv` lands in the
-        // SAME call, and the reveal is already answered again when this returns. The
-        // epoch moves synchronously.
-        let rebuild = land_rebuild_over(&mut h, SeekMiss::Absent);
-        assert_ne!(
-            h.app.history_epoch.current(),
-            rebuild,
-            "an absent hash is searched for in the rebuilt history"
-        );
-        poll_until_answered(&mut h);
-        assert_eq!(h.app.sha_reveal, Some(ShaReveal::Missed(SeekMiss::Absent)));
-
-        with_seek_cap(INITIAL_COMMITS + 10, || {
-            let mut h = open_fixture(&dir, cli::Scope::default(), false);
-            search(&mut h, &walk[REVEAL_TARGET_POSITION].to_string()[..8]);
-            poll_until_answered(&mut h);
-            assert_eq!(h.app.sha_reveal, Some(ShaReveal::Missed(SeekMiss::Capped)));
-            let rebuild = land_rebuild_over(&mut h, SeekMiss::Capped);
-            assert_eq!(
-                h.app.sha_reveal,
-                Some(ShaReveal::Missed(SeekMiss::Capped)),
-                "a capped answer stays on screen"
-            );
-            assert!(!h.app.history_inflight, "and is not walked for again");
-            assert_eq!(h.app.history_epoch.current(), rebuild, "no load dispatched");
-            search(&mut h, "");
-            assert_eq!(h.app.sha_reveal, None, "a text change still clears it");
-        });
-    }
-
-    /// The remembered absent prefix is the SHORTEST one found absent: extending it
-    /// answers without a walk, and backspacing back to it must too, which it would not
-    /// if each extension had replaced it with the longer query.
-    #[test]
-    fn backspacing_to_an_absent_prefix_walks_nothing() {
-        let (dir, _walk) = reveal_fixture(true);
-        let mut h = open_fixture(&dir, cli::Scope::default(), false);
-        search(&mut h, "deadbeefdead");
-        poll_until_answered(&mut h);
-        assert_eq!(h.app.sha_reveal, Some(ShaReveal::Missed(SeekMiss::Absent)));
-        search(&mut h, "deadbeefdeadbe");
-        assert!(
-            !h.app.history_inflight,
-            "control: an extension walks nothing"
-        );
-        search(&mut h, "deadbeefdead");
-        assert_eq!(h.app.sha_reveal, Some(ShaReveal::Missed(SeekMiss::Absent)));
-        assert!(!h.app.history_inflight, "backspacing walks nothing either");
-    }
-
-    /// A miss is an answer about the query and the history, so a load that changes
-    /// neither — a scroll extension, or a worker that failed — leaves it on screen.
-    #[test]
-    fn a_miss_survives_a_scroll_extension_and_a_failed_load() {
-        let (dir, _walk) = reveal_fixture(false);
-        let mut h = open_fixture(&dir, cli::Scope::default(), true);
-        search(&mut h, "deadbeefdead");
-        assert_eq!(h.app.sha_reveal, Some(ShaReveal::Missed(SeekMiss::Absent)));
-        let rows = h.app.commits.len();
-        let last = h
-            .app
-            .commits
-            .iter()
-            .rev()
-            .find(|c| is_real_commit(c.oid))
-            .unwrap()
-            .oid;
-        h.app.dispatch_history_load(HistoryJobKind::Extend {
-            skip: real_commit_count(&h.app.commits),
-            expect_last: last,
-            max_new: LOAD_BATCH,
-        });
-        assert!(poll_history(&mut h, |a| !a.history_inflight).is_some());
-        assert!(
-            h.app.commits.len() > rows,
-            "control: the extension appended rows"
-        );
-        assert_eq!(
-            h.app.reveal_status().as_deref(),
-            Some("not in this history")
-        );
-
-        let epoch = h.app.history_epoch.bump();
-        h.app.history_inflight = true;
-        h.app
-            .history_load_tx
-            .send(HistoryResult { epoch, load: None })
-            .unwrap();
-        h.app.drain_history_results();
-        assert_eq!(
-            h.app.reveal_status().as_deref(),
-            Some("not in this history")
-        );
-    }
-
-    /// A capped answer is kept across a rebuild only while it is still true of the
-    /// list: a rebuild that loads the commit replaces it with the match, selected and
-    /// centred as a reveal would.
-    #[test]
-    fn a_rebuild_that_loads_a_capped_hash_jumps_to_it() {
-        with_seek_cap(INITIAL_COMMITS + 10, || {
-            let (dir, walk) = reveal_fixture(true);
-            let target = walk[REVEAL_TARGET_POSITION];
-            let mut h = open_fixture(&dir, cli::Scope::default(), false);
-            search(&mut h, &target.to_string()[..8]);
-            poll_until_answered(&mut h);
-            assert_eq!(h.app.sha_reveal, Some(ShaReveal::Missed(SeekMiss::Capped)));
-
-            h.app.dispatch_history_load(HistoryJobKind::Rebuild {
-                count: REVEAL_HISTORY,
-            });
-            assert!(
-                poll_history(&mut h, |a| a.selected_oid() == Some(target)).is_some(),
-                "the rebuilt list's match was never selected"
-            );
-            let idx = h.app.commit_index_by_oid[&target];
-            assert_eq!(
-                h.app.graph_scroll_to,
-                Some((idx, Some(egui::Align::Center)))
-            );
-            assert_eq!(h.app.sha_reveal, None, "the capped answer is gone");
-        });
-    }
-
-    /// The cap is not remembered: a longer prefix of a capped miss is searched again.
-    #[test]
-    fn a_capped_prefix_is_not_remembered() {
-        with_seek_cap(INITIAL_COMMITS + 10, || {
-            let (dir, walk) = reveal_fixture(true);
-            let mut h = open_fixture(&dir, cli::Scope::default(), false);
-            let hex = walk[REVEAL_TARGET_POSITION].to_string();
-
-            search(&mut h, &hex[..8]);
-            poll_until_answered(&mut h);
-            assert_eq!(h.app.sha_reveal, Some(ShaReveal::Missed(SeekMiss::Capped)));
-            search(&mut h, &hex[..9]);
-            assert_eq!(h.app.sha_reveal, Some(ShaReveal::Searching));
-        });
-    }
-
-    /// A reveal never supersedes another history load. A watcher rebuild superseded
-    /// that way would be lost, with nothing left to re-arm it. So a reveal typed while
-    /// a load is in flight waits for it, and a load dispatched over a reveal sends the
-    /// reveal back to waiting. Either way the target is reached once the other load
-    /// has landed.
-    #[test]
-    fn a_reveal_waits_for_a_history_load_already_in_flight() {
-        for reveal_first in [false, true] {
-            let (dir, walk) = reveal_fixture(true);
-            let target = walk[REVEAL_TARGET_POSITION];
-            let mut h = open_fixture(&dir, cli::Scope::default(), false);
-            let rebuild = HistoryJobKind::Rebuild {
-                count: INITIAL_COMMITS,
-            };
-            if reveal_first {
-                search(&mut h, &target.to_string()[..8]);
-                h.app.dispatch_history_load(rebuild);
-            } else {
-                h.app.dispatch_history_load(rebuild);
-                search(&mut h, &target.to_string()[..8]);
-            }
-            assert_eq!(h.app.sha_reveal, Some(ShaReveal::Queued));
-            assert_eq!(h.app.reveal_status().as_deref(), Some("searching history…"));
-            assert!(
-                poll_history(&mut h, |a| a.selected_oid() == Some(target)).is_some(),
-                "reveal_first={reveal_first}: the target was never selected"
-            );
-            assert_revealed(&mut h, target);
         }
     }
 

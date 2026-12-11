@@ -640,6 +640,9 @@ calls `load_selected_diff`, so comparing exactly there meant a theme, syntax or 
 reload followed by a scroll page unadopted the warm, missed it under the new key and built
 the same diff in the foreground beside it — both holding the blob, one result thrown away.
 The kept warm's result installs re-keyed like any span-moved arrival),
+`src/history_loader.rs` (`HistoryLoader`, the commit list's background loads — the
+epoch, the in-flight flag, the cached walk, whether the list is complete — and the
+**reveal** riding on them. Pure; see **Top panel**),
 `src/pane_position.rs` (`PanePosition`, the diff pane's **reading position**: the
 pending scroll target, the anchor across a same-row rebuild, each commit's remembered
 position, the sidebar's restore / offset / followed file, the published
@@ -1253,10 +1256,20 @@ sorted drivers keep the same rows with the same rewritten parents.
 ### UI (egui immediate mode)
 - **Top panel**: search bar (SHA/author/message/ref), Enter cycles matches, any keypress focuses search, graph auto-scrolls to match. A changed keystroke selects and centers its match instantly but defers the diff load behind `DIFF_LOAD_DEBOUNCE` (120ms of input pause), so typing a word doesn't spawn a diff worker per keystroke; Enter/arrow match-cycling and clicks load immediately, and any direct `load_selected_diff` cancels the pending debounced load. That timer is **one mechanism, not the search bar's own** — the toolbar's context wheel arms it too (`defer_diff_load`), because supersession drops a stale result but never cancels a running build: with the foreground workers free, a burst starts several complete `get_diff_data` runs on the one path deliberately unguarded by `probe_row_cost`, then refuses to cache any of them.
 
-  **A hash reaches past the loaded rows** (`reveal_unloaded_sha`). The list loads a
+  **A hash reaches past the loaded rows** — the **reveal**. Its state, and the
+  history-load protocol it rides on (the epoch, the in-flight flag, the cached walk,
+  whether the list is complete), are one module, `src/history_loader.rs`
+  (`HistoryLoader`): pure, told events with a `Rows` snapshot of the commit list —
+  `query_changed`, `page`, `look`, `dispatch`, `arrive` / `settle` around a landed
+  result's install, `loaded`, `rebuilt`, `installed_startup` — and answering
+  `HistoryDispatch`es for the app to send and a `Settle` saying whether to jump. Its
+  suite drives every rule below with fake oids and no repository; what stays in
+  `main`'s suite is what needs a real walk (the target found and centred on both
+  routes, the cap, a walk that moved, an abandoned walk's rows never appended, a kept
+  walk's rows found). The list loads a
   window at a time, so a hash a few thousand commits down used to match nothing until
   the reader had scrolled that far. Typing one now loads the rows down to it and
-  centres it. Four conditions gate it: the query is SHA-shaped (`sha_query`: 7–40 hex,
+  centres it. Four conditions gate it (`HistoryLoader::look`): the query is SHA-shaped (`sha_query`: 7–40 hex,
   where seven is git's abbreviation and the floor stops a hash being typed from
   loading per keystroke), no loaded row matched (a loaded match is always preferred),
   the scope is plain or `--all`, and the list is the real one (not provisional, not
@@ -1264,8 +1277,8 @@ sorted drivers keep the same rows with the same rewritten parents.
   `install_startup_history`, and the `Rebuild` arm of `drain_history_results`, since a
   watcher reload can retire the startup walk before it lands.
 
-  **There are two routes, because the lazy walk caches no oids.** With `history_oids`
-  present, `history_position` looks the hash up and `next_history_page` serves the
+  **There are two routes, because the lazy walk caches no oids.** With the walk's oids
+  cached, `history_position` looks the hash up and `next_history_page` serves the
   page. With none — every repository with a usable commit-graph, which is most of
   them — `HistoryJobKind::Seek` resumes the walk on a worker
   (`history::seek_commits_tail`) and scans for it. It skips and anchors through
@@ -1274,7 +1287,8 @@ sorted drivers keep the same rows with the same rewritten parents.
   through the match **and up to `LOAD_BATCH` past it**, so `append_commits` installs
   it and the pending reveal centres it. A load that stopped at the match would leave
   it on the last row, where it cannot be centred. The margin's `max_new` is the whole
-  ask, so a load cut short by the true end of the history latches `all_loaded`, and
+  ask, so a load cut short by the true end of the history latches the loader's
+  `all_loaded`, and
   only that one does. The cap bounds the search, not the margin: a page cut at the cap
   would come back short and read as the end of a history that goes on.
 
@@ -1282,7 +1296,7 @@ sorted drivers keep the same rows with the same rewritten parents.
   match count goes: `not in this history` for a complete search, `not in the first
   200,000 commits` for a capped one, and `searching history…` while in flight.
   `ShaReveal` is that state, in one field. An absent prefix is remembered
-  (`absent_prefix`) until the list is replaced, so typing the rest of a missing hash
+  until the list is replaced (a `Rebuilt` landing, or the startup install), so typing the rest of a missing hash
   walks nothing; a capped one is not, since it says nothing past the cap. The prefix
   kept is the shortest one found absent, so backspacing back to it walks nothing
   either. A miss stays on screen until the text or the history changes: a scroll
@@ -1301,8 +1315,8 @@ sorted drivers keep the same rows with the same rewritten parents.
   there needs a walk. So does finding it past the cap.
 
   **A search the reader abandons drops its own load; one still being typed keeps
-  it** (`keep_or_abandon_reveal_walk`, on every change to the search text).
-  `reveal_walk` holds the prefix the reveal's own load in flight is for, and any other
+  it** (`HistoryLoader::query_changed`, on every change to the search text).
+  The loader's `walk` holds the prefix the reveal's own load in flight is for, and any other
   dispatch clears it, so `Some` means the load in flight is the reveal's. The walk is
   kept when the new query still needs a load and it and the walk's prefix are
   prefixes of one another — typing more of the hash, or backspacing while it is still
@@ -1313,8 +1327,8 @@ sorted drivers keep the same rows with the same rewritten parents.
   prefix answers a query extending it (absent or capped alike) and is recorded as
   that query's. Anything else abandons the walk: appended, a walk toward the cap for
   a hash since cleared or typed over would grow the list for good, 200k rows and
-  ~120ms on the frame loop for nothing. Abandoning bumps `history_epoch` (its result
-  is dropped as superseded) and clears `history_inflight` (no current result is
+  ~120ms on the frame loop for nothing. Abandoning bumps the epoch (its result
+  is dropped as superseded) and clears the in-flight flag (no current result is
   coming, and the scroll extension's gate must not stay shut waiting for one). A load
   the reveal merely waits on is never abandoned. The two deep loads also stop
   themselves: `history_job` checks the job's own `current_epoch` per oid in a `Seek`
@@ -1327,7 +1341,7 @@ sorted drivers keep the same rows with the same rewritten parents.
   a large data repository at 1.6ms (release) for the 2,627 rows down to row 2,827, before the
   margin added a page to that. Extrapolated linearly, a reveal 200k rows deep costs
   ~120ms in one frame.
-- **Central panel**: commit graph + list (`show_commit_list`), virtualized with egui `show_rows` (same mechanism as the diff pane). Lazy loading: 200 initial, +500 on scroll-near-bottom — computed on a `gitkay-history-load` worker (never the frame loop), appended incrementally via `load_commits_tail` in the common plain scope, full background rebuild otherwise. The debounced git-watcher reload takes the same worker path. `history_epoch` supersedes stale results; both land in `drain_history_results`. An append installs through `append_commits` — O(tail), not O(history): the graph layout **resumes** from the stored `GraphLayoutState` (pipes + colour counter) and the lookup maps / search matches extend in place, leaving selection and scroll untouched. The resume is unsound when a previously out-of-scope merge parent lands in the tail (its already-laid-out merge row would gain a diagonal only a relayout can add) — `deferred_parents` tracks those and forces a full `resync_commits` then; `layout_resume_matches_full_layout` pins the parity. A rebuild arrives with its `DerivedHistory` already computed on the worker (`rebuild_load`), so the frame loop only installs it and restores the selection (`install_derived` + `finish_resync`)
+- **Central panel**: commit graph + list (`show_commit_list`), virtualized with egui `show_rows` (same mechanism as the diff pane). Lazy loading: 200 initial, +500 on scroll-near-bottom — computed on a `gitkay-history-load` worker (never the frame loop), appended incrementally via `load_commits_tail` in the common plain scope, full background rebuild otherwise. The debounced git-watcher reload takes the same worker path. The history loader's epoch supersedes stale results; both land in `drain_history_results`. An append installs through `append_commits` — O(tail), not O(history): the graph layout **resumes** from the stored `GraphLayoutState` (pipes + colour counter) and the lookup maps / search matches extend in place, leaving selection and scroll untouched. The resume is unsound when a previously out-of-scope merge parent lands in the tail (its already-laid-out merge row would gain a diagonal only a relayout can add) — `deferred_parents` tracks those and forces a full `resync_commits` then; `layout_resume_matches_full_layout` pins the parity. A rebuild arrives with its `DerivedHistory` already computed on the worker (`rebuild_load`), so the frame loop only installs it and restores the selection (`install_derived` + `finish_resync`)
 - **Scope notice**: why the view holds less than the command line asked for —
   `history::scope_notice`, pure, one phrasing for both the log line and the screen
   (`refresh_scope_notice` writes both, and
@@ -2600,7 +2614,13 @@ install of another diff or of the key on screen ending it — the warm drain's f
 sending falling back), and `arrival`'s table row by row — each row a baseline with its one
 deciding fact flipped, every drop with its reason, the precedence where two rows match,
 and the retired `warm_disposition` truth table ported whole),
-`pane_position` (driven through its events alone, with hand-built rows and no
+`history_loader` (driven through its events alone, with fake oids: the four gates, both
+routes, the answers given without a load, an absent prefix answering its extensions and
+backspacing while a capped one and a rebuilt history are not remembered, a walk kept
+while the query extends it and abandoned otherwise, waiting behind a load in flight, a
+lost load retried once, a miss standing until the history could have changed it, a hash
+typed before the list, and the next page's gates and end — each rule demonstrated
+caught by breaking it), `pane_position` (driven through its events alone, with hand-built rows and no
 repository: a switch restoring both panes and an unvisited commit opening at the top, a
 rebuild's anchor resolving and moving the remembered line with it, an anchor dropped by
 another row's install and by a kept one, every selection dropping the pending targets,

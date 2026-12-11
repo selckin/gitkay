@@ -242,7 +242,7 @@ pub fn diff_load_job(repo: &Repository, job: DiffLoadJob) {
 }
 
 /// What a background history load should produce.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub enum HistoryJobKind {
     /// Append up to `max_new` commits after the `skip`-long loaded prefix
     /// (anchored at `expect_last`, the last loaded real commit). Falls back to
