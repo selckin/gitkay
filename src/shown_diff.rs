@@ -198,8 +198,8 @@ impl ShownDiff {
     }
 
     /// The diff fell back to raw content for a file whose textconv driver failed.
-    pub const fn textconv_failed(&self) -> bool {
-        self.data.textconv_failed
+    pub fn outcome(&self) -> crate::diff::BuildOutcome {
+        self.data.outcome()
     }
 
     /// The sidebar's rows.
@@ -657,9 +657,7 @@ mod tests {
                 lines.push(DiffLine::new(*row, kind));
             }
         }
-        let mut data = DiffData::with_max_chars(DiffLines::from(lines), files, 40);
-        data.textconv_failed = true;
-        data
+        DiffData::with_max_chars(DiffLines::from(lines), files, 40).fell_back()
     }
 
     fn paths(shown: &ShownDiff) -> Vec<&str> {
@@ -723,7 +721,11 @@ mod tests {
         );
         assert!(Arc::ptr_eq(&back.files, &files));
         assert!(back.spans.is_set(1), "a revisit keeps its colour");
-        assert!(back.textconv_failed, "the fallback stays out of the cache");
+        assert_eq!(
+            back.outcome(),
+            crate::diff::BuildOutcome::FellBack,
+            "the fallback stays out of the cache"
+        );
         assert_eq!(back.max_chars, 40);
 
         assert!(shown.lines().is_empty() && shown.files().is_empty());

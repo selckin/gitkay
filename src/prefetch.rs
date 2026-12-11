@@ -27,8 +27,8 @@ use std::time::Duration;
 use git2::Repository;
 
 use crate::diff::{
-    self, CommitStats, DiffData, DiffSettings, FileEntry, RowScope, StatsWant, commit_stats,
-    is_real_commit,
+    self, BuildOutcome, CommitStats, DiffData, DiffSettings, FileEntry, RowScope, StatsWant,
+    commit_stats, is_real_commit,
 };
 use crate::diff_highlight::{ColourPass, HighlightBudget, Stopped, highlight_diff_within};
 use crate::diff_key::DiffCacheKey;
@@ -2482,7 +2482,14 @@ fn warm_row(
     // actively harmful here, because the rebuild re-runs the driver: with a command
     // this machine does not have, nothing ever stops failing and nothing rate-limits
     // the retry. So it is dropped and REMEMBERED, exactly as an oversized row is.
-    if data.textconv_failed {
+    //
+    // A FAILED build is not remembered: nothing about it says the next try fails too,
+    // and `arrival` drops its result on the UI side (`Drop(BuildFailed)`).
+    let fell_back = match data.outcome() {
+        BuildOutcome::FellBack => true,
+        BuildOutcome::Faithful | BuildOutcome::Failed => false,
+    };
+    if fell_back {
         log::debug!(
             "prefetch: drop {oid} ({lines} lines) — a textconv driver failed, so this \
              diff fell back to raw content; built in {built:?}"
@@ -2773,7 +2780,7 @@ mod tests {
     }
 
     /// A commit whose one delta is driven by a textconv command that fails, so its
-    /// diff falls back to raw content (`DiffData::textconv_failed`).
+    /// diff falls back to raw content (`BuildOutcome::FellBack`).
     fn failing_driver_fixture() -> WarmFixture {
         use crate::test_repo::{commit_bytes, write_driver};
         let (dir, repo) = temp_repo();
@@ -3141,8 +3148,9 @@ mod tests {
             .rx
             .try_recv()
             .expect("sent by the worker, before warm_row returned");
-        assert!(
-            got.data.textconv_failed,
+        assert_eq!(
+            got.data.outcome(),
+            BuildOutcome::FellBack,
             "control: the driver really failed"
         );
         assert!(!got.cacheable, "the cache must never hold it");
@@ -3165,6 +3173,38 @@ mod tests {
         let unconverted = start_warm(failing_driver_fixture(), roomy_limits(), false, |_| colour);
         assert!(matches!(unconverted.outcome, Outcome::Unconverted { .. }));
         assert!(unconverted.rx.try_recv().is_err(), "nothing sent");
+    }
+
+    /// A warm whose build FAILED is not remembered as unconverted: nothing about a
+    /// transient error says the next try fails too, so the row stays free to warm again.
+    /// Only a driver that failed is latched.
+    #[test]
+    fn a_failed_build_is_not_remembered_as_unconverted() {
+        // The commit's TREE is what goes: a blob that cannot be read only cuts the
+        // patch pass short, which is a diff that fell back, not one that failed.
+        let fx = WarmFixture {
+            probed: Some(cost(1)),
+            ..rust_fixture()
+        };
+        let tree = fx.repo.find_commit(fx.oid).unwrap().tree_id();
+        crate::test_repo::remove_loose_object(fx.dir.path(), tree);
+        // Reopened: the handle that wrote the tree still holds it in its object cache.
+        let fx = WarmFixture {
+            repo: crate::test_repo::open_repo(fx.dir.path()),
+            ..fx
+        };
+        let (colour, _held) = mpsc::channel();
+        let warm = start_warm(fx, roomy_limits(), true, |_| colour);
+        assert!(
+            !matches!(warm.outcome, Outcome::Unconverted { .. }),
+            "a failed build is not latched"
+        );
+        let got = warm.rx.try_recv().expect("an adopted warm is delivered");
+        assert_eq!(
+            got.data.outcome(),
+            BuildOutcome::Failed,
+            "control: the build really failed"
+        );
     }
 
     /// An adopted `Highlighted` warm skips the speculative colour pass: the WORKER sends

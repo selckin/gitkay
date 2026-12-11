@@ -742,7 +742,7 @@ uncoloured as it is accepted or before the next pass, waiting behind at most the
 progress. An uncacheable result is installed if still awaited and otherwise dropped
 (`arrival`, row 10), never cached by the drain; once installed it is the
 reader's diff, cached on stash like any diff they opened. An adopted `Unconverted` result is
-installed as the raw-content fallback (`textconv_failed` set), not retried — what a
+installed as the raw-content fallback (`BuildOutcome::FellBack`), not retried — what a
 foreground build would have shown. A warm nobody adopted still drops its oversized and
 unconverted rows on the worker. The PANE's side of adoption — when a click adopts a warm, how a wait on one ends, and the fallback when it ends undelivered — is `pane_loader`'s; see that module. A warm's colour pass is handed to the `gitkay-colour-{k}` tokenizer
 (`SPECULATIVE_TOKENIZERS`) together with the built diff and the row's in-flight claim, and
@@ -968,8 +968,19 @@ The big picture, ahead of the detail sections below:
   moved (repo changed) — callers then do a full walk
 - `build_ref_map()` — single pass over all refs, O(refs) instead of O(commits × refs)
 - `get_diff_data()` — diff lines with syntax classification + file list with per-file stats and line offsets.
-  **A git error inside a build returns `DiffData::empty()`, and `DiffData::build_failed` (no
-  rows — a real build always has its header) is the one test for it.** A failed build is kept
+  **What a finished build is worth is ONE question, `DiffData::outcome()`, with three
+  answers (`BuildOutcome`):** `Faithful`; `Failed` — a git error returned
+  `DiffData::empty()`, no rows where a real build always has its header; and `FellBack` —
+  rows, but a textconv driver could not be run or looked up, or an unreadable blob cut the
+  patch pass short. Every consumer matches all three with no `_` arm — `cache_diff`,
+  `worth_persisting`, `warm_row`, `built_stats`, the two arrival call sites and the git
+  reload — so a fourth kind does not compile until each decides what it means there; and
+  both caches log a refusal in one wording, `BuildOutcome::reason`. It was a public field
+  read in some places and a method in others, and adding the second kind meant finding
+  every site by hand. Two reactions differ on purpose, each stated on its arm:
+  `built_stats` counts a `FellBack` diff (the sidebar beside the cell shows the same
+  fallback), and `warm_row` latches only a `FellBack` row as unconverted (a `Failed` one
+  is a transient error with nothing to say about the next try). A failed build is kept
   out of the LRU (`cache_diff`), the persistent store (`worth_persisting`) and every stats
   harvest (`diff::built_stats`): served from any of them, a transient error (EMFILE, a pack
   replaced under `git gc`) became a blank pane on every revisit and a "0 files" cell that
@@ -2426,7 +2437,7 @@ The invariants:
   subprocess coming. `RowCostProbe::driven` routes it to the heavy lane and makes its
   stats job send a file count and stop, so no driver ever runs on the commit-list
   column's path. Ask `may_be_driven()` / `is_driven()`, never the private bit.
-- **Failure falls back to the raw body and sets `DiffData::textconv_failed`**, which
+- **Failure falls back to the raw body and makes the build `BuildOutcome::FellBack`**, which
   keeps the diff out of **both** caches. A transient failure served for weeks (disk) or
   for the session (LRU) is the failure mode this exists to prevent. Four routes reach
   the flag and only one is a failed conversion.
@@ -2668,7 +2679,12 @@ there ends at the same chunk count), and an over-long row cut on a char boundary
 holds the summary to a brute-force recount from the text over about two and a half
 blocks of every row shape and over a `gather`ed permutation of them, and `tab_count` to
 the true count of a saturated row,
-`config_reload` (one row per config key, each moving exactly the field it feeds, to the
+`diff`'s `a_built_diff_answers_one_question` (the three outcomes and the precedence —
+no rows is `Failed` whatever else was recorded), with each consumer's reaction to them
+pinned where it lives — the LRU (`the_diff_cache_keeps_only_a_faithful_build`), the store,
+the warm (a `Failed` build not latched as unconverted), the arrival of a failed warm and
+the git reload's rebuild of a fallen-back diff on screen — each demonstrated caught by
+breaking it; `config_reload` (one row per config key, each moving exactly the field it feeds, to the
 value the new config means, and back; a reformatted save, an unchanged unresolvable value
 and spelt-out defaults planning nothing; toolbar-owned settings never the config's; and a
 warning raised by the save that changed its source and not the saves after it — each rule

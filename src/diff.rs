@@ -968,16 +968,58 @@ pub struct DiffData {
     /// second traversal once the build is over, which walks rows that are
     /// cache-cold by then.
     pub max_chars: usize,
-    /// A `diff.<driver>.textconv` was configured for one of these files and could
-    /// not be run, so that file fell back to its raw body.
+    /// Part of this diff could not be produced faithfully, though it has rows: a
+    /// `diff.<driver>.textconv` could not be run (the file shows its raw body), a
+    /// driver lookup failed (every driven file shows its raw body), or an unreadable
+    /// blob cut the patch pass short (the deltas after it are absent).
     ///
-    /// git dies outright there and shows nothing; gitkay shows what it can and
-    /// records the fact here, because a fallen-back diff must NOT be written to the
-    /// persistent store (`main::worth_persisting`) — a driver missing on this
-    /// machine today would otherwise be served from disk for weeks after it is
-    /// installed. Deliberately absent from the store's byte layout: an entry on disk
-    /// has it false by construction, since a failed one is never written.
-    pub textconv_failed: bool,
+    /// git dies outright on the first and shows nothing; gitkay shows what it can and
+    /// records the fact here, because such a diff must NOT be kept (`worth_persisting`,
+    /// `cache_diff`) — a driver missing on this machine today would otherwise be served
+    /// from disk for weeks after it is installed. Deliberately absent from the store's
+    /// byte layout: an entry on disk has it false by construction, since one is never
+    /// written.
+    ///
+    /// Private: read through `outcome`, the one question asked of a built diff.
+    fell_back: bool,
+}
+
+/// What a finished build is worth: the one question every consumer of a built diff
+/// asks before keeping it — the LRU (`cache_diff`), the persistent store
+/// (`worth_persisting`), the warm (`warm_row`), the stats harvest (`built_stats`), the
+/// arrival table and the git reload. It was a field read in some places and a method in
+/// others, and adding the second failure kind meant finding every site by hand; as one
+/// enum matched exhaustively, a third kind does not compile until each site decides.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BuildOutcome {
+    /// A faithful answer, fit to keep anywhere.
+    Faithful,
+    /// The build errored and came back with no rows (`DiffData::empty`) — a real build
+    /// always has at least its header. Transient errors (EMFILE, a pack replaced under
+    /// `git gc`) are exactly what this covers, so it is kept out of every cache and every
+    /// stats route: served from either, a blank pane or "0 files" would outlive the
+    /// error. Wins over `FellBack` when both hold.
+    Failed,
+    /// Rows, but not all of them faithful: a textconv driver could not be run or
+    /// looked up, so driven files show their raw bodies, or an unreadable blob cut the
+    /// patch pass short. Every route is transient, so it is shown and counted as the
+    /// sidebar shows it but never kept: a driver missing today would otherwise be served
+    /// for weeks after it is installed.
+    FellBack,
+}
+
+impl BuildOutcome {
+    /// Why a diff with this outcome is not kept, in the words every refusal logs; `None`
+    /// for a faithful one.
+    pub const fn reason(self) -> Option<&'static str> {
+        match self {
+            Self::Faithful => None,
+            Self::Failed => Some("the build failed"),
+            Self::FellBack => Some(
+                "part of it could not be produced faithfully (a textconv driver failed, or a blob could not be read)",
+            ),
+        }
+    }
 }
 
 impl DiffData {
@@ -1021,7 +1063,7 @@ impl DiffData {
     /// diff — the UI fills one window at a time (`emphasize_rows`), so no builder or
     /// worker ever pays the LCS for lines nobody looks at.
     ///
-    /// `textconv_failed` is stated `false` — true by construction for the decoder (a
+    /// `fell_back` is stated `false` — true by construction for the decoder (a
     /// failed diff is never written), and overwritten straight afterwards by
     /// `build_diff_data`, which is holding the flag its own pass just returned. NOT for
     /// the display round-trip, which carries the whole `DiffData` (`ShownDiff`) and so
@@ -1037,7 +1079,7 @@ impl DiffData {
             lines: Arc::new(lines),
             files: Arc::new(files),
             max_chars,
-            textconv_failed: false,
+            fell_back: false,
         }
     }
 
@@ -1047,13 +1089,23 @@ impl DiffData {
         Self::with_max_chars(DiffLines::default(), Vec::new(), 0)
     }
 
-    /// Did the build that produced this fail? A real build always has rows — at least
-    /// its header — so no rows means `empty()` came back from an error. Transient
-    /// errors (EMFILE, a pack replaced under `git gc`) are exactly what this covers,
-    /// so a failed build is kept out of every cache and every stats route: served from
-    /// either, a blank pane or "0 files" would outlive the error.
-    pub fn build_failed(&self) -> bool {
-        self.lines.is_empty()
+    /// What this build is worth — see `BuildOutcome`. No rows means `empty()` came
+    /// back from an error, whatever else is recorded.
+    pub fn outcome(&self) -> BuildOutcome {
+        if self.lines.is_empty() {
+            BuildOutcome::Failed
+        } else if self.fell_back {
+            BuildOutcome::FellBack
+        } else {
+            BuildOutcome::Faithful
+        }
+    }
+
+    /// This diff, as a build whose driver failed would have left it.
+    #[cfg(test)]
+    pub const fn fell_back(mut self) -> Self {
+        self.fell_back = true;
+        self
     }
 }
 
@@ -1911,7 +1963,7 @@ pub fn build_diff_data<'r>(
         return DiffData::empty();
     };
     DiffData {
-        textconv_failed: failed,
+        fell_back: failed,
         ..DiffData::with_max_chars(lines, files, max_chars)
     }
 }
@@ -2933,11 +2985,17 @@ pub fn measured_row_diff<'r>(
 /// Note this is a *sum over the built entries*, so it is correct only for a `DiffData`
 /// built under settings whose counts match — which is why `stats_relevant` excludes
 /// `context` (surrounding lines are never counted) and includes the rename toggles.
-/// The column's numbers from a built diff — `None` when the build failed
-/// (`DiffData::build_failed`), which has no numbers to give. Every route that harvests
-/// counts off a built diff goes through here.
+/// The column's numbers from a built diff — `None` when the build failed, which has no
+/// numbers to give. Every route that harvests counts off a built diff goes through
+/// here.
 pub fn built_stats(data: &DiffData) -> Option<CommitStats> {
-    (!data.build_failed()).then(|| stats_from_data(data))
+    match data.outcome() {
+        // `FellBack` is counted, deliberately: the sidebar beside the cell shows this
+        // same fallback, and a driven row's stats job sent a file count and stopped on
+        // the promise that the row's own diff supplies the line counts.
+        BuildOutcome::Faithful | BuildOutcome::FellBack => Some(stats_from_data(data)),
+        BuildOutcome::Failed => None,
+    }
 }
 
 pub fn stats_from_data(data: &DiffData) -> CommitStats {
@@ -3755,17 +3813,25 @@ pub mod tests {
         let scope = RowScope::new(DiffSource::Commit(oid));
         let s = base_settings();
         let whole = get_diff_data(&repo, &scope, s, BuildEnv::NONE);
-        assert!(!whole.build_failed(), "control: the default limits fit it");
+        assert_ne!(
+            whole.outcome(),
+            BuildOutcome::Failed,
+            "control: the default limits fit it"
+        );
         assert!(whole.lines.len() > usize::from(u16::MAX) + 1);
 
         let sequential = with_build_limits(ONE_BYTE_CHUNKS, || {
             with_parallel_patch_pass(0, || get_diff_data(&repo, &scope, s, BuildEnv::NONE))
         });
-        assert!(sequential.build_failed(), "sequential pass");
+        assert_eq!(
+            sequential.outcome(),
+            BuildOutcome::Failed,
+            "sequential pass"
+        );
         let split = with_build_limits(ONE_BYTE_CHUNKS, || {
             with_parallel_patch_pass(2, || get_diff_data(&repo, &scope, s, BuildEnv::SPLITTABLE))
         });
-        assert!(split.build_failed(), "split pass");
+        assert_eq!(split.outcome(), BuildOutcome::Failed, "split pass");
     }
 
     /// The split pass's consumer: a worker whose part runs out of chunk indices
@@ -3805,14 +3871,39 @@ pub mod tests {
     #[test]
     fn a_failed_build_has_no_stats_to_give() {
         let failed = DiffData::empty();
-        assert!(failed.build_failed());
+        assert_eq!(failed.outcome(), BuildOutcome::Failed);
         assert!(built_stats(&failed).is_none());
         let built = DiffData::new(
             vec![DiffLine::new("commit abc", LineKind::Meta)],
             vec![crate::test_repo::file_entry("a.rs", None)],
         );
-        assert!(!built.build_failed());
+        assert_eq!(built.outcome(), BuildOutcome::Faithful);
         assert_eq!(built_stats(&built).map(|s| s.files), Some(1));
+    }
+
+    /// The three outcomes, and the precedence: a build with no rows failed, whatever
+    /// else it recorded. A fallen-back diff still gives its counts — the sidebar shows
+    /// the same fallback — and each refusal has a reason to log.
+    #[test]
+    fn a_built_diff_answers_one_question() {
+        let rows = || {
+            DiffData::new(
+                vec![DiffLine::new("commit abc", LineKind::Meta)],
+                vec![crate::test_repo::file_entry("a.rs", None)],
+            )
+        };
+        assert_eq!(rows().outcome(), BuildOutcome::Faithful);
+        assert_eq!(rows().fell_back().outcome(), BuildOutcome::FellBack);
+        assert_eq!(DiffData::empty().outcome(), BuildOutcome::Failed);
+        assert_eq!(
+            DiffData::empty().fell_back().outcome(),
+            BuildOutcome::Failed,
+            "no rows is a failed build"
+        );
+        assert_eq!(built_stats(&rows().fell_back()).map(|s| s.files), Some(1));
+        assert_eq!(BuildOutcome::Faithful.reason(), None);
+        assert!(BuildOutcome::Failed.reason().is_some());
+        assert!(BuildOutcome::FellBack.reason().is_some());
     }
 
     /// Baseline `DiffSettings` for every fixture in this module: git's default

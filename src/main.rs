@@ -55,8 +55,8 @@ use config::{FileListLayout, Fonts, Role};
 use config_reload::{ConfigSettings, Reload};
 use datefmt::{RELATIVE_DATE_SAMPLE, format_commit_time, format_relative_time};
 use diff::{
-    CommitKind, DiffData, DiffPhase, DiffProgressReport, DiffSettings, DiffSource, LineKind,
-    LineNoGutter, LineRef, RowScope, file_index_at_line_opt, is_real_commit,
+    BuildOutcome, CommitKind, DiffData, DiffPhase, DiffProgressReport, DiffSettings, DiffSource,
+    LineKind, LineNoGutter, LineRef, RowScope, file_index_at_line_opt, is_real_commit,
 };
 use diff_cache::DiffCache;
 use diff_highlight::{
@@ -2511,10 +2511,12 @@ fn log_superseded_result(key: &DiffCacheKey, data: &DiffData) {
     );
 }
 
-/// One wording for a failed build kept out of the LRU, whether `cache_diff` refuses it
-/// or `arrival` drops it before it gets there.
-fn log_failed_build_not_cached(oid: git2::Oid) {
-    log::debug!("diff cache: not keeping {oid} — the build failed");
+/// One wording for a diff kept out of the LRU, whether `cache_diff` refuses it or
+/// `arrival` drops it before it gets there.
+fn log_not_cached(oid: git2::Oid, outcome: BuildOutcome) {
+    if let Some(reason) = outcome.reason() {
+        log::debug!("diff cache: not keeping {oid} — {reason}");
+    }
 }
 
 fn show_toast(
@@ -3220,21 +3222,16 @@ impl GitkApp {
         // route. The numbers are a sum over the `FileEntry` list, which is what the
         // sidebar beside them shows whether or not a conversion happened.
         self.harvest_stats(&key, &data);
-        if data.textconv_failed {
-            log::debug!(
-                "diff cache: not keeping {} — a textconv driver failed, so this diff \
-                 fell back to raw content",
-                key.oid
-            );
-            reaper::dispose(data);
-            return;
-        }
-        if data.build_failed() {
-            // Kept out for the reason `worth_persisting` refuses it: an error is not
-            // an answer, and a revisit should retry rather than serve the blank.
-            log_failed_build_not_cached(key.oid);
-            reaper::dispose(data);
-            return;
+        // Kept out for the reasons `worth_persisting` refuses them: an error is not an
+        // answer, and a revisit should retry rather than serve the blank or the
+        // fallback.
+        match data.outcome() {
+            BuildOutcome::Faithful => {}
+            refused @ (BuildOutcome::Failed | BuildOutcome::FellBack) => {
+                log_not_cached(key.oid, refused);
+                reaper::dispose(data);
+                return;
+            }
         }
         let weight = data.heap_bytes();
         reaper::dispose_all(self.diff_cache.insert(key, data, weight));
@@ -3266,7 +3263,7 @@ impl GitkApp {
     /// speak for its row is `StatsLedger::diff_built`'s rule; this only reads off the
     /// key what the diff was built under.
     ///
-    /// Deliberately does NOT refuse a `textconv_failed` diff, and both callers rely on
+    /// Deliberately does NOT refuse a `FellBack` diff, and both callers rely on
     /// running it before their own refusal: `run_stats_job` sends a driven row's file
     /// count and stops on the promise that the row's own diff supplies the line counts,
     /// and a driven row is exactly the one whose driver can fail. Sound because the pane
@@ -3403,7 +3400,9 @@ impl GitkApp {
                 epoch,
                 key: &key,
                 has_data: data.is_some(),
-                build_failed: data.as_ref().is_some_and(DiffData::build_failed),
+                build_failed: data
+                    .as_ref()
+                    .is_some_and(|d| d.outcome() == BuildOutcome::Failed),
             },
             self.selected_oid(),
             &self.key_basis(),
@@ -3450,7 +3449,7 @@ impl GitkApp {
                 reaper::dispose(data);
                 // `cache_diff` used to be the one refusing this, and said so.
                 if reason == DropReason::BuildFailed {
-                    log_failed_build_not_cached(key.oid);
+                    log_not_cached(key.oid, BuildOutcome::Failed);
                 }
             }
             (Arrival::Install | Arrival::Cache | Arrival::Drop(_), None) => {
@@ -3470,7 +3469,7 @@ impl GitkApp {
             Arriving::Warm {
                 key: &key,
                 cacheable,
-                build_failed: data.build_failed(),
+                build_failed: data.outcome() == BuildOutcome::Failed,
             },
             self.selected_oid(),
             &self.key_basis(),
@@ -3502,7 +3501,7 @@ impl GitkApp {
                 reaper::dispose(data);
             }
             Arrival::Drop(DropReason::BuildFailed) => {
-                log_failed_build_not_cached(key.oid);
+                log_not_cached(key.oid, BuildOutcome::Failed);
                 reaper::dispose(data);
             }
             // Only a foreground bail redispatches; a warm always carries rows. The key
@@ -5868,7 +5867,7 @@ impl GitkApp {
             }
             // And the same latch has a counterpart on SCREEN, which nothing else
             // reaches. The displayed diff may be the raw fallback one overrun of
-            // `TEXTCONV_TIMEOUT` produced, and `textconv_failed` is not part of
+            // `TEXTCONV_TIMEOUT` produced, and the build's outcome is not part of
             // `DiffCacheKey` — so the closing `load_selected_diff` takes its
             // identical-key early return, and an identical-key install would drop
             // the result even if it did not. Meanwhile the band re-warms that row
@@ -5877,7 +5876,12 @@ impl GitkApp {
             // away and back. Dropping the displayed key states what is true — the
             // content on screen is not a valid answer for it — which is what
             // `apply_driver_change` gets for free from the fingerprint moving.
-            if self.shown.textconv_failed() {
+            let stale = match self.shown.outcome() {
+                BuildOutcome::FellBack => true,
+                // A failed build is never shown (`arrival` clears the pane instead).
+                BuildOutcome::Faithful | BuildOutcome::Failed => false,
+            };
+            if stale {
                 self.pane.mark_shown_stale();
                 self.load_selected_diff();
             }
@@ -9379,7 +9383,7 @@ mod tests {
         crate::test_repo::remove_loose_object(dir.path(), tip);
         let repo = crate::test_repo::open_repo(dir.path());
         assert!(
-            built_diff(&repo, app, tip).build_failed(),
+            built_diff(&repo, app, tip).outcome() == BuildOutcome::Failed,
             "control: the build does fail"
         );
         app.load_selected_diff();
@@ -9412,6 +9416,82 @@ mod tests {
     }
 
     /// `oid`'s diff as a build under the app's current settings produces it.
+    /// The LRU keeps only a faithful build. A failed one is no answer, and a fallen-back
+    /// one would serve the raw body on every revisit for the session after a transient
+    /// driver failure; both are dropped, so the next visit builds again.
+    #[test]
+    fn the_diff_cache_keeps_only_a_faithful_build() {
+        let (dir, repo) = temp_repo();
+        let tip = commit_file(&repo, "a.txt", "1\n", "base");
+        let mut h = idle_app(&dir);
+        let app = &mut h.app;
+        let key = app.key_basis().key(tip);
+        for (what, data) in [
+            ("failed", DiffData::empty()),
+            ("fell back", built_diff(&repo, app, tip).fell_back()),
+        ] {
+            app.cache_diff(key.clone(), data);
+            assert!(!app.diff_cache.contains(&key), "{what}");
+        }
+        app.cache_diff(key.clone(), built_diff(&repo, app, tip));
+        assert!(
+            app.diff_cache.contains(&key),
+            "control: a faithful build is kept"
+        );
+    }
+
+    /// A warm that lands for the row the reader is waiting on with a FAILED build
+    /// clears the pane rather than installing the empty diff as that row's answer —
+    /// installed, it would be the key on screen and no later selection would build it.
+    #[test]
+    fn a_failed_warm_for_the_awaited_row_is_not_installed() {
+        let (dir, repo) = temp_repo();
+        commit_file(&repo, "a.txt", "1\n", "base");
+        let tip = commit_file(&repo, "a.txt", "1\n2\n", "grow");
+        let mut h = idle_app(&dir);
+        let row = h.app.commit_list.index_of(tip).expect("the tip is listed");
+        h.app.set_selected(row);
+        h.app.load_selected_diff();
+        assert_eq!(
+            h.app.pane.wait().map(|w| w.oid),
+            Some(tip),
+            "control: a foreground load is awaited"
+        );
+        let key = h.app.key_basis().key(tip);
+        h.app.take_warm(WarmResult {
+            key: key.clone(),
+            data: DiffData::empty(),
+            cacheable: true,
+        });
+        assert!(h.app.pane.shown() != Some(&key), "not the answer on screen");
+        assert!(!h.app.diff_cache.contains(&key), "nor cached");
+    }
+
+    /// A `.git` reload rebuilds a diff on screen that fell back: the driver may work now,
+    /// and the identical key on screen would otherwise refuse every rebuild of the row.
+    #[test]
+    fn a_git_reload_rebuilds_a_shown_diff_that_fell_back() {
+        let (dir, repo) = temp_repo();
+        commit_file(&repo, "a.txt", "1\n", "base");
+        let tip = commit_file(&repo, "a.txt", "1\n2\n", "grow");
+        let mut h = idle_app(&dir);
+        let app = &mut h.app;
+        app.foreground = None;
+        let row = app.commit_list.index_of(tip).expect("the tip is listed");
+        app.set_selected(row);
+        let key = app.key_basis().key(tip);
+        app.install(&key, built_diff(&repo, app, tip).fell_back());
+        assert_eq!(app.shown.outcome(), BuildOutcome::FellBack, "control");
+        app.reload_armed_at = std::time::Instant::now().checked_sub(RELOAD_DEBOUNCE * 2);
+        app.handle_git_reload(&egui::Context::default());
+        assert!(app.pane.shown() == Some(&key));
+        assert_eq!(
+            app.shown.outcome(),
+            BuildOutcome::Faithful,
+            "rebuilt, synchronously with no worker"
+        );
+    }
+
     fn built_diff(repo: &git2::Repository, app: &GitkApp, oid: git2::Oid) -> DiffData {
         get_diff_data(
             repo,

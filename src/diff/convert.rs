@@ -119,7 +119,7 @@ pub(super) enum Substitution {
 /// not installed — but only one of them may be written to disk. A delta libgit2 simply
 /// does not describe is a permanent, reproducible fact about that diff; a pass that
 /// FAILED is transient, and persisting its raw fallback is the "served for weeks after
-/// the driver is installed" outcome `DiffData::textconv_failed` exists to prevent.
+/// the driver is installed" outcome `BuildOutcome::FellBack` exists to prevent.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum DeltaModes {
     /// `(old, new)`, as libgit2 printed them. `0` is a side that does not exist.
@@ -160,7 +160,7 @@ pub(super) fn side_absent(delta: &git2::DiffDelta<'_>, new: bool) -> bool {
 /// `diff_delta__from_two` skips the old-file block for a conflict entry — so a
 /// `Conflicted` delta has a zero old oid while its status is neither `Added` nor
 /// `Untracked`, and this used to hand the converter `Side::Blob { oid: 0000…0 }`.
-/// `find_blob` then failed, the whole diff was marked `textconv_failed`, and it was
+/// `find_blob` then failed, the whole diff was marked `FellBack`, and it was
 /// refused by both caches and rebuilt from scratch on every selection and every
 /// watcher reload until the conflict was resolved.
 ///
@@ -598,7 +598,7 @@ pub(super) fn emit_converted(
     });
     if let Err(e) = printed {
         // A HALF-rendered patch, and it used to be reported as a success: the raw body
-        // was swallowed, `textconv_failed` stayed false, and `worth_persisting`
+        // was swallowed, the diff stayed `Faithful`, and `worth_persisting`
         // accepted it — so a truncated diff was written to `~/.cache/gitkay/diffs`
         // under a key that never moves and served on every later launch. The one exit
         // from this function that could not set the flag it exists for.
@@ -638,6 +638,7 @@ pub(super) fn move_to_end(files: &mut Vec<FileEntry>, picked: &[usize]) {
 pub(super) mod tests {
     use super::*;
     use crate::diff::BuildEnv;
+    use crate::diff::BuildOutcome;
     use crate::diff::tests::{CONV, base_settings, conv_settings, diff_of, texts};
     use crate::diff::{RowScope, delta_path_bytes, get_diff_data, scoped_diff_opts, source_diff};
 
@@ -733,7 +734,7 @@ pub(super) mod tests {
             !file.is_binary,
             "a converted file is text as far as everything downstream is concerned"
         );
-        assert!(!data.textconv_failed);
+        assert_eq!(data.outcome(), BuildOutcome::Faithful);
     }
 
     /// Without the substitution the same commit is what gitkay showed before: the
@@ -982,7 +983,11 @@ pub(super) mod tests {
             texts(&data)
         );
         assert!(!data.files[0].is_converted);
-        assert!(!data.textconv_failed, "unconvertible is not a failure");
+        assert_eq!(
+            data.outcome(),
+            BuildOutcome::Faithful,
+            "unconvertible is not a failure"
+        );
 
         // A gitlink: a 160000 index entry pointing at a commit, changed to another.
         stage_gitlink(&repo, "sub", base);
@@ -996,7 +1001,7 @@ pub(super) mod tests {
             texts(&data)
         );
         assert!(!data.files[0].is_converted);
-        assert!(!data.textconv_failed);
+        assert_eq!(data.outcome(), BuildOutcome::Faithful);
     }
 
     /// Commit `path` as a regular file, then replace it with a symlink (or the other
@@ -1065,7 +1070,11 @@ pub(super) mod tests {
             !data.files[0].is_binary,
             "a converted file is text — `is_binary` is what drops it from highlighting"
         );
-        assert!(!data.textconv_failed, "nothing failed: {rows:?}");
+        assert_eq!(
+            data.outcome(),
+            BuildOutcome::Faithful,
+            "nothing failed: {rows:?}"
+        );
     }
 
     /// **A typechange is two deltas on ONE path**, and each is its own file entry.
@@ -1111,7 +1120,11 @@ pub(super) mod tests {
         assert!(!data.files[1].is_converted);
         assert!(rows.iter().any(|l| l == "-CONVERTED"), "{rows:?}");
         assert!(rows.iter().any(|l| l == "+elsewhere"), "{rows:?}");
-        assert!(!data.textconv_failed, "unconvertible is not a failure");
+        assert_eq!(
+            data.outcome(),
+            BuildOutcome::Faithful,
+            "unconvertible is not a failure"
+        );
     }
 
     /// The other direction, where the SECOND delta is the one a driver applies to:
@@ -1180,7 +1193,11 @@ pub(super) mod tests {
             "a symlink may not reach the driver through the sweep: {rows:?}"
         );
         assert!(!data.files[0].is_converted);
-        assert!(!data.textconv_failed, "unconvertible is not a failure");
+        assert_eq!(
+            data.outcome(),
+            BuildOutcome::Faithful,
+            "unconvertible is not a failure"
+        );
 
         // Control: the same suppressed-hunk route DOES convert a regular file, so the
         // refusal above is the mode check and not a fixture that never swept.
@@ -1397,7 +1414,7 @@ pub(super) mod tests {
     /// converts only the side whose own path names one and leaves the other's bytes
     /// alone. One driver per delta, taken from the new path, ran the archive driver
     /// over the OLD side too — which exits non-zero, marking the whole diff
-    /// `textconv_failed`, so it was refused by both caches and its failing driver
+    /// `FellBack`, so it was refused by both caches and its failing driver
     /// re-forked on every later click, scroll-back and prefetch of that row.
     #[test]
     fn a_rename_into_a_driven_path_converts_only_the_side_that_names_the_driver() {
@@ -1428,8 +1445,9 @@ pub(super) mod tests {
             rows.iter().any(|l| l.contains("CONVERTED data.zip")),
             "the side whose own path names the driver must still be converted: {rows:?}"
         );
-        assert!(
-            !data.textconv_failed,
+        assert_eq!(
+            data.outcome(),
+            BuildOutcome::Faithful,
             "the old side names no driver, so nothing failed: {rows:?}"
         );
     }
@@ -1438,7 +1456,7 @@ pub(super) mod tests {
     /// passes `GIT_ITERATOR_INCLUDE_CONFLICTS` and `diff_delta__from_two` skips the
     /// old-file block for it — while its status is neither `Added` nor `Untracked`. So
     /// the converter was handed `Side::Blob { oid: 0000…0 }`, `find_blob` failed, and
-    /// the whole diff was marked `textconv_failed`: refused by both caches and rebuilt
+    /// the whole diff was marked `FellBack`: refused by both caches and rebuilt
     /// from scratch on every selection and every watcher reload until the conflict was
     /// resolved.
     #[test]
@@ -1464,8 +1482,9 @@ pub(super) mod tests {
             conv_settings(),
             BuildEnv::of(Some(&Textconv::new())),
         );
-        assert!(
-            !data.textconv_failed,
+        assert_eq!(
+            data.outcome(),
+            BuildOutcome::Faithful,
             "a side libgit2 named no blob for is not a driver failure: {:?}",
             texts(&data)
         );
@@ -1571,8 +1590,9 @@ pub(super) mod tests {
         );
         assert!(data.files[0].is_binary);
         assert!(!data.files[0].is_converted);
-        assert!(
-            data.textconv_failed,
+        assert_eq!(
+            data.outcome(),
+            BuildOutcome::FellBack,
             "the failure must be recorded, or it gets persisted and served for weeks"
         );
     }

@@ -250,7 +250,7 @@ pub struct PaneLoader {
     /// ever true at startup, so both speculative pools stand down for the whole rebuild;
     /// and `ScrollPlan::of(None, oid)` answers `Restore` rather than `Anchor`, while the
     /// stash, handed no outgoing key, never saves the live position. Putting
-    /// `textconv_failed` in `DiffCacheKey` is the other route and is worse: a failed
+    /// the build's outcome in `DiffCacheKey` is the other route and is worse: a failed
     /// diff is never cached or stored, so it would be key material nothing ever looks
     /// up, and it would break `key_current` for worker results that cannot know it.
     ///

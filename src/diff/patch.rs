@@ -244,7 +244,8 @@ impl DeltaEmit {
 /// header lines it wants first; everything from here on is identical for a commit
 /// diff and a working-tree/index diff.
 ///
-/// Returns whether any `diff.<driver>.textconv` FAILED — see `DiffData::textconv_failed`.
+/// Returns whether part of the diff could not be produced faithfully — a driver that
+/// failed, a lookup that failed, or a pass cut short; see `BuildOutcome::FellBack`.
 pub(super) fn append_diff_body(
     lines: &mut DiffRows,
     files: &mut Vec<FileEntry>,

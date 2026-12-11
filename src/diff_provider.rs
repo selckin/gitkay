@@ -12,7 +12,8 @@ use std::sync::Arc;
 use git2::Repository;
 
 use crate::diff::{
-    BuildEnv, DiffData, DiffProgress, DiffSettings, DiffSource, RowScope, get_diff_data,
+    BuildEnv, BuildOutcome, DiffData, DiffProgress, DiffSettings, DiffSource, RowScope,
+    get_diff_data,
 };
 use crate::diff_store::DiffStore;
 use crate::textconv::Textconv;
@@ -165,24 +166,19 @@ fn build_or_load(
 /// Asked only on the write path, which a slow build has already gated, so the
 /// extra `find_commit`/`parent` costs nothing measurable.
 fn worth_persisting(repo: &Repository, scope: &RowScope, data: &DiffData) -> bool {
-    // A textconv that could not be run is the third transient failure this guard
-    // covers, and the one that most looks like a result: the delta simply shows its
-    // raw body. Writing that to disk would serve "Binary files … differ" for weeks
-    // after the driver is installed.
-    if data.textconv_failed {
-        log::debug!(
-            "diff store: not storing {} — a textconv driver failed, so this diff \
-             fell back to raw content",
-            scope.source.oid()
-        );
-        return false;
-    }
-    if data.build_failed() {
-        log::debug!(
-            "diff store: not storing {} — the build failed",
-            scope.source.oid()
-        );
-        return false;
+    // A failed build is not an answer, and a fallen-back one is the transient failure
+    // that most looks like one: the delta simply shows its raw body. Writing that to
+    // disk would serve "Binary files … differ" for weeks after the driver is installed.
+    match data.outcome() {
+        BuildOutcome::Faithful => {}
+        refused @ (BuildOutcome::Failed | BuildOutcome::FellBack) => {
+            log::debug!(
+                "diff store: not storing {} — {}",
+                scope.source.oid(),
+                refused.reason().unwrap_or_default()
+            );
+            return false;
+        }
     }
     let DiffSource::Commit(oid) = scope.source else {
         return true; // no other source is persistable; `entry_key` refuses them
@@ -546,14 +542,22 @@ mod tests {
             ..on
         };
         let data = provider.build_or_load(&repo, &scope, on, None, None);
-        assert!(!data.textconv_failed, "control: the driver ran");
+        assert_eq!(
+            data.outcome(),
+            BuildOutcome::Faithful,
+            "control: the driver ran"
+        );
         assert!(
             converted(&data),
             "textconv on: the driver's output is the body"
         );
         let data = provider.build_or_load(&repo, &scope, off, None, None);
         assert!(!converted(&data), "textconv off: the raw body");
-        assert!(!data.build_failed(), "control: still a diff");
+        assert_ne!(
+            data.outcome(),
+            BuildOutcome::Failed,
+            "control: still a diff"
+        );
 
         let store_dir = tempfile::tempdir().unwrap();
         assert!(
