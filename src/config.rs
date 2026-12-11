@@ -321,13 +321,14 @@ const fn egui_family(f: Family) -> egui::FontFamily {
 
 /// One role's resolved size + family: config override applied over `role_default`,
 /// size NaN-guarded and clamped to [`MIN_SIZE`, `MAX_SIZE`].
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct ResolvedStyle {
     size: f32,
     family: Family,
 }
 
 /// Resolved, clamped per-role font settings ready to hand to egui.
+#[derive(Clone, PartialEq)]
 pub struct Fonts {
     /// One entry per `Role`, indexed by discriminant (`Role::ALL` order).
     styles: [ResolvedStyle; Role::ALL.len()],
@@ -659,12 +660,12 @@ fn fontdb_scan(db: &fontdb::Database, name: &str) -> Option<PathBuf> {
 /// lazily. The cheap per-role map is built separately (`Fonts::from_config`) —
 /// always synchronously at the boundary, never through this (possibly off-thread,
 /// possibly slow) path.
-pub fn build_fonts(cfg: &Config) -> (egui::FontDefinitions, Vec<String>) {
+pub fn build_fonts(fonts: &FontsSection) -> (egui::FontDefinitions, Vec<String>) {
     let mut defs = egui::FontDefinitions::default();
     let mut warnings: Vec<String> = Vec::new();
 
     let cache_file = cache_path();
-    let mut cache = if cfg.fonts.monospace.is_some() || cfg.fonts.proportional.is_some() {
+    let mut cache = if fonts.monospace.is_some() || fonts.proportional.is_some() {
         cache_file
             .as_ref()
             .map(|p| load_cache(p))
@@ -698,14 +699,14 @@ pub fn build_fonts(cfg: &Config) -> (egui::FontDefinitions, Vec<String>) {
     // surfacing a read failure as a warning. One pipeline for both families.
     for (name, path_override, key, family) in [
         (
-            &cfg.fonts.monospace,
-            &cfg.fonts.monospace_path,
+            &fonts.monospace,
+            &fonts.monospace_path,
             "user_monospace",
             egui::FontFamily::Monospace,
         ),
         (
-            &cfg.fonts.proportional,
-            &cfg.fonts.proportional_path,
+            &fonts.proportional,
+            &fonts.proportional_path,
             "user_proportional",
             egui::FontFamily::Proportional,
         ),
@@ -1203,7 +1204,7 @@ mod tests {
 
     #[test]
     fn build_fonts_default_adds_no_user_fonts() {
-        let (defs, warns) = build_fonts(&Config::default());
+        let (defs, warns) = build_fonts(&FontsSection::default());
         assert!(!defs.font_data.contains_key("user_monospace"));
         assert!(!defs.font_data.contains_key("user_proportional"));
         assert_eq!(warns, [] as [String; 0]);
@@ -1273,7 +1274,7 @@ mod tests {
     fn build_fonts_bad_explicit_path_warns_and_falls_back() {
         let mut cfg = Config::default();
         cfg.fonts.monospace_path = Some("/nonexistent/gitkay-test-font.ttf".to_owned());
-        let (defs, warns) = build_fonts(&cfg);
+        let (defs, warns) = build_fonts(&cfg.fonts);
         assert!(!defs.font_data.contains_key("user_monospace"));
         assert_ne!(warns, [] as [String; 0]);
     }
@@ -1297,7 +1298,7 @@ mod tests {
     fn build_fonts_bad_proportional_path_warns_and_falls_back() {
         let mut cfg = Config::default();
         cfg.fonts.proportional_path = Some("/nonexistent/gitkay-test-prop-font.ttf".to_owned());
-        let (defs, warns) = build_fonts(&cfg);
+        let (defs, warns) = build_fonts(&cfg.fonts);
         assert!(!defs.font_data.contains_key("user_proportional"));
         assert_ne!(warns, [] as [String; 0]);
     }

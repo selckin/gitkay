@@ -800,7 +800,13 @@ pub struct DiffStore {
     /// Live, not fixed at open: `[cache] min_build_ms` applies on save like every
     /// other config key, and the store is shared as an `Arc` by the pool and the
     /// diff-load worker, so the threshold has to move in place.
-    min_build: AtomicU64,
+    ///
+    /// **Shared with `GitkApp`** (`store_min_build`), for the reason `drivers` is: the
+    /// store opens on the prune thread, after a prune that can take seconds, and a save
+    /// inside that window used to be lost — pushed at a store that did not exist yet,
+    /// and pushed again only by the next save, which a reload now skips unless the key
+    /// moved. One cell, written wherever the store is in its life, has no window.
+    min_build: Arc<AtomicU64>,
     /// A fingerprint of the textconv drivers as they are NOW, `0` while they are still
     /// the ones `context` was built from.
     ///
@@ -841,14 +847,15 @@ impl DiffStore {
     /// Open the user's store, or `None` when there is no cache directory — the
     /// whole feature then degrades to a no-op and gitkay behaves as it did
     /// before it existed.
-    /// `drivers` is the app's own live fingerprint cell — see the field.
+    /// `min_build` (milliseconds) and `drivers` are the app's own live cells — see the
+    /// fields.
     pub fn open(
         repo: &git2::Repository,
-        min_build: Duration,
+        min_build: Arc<AtomicU64>,
         drivers: Arc<AtomicU64>,
     ) -> Option<Self> {
         let root = dirs::cache_dir()?.join("gitkay").join("diffs");
-        Some(Self::at(root, StoreContext::of(repo)?, min_build).sharing(drivers))
+        Some(Self::at(root, StoreContext::of(repo)?, Duration::ZERO).sharing(min_build, drivers))
     }
 
     /// Construct over an explicit root, keying entries under its own fingerprint cell.
@@ -858,19 +865,21 @@ impl DiffStore {
         Self {
             root,
             context,
-            min_build: AtomicU64::new(min_build.as_millis() as u64),
+            min_build: Arc::new(AtomicU64::new(min_build.as_millis() as u64)),
             drivers: Arc::default(),
             warned: AtomicBool::new(false),
         }
     }
 
-    /// Key entries from the app's cell instead of this store's own.
+    /// Read the threshold and key entries from the app's cells instead of this
+    /// store's own.
     ///
-    /// Only `open` needs it, and separating it is what keeps the fingerprint out of the
-    /// signature every test call site has to satisfy: a store nobody shares the cell
-    /// with keys under `0` forever, which is exactly what a test wants and what the app
-    /// has anyway until the reader edits a driver.
-    fn sharing(mut self, drivers: Arc<AtomicU64>) -> Self {
+    /// Only `open` needs it, and separating it is what keeps the cells out of the
+    /// signature every test call site has to satisfy: a store nobody shares the
+    /// fingerprint with keys under `0` forever, which is exactly what a test wants and
+    /// what the app has anyway until the reader edits a driver.
+    fn sharing(mut self, min_build: Arc<AtomicU64>, drivers: Arc<AtomicU64>) -> Self {
+        self.min_build = min_build;
         self.drivers = drivers;
         self
     }
@@ -884,7 +893,9 @@ impl DiffStore {
         Duration::from_millis(self.min_build.load(Ordering::Relaxed))
     }
 
-    /// Apply a new `[cache] min_build_ms`. Every holder of this `Arc` sees it.
+    /// Apply a new threshold. The app writes its own cell (`GitkApp::store_min_build`)
+    /// instead, which reaches a store that has not opened yet.
+    #[cfg(test)]
     pub fn set_min_build(&self, d: Duration) {
         self.min_build
             .store(d.as_millis() as u64, Ordering::Relaxed);
@@ -2059,6 +2070,22 @@ mod tests {
         assert!(entry_key(&ctx, 0, DiffSource::Staged, &[], settings()).is_none());
         let oid = commit_file(&repo, "a.txt", "one\n", "c");
         assert!(entry_key(&ctx, 0, DiffSource::Commit(oid), &[], settings()).is_some());
+    }
+
+    /// An opened store reads the app's cells, not copies taken at open: a threshold
+    /// or a fingerprint written later — or before the store existed — is the one it
+    /// uses.
+    #[test]
+    fn a_store_reads_the_cells_it_was_opened_with() {
+        let (_d, repo) = temp_repo();
+        let (min_build, drivers) = (Arc::new(AtomicU64::new(5)), Arc::new(AtomicU64::new(0)));
+        let (_dir, store) = temp_store(&repo);
+        let store = store.sharing(Arc::clone(&min_build), Arc::clone(&drivers));
+        assert_eq!(store.min_build(), Duration::from_millis(5));
+        min_build.store(7_000, Ordering::Relaxed);
+        drivers.store(42, Ordering::Relaxed);
+        assert_eq!(store.min_build(), Duration::from_secs(7));
+        assert_eq!(store.drivers(), 42);
     }
 
     fn temp_store(repo: &git2::Repository) -> (tempfile::TempDir, DiffStore) {

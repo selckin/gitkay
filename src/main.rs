@@ -21,6 +21,7 @@ mod cli;
 mod commit_list;
 mod commitgraph;
 mod config;
+mod config_reload;
 mod datefmt;
 mod diff;
 mod diff_cache;
@@ -51,6 +52,7 @@ mod word_diff;
 mod workers;
 use commit_list::CommitList;
 use config::{FileListLayout, Fonts, Role};
+use config_reload::{ConfigSettings, Reload};
 use datefmt::{RELATIVE_DATE_SAMPLE, format_commit_time, format_relative_time};
 use diff::{
     CommitKind, DiffData, DiffPhase, DiffProgressReport, DiffSettings, DiffSource, LineKind,
@@ -1362,20 +1364,20 @@ fn spawn_reporting(
 
 /// Spawn the `gitkay-fonts` thread: run `config::build_fonts` off the main thread
 /// (fontdb's system scan takes ~150ms warm-ish, up to ~1.5s cold) and send the result.
-/// `cfg: None` makes the thread read the config itself (startup — the main thread
-/// hasn't parsed it yet); the live config reload passes the just-parsed config.
+/// `faces: None` makes the thread read the config itself (startup — the main thread
+/// hasn't parsed it yet); the live config reload passes the just-parsed `[fonts]`.
 /// Returns the receiving end, or `None` on spawn failure (callers build inline).
 /// Startup and reload both take this route, so a config save never freezes the UI.
 fn spawn_font_build(
-    cfg: Option<config::Config>,
+    faces: Option<config::FontsSection>,
 ) -> Option<mpsc::Receiver<(egui::FontDefinitions, Vec<String>)>> {
     let (tx, rx) = mpsc::channel();
     spawn_guarded(
         "gitkay-fonts",
         "font build thread panicked; keeping current fonts",
         move || {
-            let cfg = cfg.unwrap_or_else(config::read_or_default);
-            let _ = tx.send(config::build_fonts(&cfg));
+            let faces = faces.unwrap_or_else(|| config::read_or_default().fonts);
+            let _ = tx.send(config::build_fonts(&faces));
         },
     )
     .ok()
@@ -1389,30 +1391,9 @@ struct ApplyResult {
     outcome: Result<(), apply::ApplyError>,
 }
 
-/// Resolve the visual config — the diff theme slug and the `[diff.bands]`
-/// background — logging any warnings and reporting whether one fired (the caller
-/// flashes the config-error toast). The single resolve-and-warn point, shared by
-/// startup and the live config reload so the two boundaries can't drift in what
-/// they validate and surface; everything downstream carries the already-valid
-/// `Copy` values.
-fn resolve_config_visuals(cfg: &config::Config) -> (highlight::EmbeddedThemeName, DiffBg, bool) {
-    let mut warned = false;
-    let (theme, theme_warn) = highlight::resolve_theme(cfg.diff.theme.as_deref());
-    if let Some(w) = theme_warn {
-        log::warn!("{w}");
-        warned = true;
-    }
-    let (diff_bg, bg_warnings) = config::resolve_diff_bg(&cfg.diff.bands);
-    for w in &bg_warnings {
-        log::warn!("{w}");
-        warned = true;
-    }
-    (theme, diff_bg, warned)
-}
-
 /// The `DiffSettings` fields the diff toolbar owns, and `App::save` persists.
 ///
-/// Grouped into a struct so `config_diff_settings` can list every field of its
+/// Grouped into a struct so `config_reload::config_diff_settings` can list every field of its
 /// result in one literal without taking four loose parameters — three of them
 /// bools, which `clippy::fn_params_excessive_bools` refuses, and rightly: four
 /// positional bools at a call site are four chances to swap two.
@@ -1538,31 +1519,6 @@ impl ToolbarViewSettings {
         eframe::set_value(storage, "line_numbers", &line_numbers);
         eframe::set_value(storage, "wrap", &wrap);
         eframe::set_value(storage, "diff_side", &side);
-    }
-}
-
-/// Build the app's `DiffSettings` from the `[diff]` config section plus the
-/// toolbar-owned fields. The single site listing which fields config owns —
-/// startup and the live reload both build through it, so a config-owned field
-/// can't be wired into one path and silently miss the other (and a new
-/// `DiffSettings` field fails to compile here until someone decides who owns it).
-const fn config_diff_settings(
-    diff: &config::DiffSection,
-    toolbar: ToolbarDiffSettings,
-) -> DiffSettings {
-    DiffSettings {
-        // Toolbar-owned: set while reading a diff, persisted across runs, and
-        // never overwritten by a config reload — there is no key to overwrite
-        // them with.
-        context: toolbar.context,
-        ignore_ws: toolbar.ignore_ws,
-        ignore_blank_lines: toolbar.ignore_blank_lines,
-        detect_renames: toolbar.detect_renames,
-        detect_copies: toolbar.detect_copies,
-        hide_deleted: toolbar.hide_deleted,
-        // Config-owned: no toolbar control, so config is the only source.
-        show_stats: diff.show_stats,
-        textconv: diff.textconv,
     }
 }
 
@@ -2205,6 +2161,14 @@ struct GitkApp {
     /// reconciled per frame. A second field mirroring it here would be the same bug one
     /// scope in: the invariant would again be an adjacency rule rather than the type.
     diff_drivers: Arc<std::sync::atomic::AtomicU64>,
+    /// `[cache] min_build_ms`, in milliseconds — one cell shared with `DiffStore`, for
+    /// the reason `diff_drivers` is: the store opens on the prune thread, after a prune
+    /// that can take seconds, and a reload has to reach it whether or not it has opened.
+    store_min_build: Arc<std::sync::atomic::AtomicU64>,
+    /// The config the app last applied: what a reload's `config_reload::plan` compares
+    /// the saved file against. Replaced only by a save that parsed — a broken one keeps
+    /// the current look, and the next good save is compared against what is on screen.
+    applied_config: config::Config,
     /// The speculative bounds, resolved once so the prefetch pool and the
     /// diff-load worker cannot disagree about what is too big to keep.
     prefetch_budget: PrefetchBudget,
@@ -2618,18 +2582,20 @@ impl GitkApp {
                 }
             })
             .unwrap_or_default();
-        // Copied out here, next to the read: `cfg` is consumed piecemeal on the
-        // way to the struct literal, and this is `Copy`.
-        let commit_list_cfg = cfg.commit_list;
-        let syntax_enabled = cfg.diff.syntax;
-        // Theme + band validation happens here at startup regardless of syntax
-        // mode — everything downstream (palette, prewarm, cache keys) carries the
-        // already-valid values (see resolve_config_visuals).
-        let (theme, diff_bg, visuals_warned) = resolve_config_visuals(&cfg);
-        startup_issue |= visuals_warned;
+        // What the config means, read once by the derivation every reload uses too
+        // (`ConfigSettings::of`), so startup and a reload cannot read a key two ways.
+        // Startup reports every warning; a reload only those its save introduced.
+        // The diff toolbar's persisted half: every `DiffSettings` field config has no
+        // key for, so a reader's view of a diff is the one they left.
+        let toolbar_diff = ToolbarDiffSettings::load(cc.storage);
+        let settings = ConfigSettings::of(&cfg, toolbar_diff);
+        for w in &settings.warnings {
+            log::warn!("{}", w.text);
+        }
+        startup_issue |= !settings.warnings.is_empty();
         // The diff palette is always derived from the configured theme (cheap —
         // theme blob only, no grammars).
-        let diff_palette = highlight::palette_for(theme, diff_bg);
+        let diff_palette = highlight::palette_for(settings.spans.theme, settings.spans.diff_bg);
         log::debug!("perf: startup: read + parse config {:?}", t_cfg.elapsed());
 
         // Fonts: never block the window on the font scan. The role map (sizes/families)
@@ -2639,7 +2605,7 @@ impl GitkApp {
         // startup with no flash. Cold, it isn't ready: defer it (pending_fonts) so the
         // window paints in egui's default fonts now and swaps once the scan lands (ui()).
         // set_fonts must run on this (the creator/main) thread — it needs the Context.
-        let fonts = Fonts::from_config(&cfg);
+        let fonts = settings.fonts.roles.clone();
         let pending_fonts = match font_rx.try_recv() {
             Ok((font_defs, font_warnings)) => {
                 startup_issue |= !font_warnings.is_empty();
@@ -2655,7 +2621,7 @@ impl GitkApp {
             }
             Err(mpsc::TryRecvError::Disconnected) => {
                 // Prefetch thread failed to spawn — build inline (blocking, rare).
-                let (font_defs, font_warnings) = config::build_fonts(&cfg);
+                let (font_defs, font_warnings) = config::build_fonts(&settings.fonts.faces);
                 startup_issue |= !font_warnings.is_empty();
                 cc.egui_ctx.set_fonts(font_defs);
                 None
@@ -2718,10 +2684,10 @@ impl GitkApp {
                 None,
             ),
         };
-        // Restore persisted diff options — every control on the diff toolbar, so a
-        // reader's view of a diff is the one they left. The defaults are the
-        // toolbar's own; there is no config key behind any of them.
-        let toolbar_diff = ToolbarDiffSettings::load(cc.storage);
+        // Restore persisted view options — the toolbar's render-only controls, so a
+        // reader's view of a diff is the one they left (its diff-shaping half is
+        // `toolbar_diff`, read with the config above). The defaults are the toolbar's
+        // own; there is no config key behind any of them.
         let ToolbarViewSettings {
             word_diff,
             line_numbers,
@@ -2764,11 +2730,15 @@ impl GitkApp {
         // The app's own cell, so a driver edit noticed before the store is published
         // is already in force when it opens. See `GitkApp::diff_drivers`.
         let diff_drivers: Arc<std::sync::atomic::AtomicU64> = Arc::default();
+        // Likewise `[cache] min_build_ms`: see `GitkApp::store_min_build`.
+        let store_min_build = Arc::new(std::sync::atomic::AtomicU64::new(
+            settings.min_build.as_millis() as u64,
+        ));
         {
             let slot = Arc::clone(&diff_store);
             let repo_path = repo_path.clone();
             let drivers = Arc::clone(&diff_drivers);
-            let min_build = std::time::Duration::from_millis(cfg.cache.min_build_ms);
+            let min_build = Arc::clone(&store_min_build);
             let _ = spawn_guarded(
                 "gitkay-cache-prune",
                 "cache store thread panicked; diffs will not be cached across runs",
@@ -2803,21 +2773,22 @@ impl GitkApp {
             prewarm_rx,
             service: highlight_service,
         } = startup_highlight;
-        // Built before the literal so the fingerprint below is derived from the very
-        // map that is stored, rather than from `cfg` a second time — the same one-source
-        // rule `set_span_settings` enforces for every later assignment.
-        let span_settings = SpanSettings {
-            enabled: syntax_enabled,
-            theme,
-            diff_bg,
-            languages: cfg.diff.languages.clone(),
-        };
+        // Taken out before the literal so the fingerprint below is derived from the
+        // very map that is stored — the same one-source rule `set_span_settings`
+        // enforces for every later assignment.
+        let ConfigSettings {
+            spans: span_settings,
+            diff: diff_settings,
+            commit_list: commit_list_cfg,
+            file_list,
+            ..
+        } = settings;
+        let syntax_enabled = span_settings.enabled;
 
         log::debug!(
             "perf: startup: GitkApp::new total {:?}",
             startup_t0.elapsed()
         );
-        let diff_settings = config_diff_settings(&cfg.diff, toolbar_diff);
         let stats = StatsLedger::new(commit_list_cfg, diff_settings, Arc::clone(&diff_drivers));
         let mut app = Self {
             commit_list: CommitList::new(
@@ -2848,7 +2819,7 @@ impl GitkApp {
             file_list_width,
             diff_settings,
             word_diff,
-            file_list: cfg.diff.file_list,
+            file_list,
             line_numbers,
             diff_toolbar_rect: None,
             diff_context_scroll: 0.0,
@@ -2877,6 +2848,8 @@ impl GitkApp {
                 textconv: Arc::new(Textconv::new()),
             },
             diff_drivers,
+            store_min_build,
+            applied_config: cfg,
             prefetch_budget,
             highlight_service,
             prefetch_tx,
@@ -5928,10 +5901,10 @@ impl GitkApp {
         }
     }
 
-    /// Live-reload the config when its file changes: fonts (off-thread rebuild),
-    /// theme/syntax/bands (re-palette + re-highlight), and the diff-shaping and
-    /// layout settings (re-diff / row rebuild as needed). On a parse error, keep
-    /// the current state and flash a toast — never blank the UI.
+    /// Live-reload the config when its file changes. What the save CHANGES is
+    /// `config_reload::plan`'s answer, compared against the config last applied;
+    /// carrying it out is `apply_reload`. On a parse error, keep the current state and
+    /// flash a toast — never blank the UI.
     fn handle_config_reload(&mut self, ctx: &egui::Context) {
         let armed = self.needs_config_reload.swap(false, Ordering::Relaxed);
         if !armed {
@@ -5942,127 +5915,127 @@ impl GitkApp {
         };
         match config::read_config(p) {
             Ok(cfg) => {
-                // The role map (sizes/families) is cheap — apply it now. The
-                // FontDefinitions rebuild can hit fontdb's system scan (~150ms,
-                // up to ~1.5s on a cold font cache) when a named family isn't
-                // cached, so it builds off-thread and lands via the
-                // pending_fonts poll — the same path as the startup cold scan,
-                // which also surfaces the thread's font warnings as the toast.
-                self.fonts = Fonts::from_config(&cfg);
-                // The sidebar's cached galleys bake the old font metrics; rebuild
-                // them lazily under the new role map.
-                self.sidebar_cache = SidebarCache::default();
-                let mut warned = false;
-                self.pending_fonts = spawn_font_build(Some(cfg.clone()));
-                if self.pending_fonts.is_none() {
-                    // Rare spawn failure: build inline (blocking) rather
-                    // than dropping the font change. self.fonts is already
-                    // set (Fonts::from_config above).
-                    let (defs, warns) = config::build_fonts(&cfg);
-                    ctx.set_fonts(defs);
-                    warned |= !warns.is_empty();
-                }
-                // Same resolve-and-warn path as startup (stderr now, toast below),
-                // so config typos aren't silent on a headless desktop.
-                let (new_theme, new_diff_bg, visuals_warned) = resolve_config_visuals(&cfg);
-                warned |= visuals_warned;
-                // Compared and assigned WHOLE, the way `DiffSettings` is below and for
-                // the same reason: a fifth span setting joins both for free, where the
-                // four-term chain this replaced would have compiled unchanged without
-                // it and left every cached diff on yesterday's colours for the session.
-                let new_spans = SpanSettings {
-                    enabled: cfg.diff.syntax,
-                    theme: new_theme,
-                    diff_bg: new_diff_bg,
-                    languages: cfg.diff.languages.clone(),
-                };
-                if new_spans != self.span_settings {
-                    // No cache clear and no span epoch. Every one of these settings is
-                    // now either IN `DiffCacheKey` — `theme`, `enabled`, and
-                    // `languages` through its fingerprint — or reaches no span at all,
-                    // which is `diff_bg`: it decides `added_bg`/`deleted_bg`, read live
-                    // from `self.diff_palette` by `diff_row_job` at render time and
-                    // never baked into a `Span`. So a stale entry MISSES, and a warm
-                    // still running under the old map comes back failing
-                    // its key check and is dropped as stale-keyed.
-                    //
-                    // That is strictly better than the clear it replaces, which threw
-                    // away the whole warm band for a `diff_bg` tweak that invalidated
-                    // nothing — and it needs no counterpart for the in-flight warms the
-                    // clear could not reach, which is what `span_gen` existed to do.
-                    self.set_span_settings(new_spans);
-                    // The highlighter rebuilt for the new theme (kept with syntax off,
-                    // so turning it back on is free) and the palette the render uses —
-                    // taken from that rebuild where there is one, so the theme blob is
-                    // loaded once. A new Arc leaves any in-flight worker holding the old
-                    // one valid. Also supersedes every pass in flight, so old-theme spans
-                    // still queued are dropped rather than applied for a frame.
-                    self.diff_palette = self.colour.span_changed(&self.span_settings);
-                    // Re-highlight the visible diff under the new settings.
-                    // Reset live spans to None so the worker re-colours every
-                    // file (the skip-done filter would otherwise keep the old
-                    // theme's colours), preserving the invariant that a `Some`
-                    // spans value always reflects the current (theme, enabled).
-                    // One vector, not a write through every row: the rows are
-                    // shared with a worker that may still be reading them, and
-                    // none of them says anything about colour any more.
-                    self.shown.blank_spans();
-                    // Re-key the live diff so its eventual stash lands under the
-                    // new span settings — and ONLY those (`respan`): the displayed
-                    // diff keeps the settings it was built with, which are not
-                    // `diff_settings` while a toolbar rebuild is still in flight.
-                    self.pane.respan_shown(&self.key_basis());
-                }
-                // show_stats changes the diff DATA (the stat lines appear or
-                // vanish), so a change to it needs a full rebuild, not just a
-                // re-highlight. Update the field first so the rebuild keys/builds
-                // under the new value; the new cache key misses and rebuilds,
-                // stale entries evict. Reload at most once, even when several
-                // config keys flip in the same save.
-                // Everything the toolbar owns passes through untouched — config has
-                // no key for any of it (the ownership split lives in
-                // `config_diff_settings`). Comparing the whole DiffSettings means a
-                // field added to it can't silently skip the reload.
-                // `[cache] min_build_ms` applies live like every other key — the
-                // template promises it, and the store is shared as an `Arc`, so
-                // the threshold moves in place rather than needing a reopen (which
-                // would re-fingerprint the repo on the UI thread).
-                if let Some(store) = self.diff_deps.store() {
-                    store.set_min_build(std::time::Duration::from_millis(cfg.cache.min_build_ms));
-                }
-                let new_settings =
-                    config_diff_settings(&cfg.diff, ToolbarDiffSettings::of(self.diff_settings));
-                let reload_diff = new_settings != self.diff_settings;
-                self.diff_settings = new_settings;
-                if let Some(invalidated) = self.stats.settings_changed(new_settings) {
-                    invalidated.clear_queue(self.prefetch_pool.as_ref());
-                }
-                // Config owns the column's shape; what switching it off or turning
-                // `line_count` on means for the numbers is `StatsLedger::configure`'s.
-                self.commit_list_cfg = cfg.commit_list;
-                if let Some(invalidated) = self.stats.configure(cfg.commit_list) {
-                    invalidated.clear_queue(self.prefetch_pool.as_ref());
-                }
-                // The file-list layout is render-only: it decides the order files are
-                // read in, in both the sidebar and the pane, but changes no diff data
-                // — which is why it stays out of `DiffSettings` and neither cache is
-                // invalidated here. Update it before any reload so the reload lays
-                // both out under the new layout in one pass; if nothing reloads,
-                // re-lay them here for a layout-only change.
-                let layout_changed = self.file_list != cfg.diff.file_list;
-                self.file_list = cfg.diff.file_list;
-                if reload_diff {
-                    self.load_selected_diff();
-                } else if layout_changed {
-                    self.relay_shown();
-                }
-                self.config_error_toast = warned.then(std::time::Instant::now);
+                let reload = config_reload::plan(
+                    &self.applied_config,
+                    &cfg,
+                    ToolbarDiffSettings::of(self.diff_settings),
+                );
+                self.applied_config = cfg;
+                self.apply_reload(reload, ctx);
             }
             Err(e) => {
                 log::warn!("{e}");
                 self.config_error_toast = Some(std::time::Instant::now());
             }
         }
+    }
+
+    /// Carry out a reload plan. Each step runs only for what moved, in this order, and
+    /// two of the orderings are load-bearing:
+    ///
+    /// - the span settings are assigned before the shown diff is re-keyed, so it is
+    ///   re-keyed under the NEW ones;
+    /// - the file layout is assigned before the re-diff, so the new diff is laid out
+    ///   once, under it.
+    ///
+    /// At most one of a re-diff and a re-lay runs: a re-diff lays the pane out anyway.
+    fn apply_reload(&mut self, reload: Reload, ctx: &egui::Context) {
+        let Reload {
+            fonts,
+            spans,
+            diff,
+            commit_list,
+            file_list,
+            min_build,
+            warnings,
+        } = reload;
+        let mut warned = !warnings.is_empty();
+        for w in &warnings {
+            log::warn!("{w}");
+        }
+        if let Some(fonts) = fonts {
+            // The role map (sizes/families) is cheap — apply it now. The
+            // FontDefinitions rebuild can hit fontdb's system scan (~150ms, up to
+            // ~1.5s on a cold font cache) when a named family isn't cached, so it
+            // builds off-thread and lands via the pending_fonts poll — the same path
+            // as the startup cold scan, which also surfaces the thread's font
+            // warnings as the toast.
+            self.fonts = fonts.roles;
+            // The sidebar's cached galleys bake the old font metrics; rebuild them
+            // lazily under the new role map.
+            self.sidebar_cache = SidebarCache::default();
+            self.pending_fonts = spawn_font_build(Some(fonts.faces.clone()));
+            if self.pending_fonts.is_none() {
+                // Rare spawn failure: build inline (blocking) rather than dropping
+                // the font change.
+                let (defs, warns) = config::build_fonts(&fonts.faces);
+                ctx.set_fonts(defs);
+                for w in &warns {
+                    log::warn!("{w}");
+                }
+                warned |= !warns.is_empty();
+            }
+        }
+        if let Some(spans) = spans {
+            // No cache clear and no span epoch. Every span setting is either IN
+            // `DiffCacheKey` — `theme`, `enabled`, and `languages` through its
+            // fingerprint — or reaches no span at all, which is `diff_bg`: it decides
+            // `added_bg`/`deleted_bg`, read live from `self.diff_palette` by
+            // `diff_row_job` at render time and never baked into a `Span`. So a stale
+            // entry MISSES, and a warm still running under the old map comes back
+            // failing its key check and is dropped as stale-keyed.
+            self.set_span_settings(spans);
+            // The highlighter rebuilt for the new theme (kept with syntax off, so
+            // turning it back on is free) and the palette the render uses — taken from
+            // that rebuild where there is one, so the theme blob is loaded once. Also
+            // supersedes every pass in flight, so old-theme spans still queued are
+            // dropped rather than applied for a frame.
+            self.diff_palette = self.colour.span_changed(&self.span_settings);
+            // Reset the live spans so the pass re-colours every file (the skip-done
+            // filter would otherwise keep the old theme's colours). One vector, not a
+            // write through every row: the rows are shared with a worker that may
+            // still be reading them.
+            self.shown.blank_spans();
+            // Re-key the live diff so its eventual stash lands under the new span
+            // settings — and ONLY those (`respan`): the displayed diff keeps the
+            // settings it was built with, which are not `diff_settings` while a
+            // toolbar rebuild is still in flight.
+            self.pane.respan_shown(&self.key_basis());
+        }
+        if let Some(min_build) = min_build {
+            // The store's own cell, so this reaches a store still opening.
+            self.store_min_build
+                .store(min_build.as_millis() as u64, Ordering::Relaxed);
+        }
+        if let Some(settings) = diff {
+            // `show_stats` and `textconv` change the diff DATA, so a change needs a
+            // rebuild under the new value: assigned first, the new key misses.
+            self.diff_settings = settings;
+            if let Some(invalidated) = self.stats.settings_changed(settings) {
+                invalidated.clear_queue(self.prefetch_pool.as_ref());
+            }
+        }
+        if let Some(column) = commit_list {
+            // Config owns the column's shape; what switching it off or turning
+            // `line_count` on means for the numbers is `StatsLedger::configure`'s.
+            self.commit_list_cfg = column;
+            if let Some(invalidated) = self.stats.configure(column) {
+                invalidated.clear_queue(self.prefetch_pool.as_ref());
+            }
+        }
+        // The file-list layout is render-only: it decides the order files are read in,
+        // in both the sidebar and the pane, but changes no diff data — which is why it
+        // stays out of `DiffSettings` and neither cache is invalidated here.
+        let relay = file_list.is_some();
+        if let Some(layout) = file_list {
+            self.file_list = layout;
+        }
+        if diff.is_some() {
+            self.load_selected_diff();
+        } else if relay {
+            self.relay_shown();
+        }
+        self.config_error_toast = warned.then(std::time::Instant::now);
     }
 
     /// Drain the three worker channels: install a finished async diff load, apply
