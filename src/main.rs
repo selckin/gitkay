@@ -65,7 +65,7 @@ use diff_highlight::{
     HighlightJob, HighlightMsg, HighlightService, VisibleRange, highlight_on_frame_loop,
     highlight_worker, spawn_prewarm,
 };
-use diff_key::{DiffCacheKey, KeyBasis, built_under, finalize_diff_key};
+use diff_key::{DiffCacheKey, KeyBasis, finalize_diff_key};
 use diff_provider::{BuildFor, DiffProvider, StoreSlot};
 use diff_store::DiffStore;
 use highlight::{DiffBg, Highlighter};
@@ -84,7 +84,7 @@ use prefetch::{
     prefetch_targets, spawn_prefetch_pool, warm_band,
 };
 use shown_diff::{FileListRow, ShownDiff};
-use stats_ledger::{StatsLedger, Submission};
+use stats_ledger::{Held, StatsLedger, Submission};
 use textconv::Textconv;
 use workers::{
     DiffLoadJob, DiffLoadResult, ForegroundJob, HistoryJob, HistoryJobKind, HistoryLoad,
@@ -3222,7 +3222,7 @@ impl GitkApp {
     /// no special case.
     ///
     /// Which diffs may hand their numbers over is the ledger's to decide
-    /// (`StatsLedger::diff_built`) — real commits only, and only under settings whose
+    /// (`StatsLedger::diff_held`) — real commits only, and only under settings whose
     /// counts match the current ones (the outgoing diff `stash_current_diff` brings here
     /// need not).
     ///
@@ -3247,7 +3247,7 @@ impl GitkApp {
         // was introduced to fix for virtual rows, arriving for real commits by another
         // route. The numbers are a sum over the `FileEntry` list, which is what the
         // sidebar beside them shows whether or not a conversion happened.
-        self.harvest_stats(&key, &data);
+        self.stats.diff_held(&key, &data, Held::Cached);
         // Kept out for the reasons `worth_persisting` refuses them: an error is not an
         // answer, and a revisit should retry rather than serve the blank or the
         // fallback.
@@ -3279,26 +3279,6 @@ impl GitkApp {
     fn set_span_settings(&mut self, spans: SpanSettings) {
         self.languages_fingerprint = highlight::languages_fingerprint(&spans.languages);
         self.span_settings = spans;
-    }
-
-    /// Take the commit-list column's numbers off a built diff, when this diff may speak
-    /// for that row.
-    ///
-    /// One function for both sites that know a diff: `cache_diff`, for the diff being
-    /// replaced, and `show_installed`, for the one arriving. Whether the diff may
-    /// speak for its row is `StatsLedger::diff_built`'s rule; this only reads off the
-    /// key what the diff was built under.
-    ///
-    /// Deliberately does NOT refuse a `Incomplete` diff, and both callers rely on
-    /// running it before their own refusal: `run_stats_job` sends a driven row's file
-    /// count and stops on the promise that the row's own diff supplies the line counts,
-    /// and a driven row is exactly the one whose driver can fail. Sound because the pane
-    /// shows the same fallback these numbers are summed from, so the column agrees with
-    /// the sidebar either way. (`warm_row`'s two drop sites are a different mechanism —
-    /// a channel, not this map — and deliberately send different values.)
-    fn harvest_stats(&mut self, key: &DiffCacheKey, data: &DiffData) {
-        self.stats
-            .diff_built(key.oid, built_under(key), || diff::built_stats(data));
     }
 
     /// Swap `data` in as the displayed content and run the install tail every
@@ -3367,12 +3347,10 @@ impl GitkApp {
     /// pending same-oid anchor then resolves against it.
     fn show_installed(&mut self, installed: Installed, data: DiffData) {
         // Told where a freshly computed diff installs, whichever copy ends up shown:
-        // the ledger evicts a virtual row whose content moved and counts this diff.
-        let key = installed.key();
-        self.stats
-            .pane_installed(key.oid, key.content, built_under(key), || {
-                diff::built_stats(&data)
-            });
+        // the ledger evicts a virtual row whose content moved and counts this diff. A
+        // diff that arrives and goes straight on screen is never `cache_diff`ed until it
+        // is replaced, so this is a real commit's harvest too.
+        self.stats.diff_held(installed.key(), &data, Held::Shown);
         let (key, outgoing, waited) = match installed {
             Installed::Kept { .. } => {
                 self.position.kept();
@@ -3406,9 +3384,6 @@ impl GitkApp {
                 waited.started.elapsed()
             );
         }
-        // The install's own harvest, beside the stash's: a diff that arrives and goes
-        // straight on screen is never `cache_diff`ed until it is replaced.
-        self.harvest_stats(&key, &data);
         self.set_diff_content(data);
         // A same-oid rebuild's anchor resolves against the content now there.
         self.position

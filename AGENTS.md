@@ -1129,7 +1129,7 @@ real commit's diff is immutable.
   blob-heavy row deferred its stats job on that promise). Summing `FileEntry` equals
   `commit_stats`, pinned by `commit_stats_agrees_with_the_panes_own_per_file_counts`
   (binary and mode-only changes, both `detect_renames` settings).
-- **That send bypasses `diff_built`'s gate, so the epoch carries the rule**: a warm is
+- **That send bypasses `diff_held`'s gate, so the epoch carries the rule**: a warm is
   stamped with `Coordinator::band_stats_epoch`, the epoch when its BAND was submitted,
   because its counts come off a diff built under the band's `key.settings`; stamped at
   claim time, pre-toggle counts installed under the current epoch and stood. Sound only
@@ -1137,13 +1137,19 @@ real commit's diff is immutable.
   wholesale — so the one hole — `finish`'s `TooBig` arm requeuing a row probed under an earlier band — is
   guarded by `Coordinator::band_settings`: a mismatched row is dropped, not requeued (and
   not recorded in `measured`, which `note_settings` just cleared).
-- **Harvested (`StatsLedger::diff_built`) only when the diff's `stats_relevant` settings
-  and drivers match the ledger's**, because `stash_current_diff` reaches `cache_diff`
-  with the OUTGOING diff of a toggle. The ledger compares against the settings it was
-  last told (`settings_changed`) and reads the drivers off the one shared cell
-  (`GitkApp::diff_drivers`), so the order of toggle and harvest does not matter
-  (`a_toggle_told_before_or_after_the_outgoing_harvest_leaves_the_same_ledger`). A
-  harvested row stops being owed, so the next submission drops its queued job.
+- **A diff the app holds is ONE event, `StatsLedger::diff_held(key, data, Held)`** —
+  `Held::Shown` at the top of `show_installed`, with the diff handed in (the `Kept` arm
+  included, where a second hold changes nothing), `Held::Cached` from `cache_diff` (the
+  outgoing diff of a stash, a warm landing) BEFORE its refusal of an `Incomplete` diff,
+  which is counted deliberately. The ledger reads `built_under` off the key and sums the
+  diff only when it keeps the sum (`a_diff_the_ledger_would_not_count_is_never_summed`).
+- **A real commit's counts are harvested only when the diff's `stats_relevant` settings
+  and drivers match the ledger's**, held either way, because `stash_current_diff`
+  reaches `cache_diff` with the OUTGOING diff of a toggle. The ledger compares against
+  the settings it was last told (`settings_changed`) and reads the drivers off the one
+  shared cell (`GitkApp::diff_drivers`), so the order of toggle and harvest does not
+  matter (`a_toggle_told_before_or_after_the_outgoing_harvest_leaves_the_same_ledger`).
+  A harvested row stops being owed, so the next submission drops its queued job.
 - **The install rule**: a result whose `LineStats` has not `answered()` never replaces
   one that has. `run_stats_job`'s deferral sends `FilesOnly` (`NotAsked`) on the premise
   the diff supplies the rest, and puts the oid in `measured`, so a downgrade landing
@@ -1161,12 +1167,13 @@ real commit's diff is immutable.
   `hide_deleted` do not blank the column. It clears the ledger and last submission and
   bumps the epoch; a job running across it keeps its claim and lands stale.
 - **The two virtual rows keep one sentinel oid forever**, and a worktree edit never
-  touches `.git`. `StatsLedger::pane_installed`, told where a freshly computed diff
-  installs, evicts a virtual row whose content hash moved, **whatever else moved with
-  it** — ambiguity resolves toward recomputing, so those two rows blank briefly on a
+  touches `.git`. `StatsLedger::diff_held`, told `Held::Shown` where a freshly computed
+  diff installs, evicts a virtual row whose content hash moved, **whatever else moved
+  with it** — ambiguity resolves toward recomputing, so those two rows blank briefly on a
   context change. In the same step it installs that diff's own counts when built under
-  the settings and drivers the column counts under (`counts_match`). `diff_built` stays
-  real-commits-only (it also sees the diff being REPLACED). While the pane is loading a
+  the settings and drivers the column counts under (`counts_match`). A virtual row held
+  `Held::Cached` does neither: that harvest is real-commits-only (it also sees the diff
+  being REPLACED, which may predate an edit). While the pane is loading a
   virtual row (`Wait::oid`) the dispatch leaves it out (`pane_loading`).
 - **An eviction supersedes that row's job in flight and that row's alone**: the epoch is
   monotone with three floors — one an invalidation raises for every row, one a `.git`
@@ -2105,7 +2112,7 @@ env XDG_CACHE_HOME=(mktemp -d) XDG_DATA_HOME=(mktemp -d) BENCH_REPO=… BENCH_RE
   real commit's oid pins it (`content` 0); the range row's ENDPOINTS do
   (`hash_range_ends`, mixed in by `KeyBasis::key` before the diff exists, which is what
   lets it take the synchronous cache hit); only uncommitted/staged are hashed after the
-  diff. All three are still virtual for eviction — `StatsLedger::pane_installed` and
+  diff. All three are still virtual for eviction — `StatsLedger::diff_held` and
   `stash_current_diff`'s `retain_keys` read `content` moving. Adoption and caching a
   superseded result stay gated on `is_real_commit` (optimisations, not correctness).
 - **The range row carries no parents** (it contains the head rather than descending

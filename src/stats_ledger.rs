@@ -2,7 +2,7 @@
 //! still owes.
 //!
 //! Every write to the column's numbers comes through here, as an event — a dispatch, a
-//! landed job, a diff built or installed, a settings or driver change, a config change,
+//! landed job, a diff the app holds, a settings or driver change, a config change,
 //! a `.git` reload — and nothing outside holds the map. That is the point of the module:
 //! each rule below was once a free function handed `GitkApp`'s fields, and the column
 //! went blank for the session three separate times through a writer that reached the
@@ -20,7 +20,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::config::CommitListSection;
-use crate::diff::{CommitKind, CommitStats, DiffSettings, StatsWant, is_real_commit};
+use crate::diff::{
+    self, CommitKind, CommitStats, DiffData, DiffSettings, StatsWant, is_real_commit,
+};
+use crate::diff_key::{DiffCacheKey, built_under};
 use crate::history::CommitInfo;
 use crate::prefetch::{PoolHandle, StatsResult};
 
@@ -29,6 +32,15 @@ use crate::prefetch::{PoolHandle, StatsResult};
 pub struct BuiltUnder {
     pub settings: DiffSettings,
     pub drivers: u64,
+}
+
+/// How the app holds a diff it tells the ledger about.
+#[derive(Clone, Copy)]
+pub enum Held {
+    /// Installed on screen (`show_installed`), whichever copy ends up shown.
+    Shown,
+    /// Being cached: the outgoing diff a stash caches, or a warm landing.
+    Cached,
 }
 
 /// The rows to hand the pool, as the ledger decided them. The caller turns each oid
@@ -249,6 +261,37 @@ impl StatsLedger {
         }
     }
 
+    /// A diff exists and the app holds it. Real commit: harvest its counts when built
+    /// under what the column counts under. Virtual row, `Shown`: record its content hash
+    /// (evicting on a move) and install its counts. Virtual row, `Cached`: nothing.
+    ///
+    /// The one event for every place the app holds a diff — `show_installed`, for the
+    /// one arriving on screen, and `cache_diff`, for the one being replaced or a warm
+    /// landing — so none of them has to know which half of the domain each rule below
+    /// covers (`diff_built` the real commits, `pane_installed` the virtual rows). It
+    /// reads off the key what the diff was built under, and sums the diff only when the
+    /// sum would be kept.
+    ///
+    /// Deliberately does NOT refuse an `Incomplete` diff, and both callers rely on
+    /// telling the ledger before their own refusal: `run_stats_job` sends a driven row's
+    /// file count and stops on the promise that the row's own diff supplies the line
+    /// counts, and a driven row is exactly the one whose driver can fail. Sound because
+    /// the pane shows the same fallback these numbers are summed from, so the column
+    /// agrees with the sidebar either way. (`warm_row`'s two drop sites are a different
+    /// mechanism — a channel, not this map — and deliberately send different values.)
+    ///
+    /// Holding the same diff again changes nothing: the `Kept` install holds a fresh
+    /// copy under the very key already on screen.
+    pub fn diff_held(&mut self, key: &DiffCacheKey, data: &DiffData, held: Held) {
+        let built_under = built_under(key);
+        let counts = || diff::built_stats(data);
+        match (CommitKind::of(key.oid).is_virtual(), held) {
+            (false, Held::Shown | Held::Cached) => self.diff_built(key.oid, built_under, counts),
+            (true, Held::Shown) => self.pane_installed(key.oid, key.content, built_under, counts),
+            (true, Held::Cached) => {}
+        }
+    }
+
     /// A diff was built — the pane's, a warm's, or the outgoing one being cached — and
     /// these are its counts. Taking the column's numbers off it is what stops the same
     /// blobs being read twice, once for the column and once for the pane.
@@ -265,7 +308,7 @@ impl StatsLedger {
     /// matter: told before the harvest, the ledger refuses it; told after, it clears it.
     ///
     /// `counts` is asked only once both hold: summing a diff's files is O(files).
-    pub fn diff_built(
+    fn diff_built(
         &mut self,
         oid: git2::Oid,
         built_under: BuiltUnder,
@@ -314,7 +357,7 @@ impl StatsLedger {
     /// frame its job landed leaves the target list unchanged, and the row owed for good.
     ///
     /// `counts` is asked only when it would be installed, as in `diff_built`.
-    pub fn pane_installed(
+    fn pane_installed(
         &mut self,
         oid: git2::Oid,
         content_hash: u64,
@@ -527,8 +570,11 @@ fn stats_satisfy(entry: Option<&Option<CommitStats>>, want: StatsWant) -> bool {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use crate::diff::{DiffSource, LineStats, oid_staged, oid_uncommitted};
+    use crate::diff::{
+        DiffLine, DiffSource, FileEntry, LineKind, LineStats, oid_staged, oid_uncommitted,
+    };
     use crate::prefetch::warm_band;
+    use crate::test_repo::file_entry;
     use crate::tests::{ci, ds, oid};
 
     pub fn cfg(file_count: bool, line_count: bool) -> CommitListSection {
@@ -1389,6 +1435,99 @@ pub mod tests {
             l.dispatch(&list, 0..1, 0..0, None),
             None,
             "a failure does not loop"
+        );
+    }
+
+    /// A cache key for `oid`'s diff with content hash `content`, under `ds()` and
+    /// driver fingerprint 0 — what `ledger()` counts under.
+    fn held_key(oid: git2::Oid, content: u64) -> DiffCacheKey {
+        DiffCacheKey {
+            oid,
+            settings: ds(),
+            theme: crate::highlight::DEFAULT_THEME,
+            enabled: true,
+            content,
+            drivers: 0,
+            languages: 0,
+        }
+    }
+
+    /// A built diff of one file, `+2 -1`. It needs a row: a diff with none is a
+    /// FAILED build, which has no numbers to give.
+    fn held_diff() -> DiffData {
+        DiffData::new(
+            vec![DiffLine::new("+x", LineKind::Add)],
+            vec![FileEntry {
+                additions: 2,
+                deletions: 1,
+                ..file_entry("a", None)
+            }],
+        )
+    }
+
+    /// A held diff speaks for a real commit however it is held, and for a virtual row
+    /// only when shown: a cached virtual diff may predate an edit, so it neither
+    /// answers the row nor records its content.
+    #[test]
+    fn a_held_diff_speaks_for_its_row_by_kind_and_holding() {
+        let data = held_diff();
+        let counts = Some(counted(1, 2, 1));
+        let unc = oid_uncommitted();
+        let mut l = ledger();
+
+        l.diff_held(&held_key(oid(1), 0), &data, Held::Shown);
+        assert_eq!(l.cell(oid(1)), counts, "a real commit, shown");
+        l.diff_held(&held_key(oid(2), 0), &data, Held::Cached);
+        assert_eq!(l.cell(oid(2)), counts, "a real commit, cached");
+
+        l.diff_held(&held_key(unc, 5), &data, Held::Cached);
+        assert_eq!(l.cell(unc), None, "a virtual row, cached");
+        let before = l.stamp();
+        l.diff_held(&held_key(unc, 6), &data, Held::Shown);
+        assert_eq!(
+            l.stamp(),
+            before,
+            "the cached copy recorded no content, so another hash is a first sighting"
+        );
+        assert_eq!(l.cell(unc), counts, "a virtual row, shown");
+        l.diff_held(&held_key(unc, 7), &data, Held::Shown);
+        assert_eq!(
+            l.stamp(),
+            before + 1,
+            "the shown copy's content was recorded, so a move evicts"
+        );
+    }
+
+    /// The `Kept` install holds the diff already on screen again, real commits
+    /// included: a second hold of the same diff must move nothing — no cell, no epoch,
+    /// and no re-opened dispatch gate.
+    #[test]
+    fn holding_the_same_diff_twice_changes_nothing() {
+        let data = held_diff();
+        let unc = oid_uncommitted();
+        let list = vec![
+            ci(DiffSource::Commit(oid(1))),
+            ci(DiffSource::Uncommitted),
+            ci(DiffSource::Commit(oid(3))),
+        ];
+        let mut l = ledger();
+        let hold = |l: &mut StatsLedger| {
+            l.diff_held(&held_key(oid(1), 0), &data, Held::Shown);
+            l.diff_held(&held_key(unc, 5), &data, Held::Shown);
+        };
+
+        hold(&mut l);
+        assert_eq!(offered(&mut l, &list, 0..3), vec![oid(3)]);
+        let (real, virt, epoch) = (l.cell(oid(1)), l.cell(unc), l.stamp());
+
+        hold(&mut l);
+        assert_eq!(l.cell(oid(1)), real, "the real commit's cell");
+        assert_eq!(l.cell(unc), virt, "the virtual row's cell");
+        assert_eq!(l.stamp(), epoch, "no job in flight is superseded");
+        assert_eq!(
+            l.dispatch(&list, 0..3, 0..0, None),
+            None,
+            "the last submission still stands"
         );
     }
 }
