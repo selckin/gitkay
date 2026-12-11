@@ -2343,10 +2343,12 @@ fn make_config_watcher(
 }
 
 /// Start the `.git` watcher (refs, HEAD, index). Watch the *directories*, not the
-/// files: git replaces HEAD/index/packed-refs via lock-file + rename, and an
-/// inotify watch on the file itself dies with the old inode (`IN_IGNORED`) after the
-/// first such update — the second `git add` or `git checkout` of a session would
-/// go unseen. Same technique as `make_config_watcher`; events are filtered to the
+/// files: git replaces HEAD/index/packed-refs via lock-file + rename, and a watch
+/// on a file that does not exist yet (`packed-refs`, a fresh repo's `index`) cannot
+/// be placed at all. A file watch also died with the old inode (`IN_IGNORED`)
+/// after the first replacement under notify 8, so the second `git add` went
+/// unseen; notify 9 follows a replaced file, which the directory watch does not
+/// rely on. Same technique as `make_config_watcher`; events are filtered to the
 /// reload-relevant paths. Also returns whether coverage is degraded (a target
 /// failed to watch — surfaced as a startup issue).
 fn make_git_watcher(
@@ -8707,6 +8709,72 @@ mod tests {
             Some("a.txt"),
             "b.txt detected as copy of a.txt"
         );
+    }
+
+    /// Polls `flag` until it is set or five seconds pass; the watchers deliver on
+    /// notify's own thread, so there is no event to block on instead.
+    fn watcher_fired(flag: &AtomicBool) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if flag.swap(false, Ordering::Relaxed) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        false
+    }
+
+    /// git replaces HEAD by writing `HEAD.lock` and renaming it over HEAD. The
+    /// watcher watches the directory, so the SECOND replacement must fire too —
+    /// the case a watch on the file itself missed under notify 8 (this test failed
+    /// with the watch moved onto HEAD there; notify 9 follows a replaced file).
+    #[test]
+    fn the_git_watcher_sees_head_replaced_twice_by_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let git_dir = dir.path().join(".git");
+        std::fs::create_dir_all(git_dir.join("refs/heads")).unwrap();
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/master\n").unwrap();
+        let flag = Arc::new(AtomicBool::new(false));
+        let (watcher, degraded) =
+            make_git_watcher(&egui::Context::default(), Arc::clone(&flag), &git_dir);
+        assert!(watcher.is_some() && !degraded, "watcher started fully");
+
+        for (round, target) in ["refs/heads/a", "refs/heads/b"].into_iter().enumerate() {
+            let lock = git_dir.join("HEAD.lock");
+            std::fs::write(&lock, format!("ref: {target}\n")).unwrap();
+            std::fs::rename(&lock, git_dir.join("HEAD")).unwrap();
+            assert!(watcher_fired(&flag), "HEAD replacement {} seen", round + 1);
+        }
+
+        // A new ref, created under the recursively watched refs/ tree.
+        std::fs::write(git_dir.join("refs/heads/topic"), "0".repeat(40)).unwrap();
+        assert!(watcher_fired(&flag), "a new ref seen");
+    }
+
+    /// The dotfiles case: the config path is a symlink into another directory,
+    /// and an editor saves the REAL file atomically (temp file + rename). Only
+    /// the target's directory sees that, as a Create.
+    #[test]
+    fn the_config_watcher_sees_an_atomic_save_behind_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg_dir, dotfiles) = (dir.path().join("config"), dir.path().join("dotfiles"));
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::create_dir_all(&dotfiles).unwrap();
+        let real = dotfiles.join("config.toml");
+        std::fs::write(&real, "[diff]\n").unwrap();
+        let link = cfg_dir.join("config.toml");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let flag = Arc::new(AtomicBool::new(false));
+        let watcher = make_config_watcher(&egui::Context::default(), Arc::clone(&flag), &link);
+        assert!(watcher.is_some(), "watcher started");
+
+        let tmp = dotfiles.join(".config.toml.swp");
+        std::fs::write(&tmp, "[diff]\ncontext = 5\n").unwrap();
+        std::fs::rename(&tmp, &real).unwrap();
+        assert!(watcher_fired(&flag), "an atomic save of the real file seen");
+
+        std::fs::write(&link, "[diff]\ncontext = 6\n").unwrap();
+        assert!(watcher_fired(&flag), "a write through the link seen");
     }
 
     #[test]

@@ -21,7 +21,7 @@ egui = "0.37"
 git2 = "0.21"
 chrono = "0.4"
 arboard = "3"
-notify = "8"
+notify = "9"
 serde = { version = "1.0.228", features = ["derive"] }
 toml = "1.1.2"
 fontdb = "0.24.0"
