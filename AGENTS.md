@@ -1777,7 +1777,11 @@ The invariants:
     every uncommitted delta — at its `stat` size.
 - **The context menu takes its oid from the diff on screen (`PaneLoader::shown`), never `selected_oid()`**, and
   is pinned to the diff it was opened over by `diff_menu_salt` — otherwise an open menu
-  survives the diff being replaced and writes a file the user never right-clicked.
+  survives the diff being replaced and writes a file the user never right-clicked. The
+  salt is the row-shaping key fields AND `ShownDiff::layout_gen`, because the key alone
+  does not name the rows: a `.git` reload rebuilds a textconv fallback under the
+  identical key, and a `[diff] file_list` re-lay reorders files without re-keying
+  (`the_menu_salt_changes_when_the_rows_move_under_one_key`).
 - **Each destructive guard is pinned by a test demonstrated to fail without it.** A new
   guard without one is not covered. Assert through a **reopened** `Repository` when
   testing that a mutation reached `.git/index`.
@@ -2054,7 +2058,7 @@ env XDG_CACHE_HOME=(mktemp -d) XDG_DATA_HOME=(mktemp -d) BENCH_REPO=… BENCH_RE
 - **egui's auto ids are positional**, so an open menu migrates when the list under it
   changes. Rows interact with `ui.id().with(("diff_row", menu_salt, line, sub))`: the
   LINE (not the visual row, which re-points after a re-wrap) stops the row moving, and
-  `diff_menu_salt` stops the diff changing (see **Write actions**). `sub` only separates
+  `diff_menu_salt` stops the diff or its layout changing (see **Write actions**). `sub` only separates
   two rows of one wrapped line.
 
 ### The commit list and graph

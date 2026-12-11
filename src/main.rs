@@ -1091,7 +1091,8 @@ fn diff_pad_rows(n_rows: usize, last_top_anchor: Option<usize>, viewport_rows: u
 /// the file list churns most. But `theme` and `enabled` only recolour the same
 /// lines (they change spans, never the line or file list), so hashing them would
 /// dismiss an open menu on a live config reload that merely re-themed the diff.
-fn diff_menu_salt(key: Option<&DiffCacheKey>) -> u64 {
+/// `layout_gen` is `ShownDiff::layout_gen`, for the rows a key does not name.
+fn diff_menu_salt(key: Option<&DiffCacheKey>, layout_gen: u64) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     // A discriminant first, so "no diff on screen" is its own identity rather
@@ -1119,6 +1120,11 @@ fn diff_menu_salt(key: Option<&DiffCacheKey>) -> u64 {
             (oid, settings, content, drivers).hash(&mut h);
         }
     }
+    // The key does not name the rows on its own: a `.git` reload rebuilds a textconv
+    // fallback under the identical key, and a `[diff] file_list` re-lay reorders the
+    // files without re-keying. Both move the layout generation (as does every
+    // replace); a recolour and a kept identical copy do not.
+    h.write_u64(layout_gen);
     h.finish()
 }
 
@@ -5459,7 +5465,10 @@ impl GitkApp {
                         current_rect: None,
                         cache: &mut cache,
                         pending_apply: None,
-                        menu_salt: diff_menu_salt(self.pane.shown()),
+                        menu_salt: diff_menu_salt(
+                            self.pane.shown(),
+                            self.diff_pane.shown().layout_gen(),
+                        ),
                         any_menu_open: egui::Popup::is_any_open(ui.ctx()),
                     };
                     let mut scroll_to: Option<usize> = None;
@@ -6585,7 +6594,10 @@ impl eframe::App for GitkApp {
                             .line_starts()
                             .last()
                             .map(|&(s, _)| s),
-                        menu_salt: diff_menu_salt(self.pane.shown()),
+                        menu_salt: diff_menu_salt(
+                            self.pane.shown(),
+                            self.diff_pane.shown().layout_gen(),
+                        ),
                         test_files: self.diff_pane.shown().is_test(),
                     };
                     // One render path for both modes. Syntax-on takes row colours from
@@ -7243,23 +7255,23 @@ mod tests {
         let other_commit = key(git2::Oid::from_bytes(&[7u8; 20]).unwrap(), 1);
 
         assert_eq!(
-            diff_menu_salt(Some(&a)),
-            diff_menu_salt(Some(&same)),
+            diff_menu_salt(Some(&a), 0),
+            diff_menu_salt(Some(&same), 0),
             "the same diff must keep one id, or menus would close every frame"
         );
         assert_ne!(
-            diff_menu_salt(Some(&a)),
-            diff_menu_salt(Some(&edited)),
+            diff_menu_salt(Some(&a), 0),
+            diff_menu_salt(Some(&edited), 0),
             "a working-tree edit re-keys the diff and must orphan an open menu"
         );
         assert_ne!(
-            diff_menu_salt(Some(&a)),
-            diff_menu_salt(Some(&other_commit)),
+            diff_menu_salt(Some(&a), 0),
+            diff_menu_salt(Some(&other_commit), 0),
             "selecting another commit must orphan an open menu"
         );
         assert_ne!(
-            diff_menu_salt(None),
-            diff_menu_salt(Some(&a)),
+            diff_menu_salt(None, 0),
+            diff_menu_salt(Some(&a), 0),
             "no diff on screen is its own identity"
         );
         // …but only the fields that decide the ROWS. A live config reload that
@@ -7272,9 +7284,37 @@ mod tests {
             ..a
         };
         assert_eq!(
-            diff_menu_salt(Some(&a)),
-            diff_menu_salt(Some(&retimed)),
+            diff_menu_salt(Some(&a), 0),
+            diff_menu_salt(Some(&retimed), 0),
             "a re-theme changes only colours, so it must not orphan an open menu"
+        );
+    }
+
+    /// The key alone does not name the rows: a `.git` reload rebuilds a textconv
+    /// fallback under the IDENTICAL key (a converted file grows from one row to its
+    /// whole text), and a `[diff] file_list` re-lay reorders the files without
+    /// re-keying anything. Either moves the layout generation, and a menu opened over
+    /// the old rows must not survive it to act on whatever file now sits at its line.
+    #[test]
+    fn the_menu_salt_changes_when_the_rows_move_under_one_key() {
+        let a = DiffCacheKey {
+            oid: git2::Oid::from_bytes(&[7u8; 20]).unwrap(),
+            settings: ds(),
+            theme: highlight::EmbeddedThemeName::CatppuccinMocha,
+            enabled: true,
+            content: 0,
+            drivers: 0,
+            languages: 0,
+        };
+        assert_eq!(
+            diff_menu_salt(Some(&a), 3),
+            diff_menu_salt(Some(&a), 3),
+            "control: the same key and layout keep one id"
+        );
+        assert_ne!(
+            diff_menu_salt(Some(&a), 3),
+            diff_menu_salt(Some(&a), 4),
+            "rows replaced or re-laid under one key must orphan an open menu"
         );
     }
 
