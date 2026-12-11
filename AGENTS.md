@@ -535,6 +535,19 @@ longer than a frame's budget would restart every frame and never finish. A later
 the next install, a revisit, a span-settings reload — finds the rest through
 `pending_files` and asks for a thread again first. It reports settled itself, nothing
 else being left to.),
+`src/commit_list.rs` (`CommitList`, the **commit list**: the rows, everything derived
+from them — the graph rows, the oid → row and first-child maps, the layout's resume state
+(`derive`, run on the history worker for a rebuild) — the selection and its branch
+highlight, the search query, its matches and cursor, whether the list is the
+**provisional list**, and the app's own startup pick. Pure in `stats_ledger`'s way: the
+scope flags it needs (`--reflog`, `--combined`, whether the scope is resumable) are fixed
+for the process and given at construction; told `install_startup`, `rebuild`, `append`,
+`select`, `set_query`/`step_match`/`rewind_matches`, it answers the real-commit count the
+history loader budgets, whether a selection MOVED (what retires a write error — the app's,
+not the list's), the match to jump to, and the `Rows` snapshot the history loader reads.
+Which row stays selected across a whole-list replacement is ONE rule (`reselect_row`, plus
+the startup carry-over); a query is matched by ONE predicate (`commit_matches`) whether the
+list was rematched whole or extended),
 `src/shown_diff.rs` (`ShownDiff`, the **shown diff**: the `DiffData` the pane displays,
 held WHOLE rather than split into fields — so no field of it can be lost at the display
 boundary, which is what the retired `into_parts`/`from_parts` pair existed to police —
@@ -1079,7 +1092,7 @@ The invariants:
   children* on git.git past row 252, which breaks the graph layout invariant. Test any
   ordering change against git.git at 700+ rows, checking parent-before-child.
 - **The provisional walk is an approximation, and it is TOLD when it is needed rather
-  than predicting it.** `history_is_provisional` blocks the scroll extension until the
+  than predicting it.** A provisional list (`CommitList::is_provisional`) blocks the scroll extension until the
   real walk lands; it is deliberately unmarked in the UI. Its whole purpose is covering
   an intolerably slow walk, so racing one that is both exact and fast could only
   reintroduce the reshuffle it exists to avoid — but "is the real walk the lazy one?"
@@ -1319,7 +1332,7 @@ sorted drivers keep the same rows with the same rewritten parents.
   (`history::seek_commits_tail`) and scans for it. It skips and anchors through
   `skip_to_anchor`, the one step `load_commits_tail`'s resume also takes, so the two
   cannot count the loaded prefix differently. Either answer is an ordinary `Extend`
-  through the match **and up to `LOAD_BATCH` past it**, so `append_commits` installs
+  through the match **and up to `LOAD_BATCH` past it**, so `CommitList::append` installs
   it and the pending reveal centres it. A load that stopped at the match would leave
   it on the last row, where it cannot be centred. The margin's `max_new` is the whole
   ask, so a load cut short by the true end of the history latches the loader's
@@ -1376,7 +1389,7 @@ sorted drivers keep the same rows with the same rewritten parents.
   a large data repository at 1.6ms (release) for the 2,627 rows down to row 2,827, before the
   margin added a page to that. Extrapolated linearly, a reveal 200k rows deep costs
   ~120ms in one frame.
-- **Central panel**: commit graph + list (`show_commit_list`), virtualized with egui `show_rows` (same mechanism as the diff pane). Lazy loading: 200 initial, +500 on scroll-near-bottom — computed on a `gitkay-history-load` worker (never the frame loop), appended incrementally via `load_commits_tail` in the common plain scope, full background rebuild otherwise. The debounced git-watcher reload takes the same worker path. The history loader's epoch supersedes stale results; both land in `drain_history_results`. An append installs through `append_commits` — O(tail), not O(history): the graph layout **resumes** from the stored `GraphLayoutState` (pipes + colour counter) and the lookup maps / search matches extend in place, leaving selection and scroll untouched. The resume is unsound when a previously out-of-scope merge parent lands in the tail (its already-laid-out merge row would gain a diagonal only a relayout can add) — `deferred_parents` tracks those and forces a full `resync_commits` then; `layout_resume_matches_full_layout` pins the parity. A rebuild arrives with its `DerivedHistory` already computed on the worker (`rebuild_load`), so the frame loop only installs it and restores the selection (`install_derived` + `finish_resync`)
+- **Central panel**: commit graph + list (`show_commit_list`), virtualized with egui `show_rows` (same mechanism as the diff pane). Lazy loading: 200 initial, +500 on scroll-near-bottom — computed on a `gitkay-history-load` worker (never the frame loop), appended incrementally via `load_commits_tail` in the common plain scope, full background rebuild otherwise. The debounced git-watcher reload takes the same worker path. The history loader's epoch supersedes stale results; both land in `drain_history_results`. An append installs through `CommitList::append` — O(tail), not O(history): the graph layout **resumes** from the stored `GraphLayoutState` (pipes + colour counter) and the lookup maps / search matches extend in place, leaving selection and scroll untouched. The resume is unsound when a previously out-of-scope merge parent lands in the tail (its already-laid-out merge row would gain a diagonal only a relayout can add) — `deferred_parents` tracks those and forces a whole relayout then; `layout_resume_matches_full_layout` pins the parity. A rebuild arrives with its `DerivedHistory` already computed on the worker (`rebuild_load`), so the frame loop only installs it and restores the selection (`CommitList::rebuild`). Which row stays selected across any whole-list replacement — by oid, by position under `--reflog`, row 0 otherwise, and at startup the reader's choice carried off a provisional list but never the app's own pick — is ONE function there (`reselect_row`, plus `install_startup`'s carry-over), where it used to be three install paths each with its own copy
 - **Scope notice**: why the view holds less than the command line asked for —
   `history::scope_notice`, pure, one phrasing for both the log line and the screen
   (`refresh_scope_notice` writes both, and
@@ -2636,6 +2649,16 @@ there ends at the same chunk count), and an over-long row cut on a char boundary
 holds the summary to a brute-force recount from the text over about two and a half
 blocks of every row shape and over a `gather`ed permutation of them, and `tab_count` to
 the true count of a saturated row,
+`commit_list` (fake oids, no repository: a rebuild keeping the selected commit and
+falling back to row 0 (and an empty list selecting nothing), a rebuilt reflog keeping the
+POSITION where by oid it would land on another entry for the same commit, the real list
+keeping the reader's choice off a provisional one but neither the app's own pick nor a
+choice off a real one, `--combined` at startup, an append extending the matches and the
+graph exactly as a whole install would and keeping the cursor, an append that cannot resume
+laying out again and keeping the selection, `select` reporting only a real move, matches
+stepping and wrapping, a query typed before the list arrived, and the `Rows` the history
+loader reads — each rule demonstrated caught by breaking it; plus the index maps, the branch
+highlight and the startup pick, moved with it),
 `shown_diff` (a hand-built diff in delta order: a replace laying the pane out in the
 sidebar's order with the rows renumbered and the line ranges and test flags derived from
 the laid-out files, `take` handing back the laid-out rows, colour and flags and leaving

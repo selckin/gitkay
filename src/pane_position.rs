@@ -386,7 +386,7 @@ pub struct PanePosition {
     /// Tagged with the oid it was measured against, and `installed` drops a mismatched
     /// anchor instead of resolving it against the wrong diff's lines. The tag is
     /// load-bearing, not belt-and-braces: the selection can move without a `select`
-    /// at all (`jump_to_current_match_deferred` selects on a search keystroke and
+    /// at all (`jump_to_match_deferred` selects on a search keystroke and
     /// defers the diff load), and the pane loader deliberately lets a result for the
     /// selected row install even under a stale epoch — so a different commit's install,
     /// landing while this one's anchored load is still in flight, can consume the

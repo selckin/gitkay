@@ -7,7 +7,7 @@
 //!
 //! **The subtle part of the app**, resting on one invariant — a commit's first parent
 //! always continues straight, so no merge draws a false diagonal — plus the resume
-//! contract `append_commits` needs: laying out a tail from the stored
+//! contract `CommitList::append` needs: laying out a tail from the stored
 //! `GraphLayoutState` must equal relaying the whole list, which holds only while no
 //! previously out-of-scope merge parent appears in that tail (`deferred_parents` is
 //! how the caller is told it does not). Change this only with the suite below green;
@@ -47,7 +47,7 @@ impl GraphLayoutState {
     /// for being beyond the laid-out window: the full layout gives that merge row a
     /// diagonal, and a resume cannot add one to a row it has already emitted.
     ///
-    /// The rule lives HERE, with the state it reads, rather than at `append_commits`.
+    /// The rule lives HERE, with the state it reads, rather than at `CommitList::append`.
     /// Spelled at the consumer it was a rule by convention — the field had to be `pub`
     /// for it, `layout_resume_matches_full_layout` pinned a copy of the check rather
     /// than the check, so the test could not fail on the production rule changing, and
@@ -71,8 +71,8 @@ fn alloc_lane(pipes: &mut Vec<Option<(git2::Oid, usize)>>, slot: (git2::Oid, usi
 }
 
 /// `layout_graph_rows` over the whole list from a fresh state. Test-suite entry
-/// point — production goes through `derive_from_commits` (full layout, keeping
-/// the resume state) or `append_commits` (tail resume).
+/// point — production goes through `commit_list::derive` (full layout, keeping
+/// the resume state) or `CommitList::append` (tail resume).
 #[cfg(test)]
 fn layout_graph(commits: &[CommitInfo]) -> Vec<GraphRow> {
     let oid_set: HashSet<git2::Oid> = commits.iter().map(|c| c.oid).collect();
@@ -250,7 +250,7 @@ mod tests {
     use crate::history::CommitInfo;
     use crate::tests::{commit, oid};
 
-    /// The incremental append (`append_commits`) is only sound because resuming
+    /// The incremental append (`CommitList::append`) is only sound because resuming
     /// `layout_graph_rows` from the prefix's end state reproduces exactly what a
     /// full relayout would produce — unless a previously out-of-scope merge
     /// parent lands in the tail, which `deferred_parents` must flag. Pin both
@@ -294,7 +294,7 @@ mod tests {
                 let mut state = GraphLayoutState::default();
                 let prefix_rows =
                     layout_graph_rows(prefix, |oid| prefix_oids.contains(oid), &mut state);
-                // The check append_commits performs, asked of the same function.
+                // The check `CommitList::append` performs, asked of the same function.
                 if state.resume_unsound_for(tail) {
                     saw_unsound = true;
                     continue;

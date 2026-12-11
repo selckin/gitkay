@@ -2311,7 +2311,7 @@ struct ProvisionalNode {
 /// identical to the real walk at 200/700/5000 rows on git.git, elasticsearch and
 /// a private monorepo, git.git being precisely where the unrestricted walk diverges. That
 /// exactness is deliberately NOT exploited to unblock the scroll extension: it
-/// buys ~335ms on git.git and would cost conditioning `history_is_provisional`
+/// buys ~335ms on git.git and would cost conditioning `CommitList::is_provisional`
 /// on a flag.
 pub fn provisional_commits(repo: &Repository, max: usize, first_parent: bool) -> Vec<CommitInfo> {
     let ref_map = build_ref_map(repo);
@@ -3783,11 +3783,10 @@ mod tests {
         // load_commits pushes uncommitted first, then staged, then history — so a
         // rebuild that no longer has the uncommitted row must land on staged, not
         // somewhere arbitrary in history. This test covers only that row-ordering
-        // half. The other half of the claimed selection behaviour — that
-        // finish_resync falls back to row 0 when the previously selected oid is
-        // gone, which is what actually makes the *selection* land on staged — is
-        // NOT covered by any test: GitkApp cannot be constructed in this test
-        // module, so finish_resync itself is untested here.
+        // half. The other half — that a rebuild falls back to row 0 when the
+        // previously selected oid is gone, which is what actually makes the
+        // *selection* land on staged — is `CommitList`'s, and pinned there
+        // (`a_rebuild_keeps_the_selected_commit_and_falls_back_to_row_zero`).
         let (_d, repo) = temp_repo();
         commit_file(&repo, "f.txt", "base\n", "base");
 
@@ -3807,7 +3806,7 @@ mod tests {
         assert_eq!(
             after[0].oid,
             oid_staged(),
-            "row 0 — where finish_resync falls back — must be the staged row"
+            "row 0 — where a rebuild's selection falls back — must be the staged row"
         );
     }
 

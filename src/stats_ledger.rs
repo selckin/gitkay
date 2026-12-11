@@ -195,7 +195,7 @@ impl StatsLedger {
     ///
     /// Deduped by oid (first appearance wins, order otherwise preserved) — a `--reflog`
     /// view routinely shows the same oid at several visible indices (reset-and-back,
-    /// amends; see `finish_resync`). Duplicates would otherwise put N jobs for one commit
+    /// amends; see `CommitList`'s reselection). Duplicates would otherwise put N jobs for one commit
     /// in the queue, where the claim makes all but one a wasted dequeue, and the returned
     /// list is also what `dispatch` compares against the last submission — a list that
     /// varies with row *positions* rather than with content would resubmit on every

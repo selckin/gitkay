@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use git2::Repository;
 
 use crate::cli;
+use crate::commit_list::{DerivedHistory, derive};
 use crate::diff::{DiffAnchor, DiffData, DiffProgress, RowScope, anchor_hint};
 use crate::diff_highlight::{HighlightBudget, highlight_diff_within};
 use crate::diff_key::DiffCacheKey;
@@ -32,7 +33,7 @@ use crate::history::{
 };
 use crate::prefetch::InflightClaim;
 use crate::textconv::Textconv;
-use crate::{DerivedHistory, LOAD_BATCH, derive_from_commits, finalize_diff_key};
+use crate::{LOAD_BATCH, finalize_diff_key};
 
 /// Time backstop for the pre-highlight pass. The pass is bounded by **rows** —
 /// colour the landing screenful — and this only stops a pathological grammar, or
@@ -490,7 +491,7 @@ pub struct HistoryResult {
 
 pub enum HistoryLoad {
     /// New commits to append after the current last row. The UI extends its
-    /// derived state incrementally (`append_commits`), so no derive ships here.
+    /// derived state incrementally (`CommitList::append`), so no derive ships here.
     Extend {
         new: Vec<CommitInfo>,
         max_new: usize,
@@ -530,7 +531,7 @@ pub enum HistoryLoad {
 /// walk that produced the rows it must agree with.
 pub fn rebuild_load(walk: HistoryWalk, count: usize) -> HistoryLoad {
     let HistoryWalk { commits, oids, tip } = walk;
-    let derived = Box::new(derive_from_commits(&commits));
+    let derived = Box::new(derive(&commits));
     HistoryLoad::Rebuild {
         commits,
         count,

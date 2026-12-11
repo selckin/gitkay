@@ -11,13 +11,14 @@ use arboard::SetExtLinux;
 use eframe::egui;
 use git2::Repository;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 
 mod apply;
 mod cli;
+mod commit_list;
 mod commitgraph;
 mod config;
 mod datefmt;
@@ -48,6 +49,7 @@ mod textconv;
 mod topo;
 mod word_diff;
 mod workers;
+use commit_list::CommitList;
 use config::{FileListLayout, Fonts, Role};
 use datefmt::{RELATIVE_DATE_SAMPLE, format_commit_time, format_relative_time};
 use diff::{
@@ -62,7 +64,6 @@ use diff_highlight::{
 use diff_key::{DiffCacheKey, KeyBasis, built_under, finalize_diff_key};
 use diff_provider::{DiffProvider, StoreSlot};
 use diff_store::DiffStore;
-use graph::{GraphLayoutState, GraphRow, layout_graph_rows};
 use highlight::{DiffBg, Highlighter};
 use history::{
     CommitInfo, HistoryWalk, PROVISIONAL_HISTORY_DELAY, RefKind, ScopeNotice, TipPaths,
@@ -484,23 +485,6 @@ fn split_dir(path: &str) -> (&str, &str) {
         .map_or(("", path), |i| (&path[..=i], &path[i + 1..]))
 }
 
-/// Whether a commit matches the (already lowercased) search query — the one
-/// predicate shared by the full rescan (`refresh_search_matches`) and the
-/// append-only extension in `append_commits`.
-fn commit_matches(c: &CommitInfo, q: &str) -> bool {
-    c.summary_lc.contains(q)
-        || c.author_lc.contains(q)
-        || oid_hex_starts_with(c.oid, q)
-        || c.refs_lc.iter().any(|r| r.contains(q))
-}
-
-/// Number of real (non-virtual) commits in a loaded list. `max`/`count` budgets
-/// these, so the 0-2 virtual uncommitted/staged rows never shrink the window or
-/// skew the `all_loaded` check.
-fn real_commit_count(commits: &[CommitInfo]) -> usize {
-    commits.iter().filter(|c| is_real_commit(c.oid)).count()
-}
-
 /// A persisted value by key, or `default` when storage is absent or the key is
 /// missing / no longer deserializable.
 fn stored<T: serde::de::DeserializeOwned>(
@@ -599,33 +583,6 @@ fn panel_resize_id(parent: &egui::Ui, panel_id: &str) -> egui::Id {
         .scope_id()
         .with_salt(egui::IdSalt::new(panel_id))
         .with("__resize")
-}
-
-/// Which row the window opens on, as a preference order: the combined range row when
-/// `--combined` asked for it, else the first row that is NOT it, else whatever is there.
-///
-/// Preferring the other rows in the `false` case is the whole point of the flag
-/// existing. The row is present for any lone-range scope, but landing on it by default
-/// would change what `gitkay a..b` opens on for everyone already using it; the flag is
-/// how you ask for it.
-///
-/// The last rung is not the same as the second: a range whose walk is empty (`a..b`
-/// with `b` an ancestor of `a`) has the range row as its ONLY row, and "the first row
-/// that isn't it" answers nothing there — the window would open with a visible row, no
-/// selection, and a pane that stays empty until the user clicks. Preferring is the
-/// honest shape; refusing to select is only right when there are no rows at all.
-///
-/// Pure and index-based so the rule is unit-testable without a repo or an egui context.
-fn startup_selection(commits: &[CommitInfo], combined: bool) -> Option<usize> {
-    let range_at = commits
-        .iter()
-        .position(|c| CommitKind::of(c.oid) == CommitKind::Range);
-    if combined && let Some(i) = range_at {
-        return Some(i);
-    }
-    (0..commits.len())
-        .find(|&i| Some(i) != range_at)
-        .or_else(|| (!commits.is_empty()).then_some(0))
 }
 
 /// One colour per `LineKind`, taken from the active theme's palette. The
@@ -1975,119 +1932,6 @@ fn diff_row_job(
     (job, row_bg)
 }
 
-/// The two commit-derived lookup maps `compute_branch_highlight` needs: oid → index, and
-/// first-parent oid → its (topologically latest) child index. Built once when `commits`
-/// changes and cached on `GitkApp`, so per-selection highlighting doesn't rescan every
-/// commit on each arrow-key step.
-fn build_commit_indexes(
-    commits: &[CommitInfo],
-) -> (
-    std::collections::HashMap<git2::Oid, usize>,
-    std::collections::HashMap<git2::Oid, usize>,
-) {
-    let index_by_oid = commits
-        .iter()
-        .enumerate()
-        .map(|(i, c)| (c.oid, i))
-        .collect();
-    let mut first_child_of: std::collections::HashMap<git2::Oid, usize> =
-        std::collections::HashMap::new();
-    for (i, c) in commits.iter().enumerate() {
-        if let Some(first_parent) = c.parents.first() {
-            // Only record the first child we encounter (topologically latest).
-            first_child_of.entry(*first_parent).or_insert(i);
-        }
-    }
-    (index_by_oid, first_child_of)
-}
-
-/// Extend the two lookup maps for `new` rows appended at index `base` — the same
-/// fold `build_commit_indexes` runs, continued (plain insert for the index map,
-/// `or_insert` for first-child), so an appended list carries exactly the maps a
-/// fresh build would produce.
-fn extend_commit_indexes(
-    index_by_oid: &mut std::collections::HashMap<git2::Oid, usize>,
-    first_child_of: &mut std::collections::HashMap<git2::Oid, usize>,
-    new: &[CommitInfo],
-    base: usize,
-) {
-    for (j, c) in new.iter().enumerate() {
-        index_by_oid.insert(c.oid, base + j);
-        if let Some(first_parent) = c.parents.first() {
-            first_child_of.entry(*first_parent).or_insert(base + j);
-        }
-    }
-}
-
-/// Everything derived from a `commits` list: the graph rows, the max lane count
-/// across them, the (oid→index, oid→first-child) lookup maps, and the layout's
-/// end-of-list resume state (what `append_commits` continues from). Built by
-/// `derive_from_commits` — on the history worker for a rebuild, on the UI thread
-/// otherwise — and installed atomically via `install_derived` so the pieces
-/// can't go out of sync with each other.
-struct DerivedHistory {
-    graph_rows: Vec<GraphRow>,
-    graph_max_cols: usize,
-    commit_index_by_oid: std::collections::HashMap<git2::Oid, usize>,
-    first_child_of: std::collections::HashMap<git2::Oid, usize>,
-    layout_state: GraphLayoutState,
-}
-
-fn derive_from_commits(commits: &[CommitInfo]) -> DerivedHistory {
-    // Built FIRST so the layout's in-scope test can read it: its keys are every
-    // commit's oid, which is exactly the set the layout needs, and building a
-    // `HashSet` beside it hashed the whole list a second time.
-    let (commit_index_by_oid, first_child_of) = build_commit_indexes(commits);
-    let mut layout_state = GraphLayoutState::default();
-    let graph_rows = layout_graph_rows(
-        commits,
-        |oid| commit_index_by_oid.contains_key(oid),
-        &mut layout_state,
-    );
-    let graph_max_cols = graph_rows.iter().map(|r| r.num_cols).max().unwrap_or(1);
-    DerivedHistory {
-        graph_rows,
-        graph_max_cols,
-        commit_index_by_oid,
-        first_child_of,
-        layout_state,
-    }
-}
-
-/// Compute the set of commit indices to emphasize for `start_idx`.
-/// Walks upward through first-parent children to stay on the selected lane,
-/// and downward through all parents so merged ancestry stays highlighted.
-fn compute_branch_highlight(
-    commits: &[CommitInfo],
-    start_idx: usize,
-    index_by_oid: &std::collections::HashMap<git2::Oid, usize>,
-    first_child_of: &std::collections::HashMap<git2::Oid, usize>,
-) -> HashSet<usize> {
-    let mut highlighted = HashSet::new();
-    highlighted.insert(start_idx);
-
-    // Walk downward: follow all parents so merged-in history stays highlighted.
-    let mut stack = vec![start_idx];
-    while let Some(idx) = stack.pop() {
-        for parent_oid in &commits[idx].parents {
-            if let Some(&parent_idx) = index_by_oid.get(parent_oid)
-                && highlighted.insert(parent_idx)
-            {
-                stack.push(parent_idx);
-            }
-        }
-    }
-
-    // Walk upward: follow first-parent children
-    let mut oid = commits[start_idx].oid;
-    while let Some(&child_idx) = first_child_of.get(&oid) {
-        highlighted.insert(child_idx);
-        oid = commits[child_idx].oid;
-    }
-
-    highlighted
-}
-
 // ── Colors ───────────────────────────────────────────────────────────────
 
 /// Graph lane palette: the first 8 (most distinct) entries of `REF_COLORS`, so the
@@ -2231,21 +2075,9 @@ fn pass_thread_refused() -> bool {
 }
 
 struct GitkApp {
-    commits: Vec<CommitInfo>,
-    graph_rows: Vec<GraphRow>,
-    /// Cached `max(num_cols)` over `graph_rows`, recomputed only when `graph_rows` is
-    /// rebuilt — so the per-frame graph-width sizing needn't rescan every row.
-    graph_max_cols: usize,
-    /// Cached commit-index maps (oid → index, first-parent-oid → child index) for
-    /// `compute_branch_highlight`, rebuilt with `commits` so per-selection highlighting
-    /// doesn't rescan all commits on each arrow-key step. See `build_commit_indexes`.
-    commit_index_by_oid: std::collections::HashMap<git2::Oid, usize>,
-    first_child_of: std::collections::HashMap<git2::Oid, usize>,
-    /// The graph layout's end-of-list resume state, kept in lockstep with
-    /// `graph_rows` (installed by `install_derived`, advanced by `append_commits`)
-    /// so a lazy-load append lays out only its tail.
-    graph_layout_state: GraphLayoutState,
-    selected: Option<usize>,
+    /// The rows of history, their graph, the selection and the search matches. See
+    /// `CommitList`.
+    commit_list: CommitList,
     startup_diff: StartupDiff, // one-time: defer the first diff off the window-creation path
 
     /// The diff the pane displays and the file list laid out from it. The rows are
@@ -2278,20 +2110,17 @@ struct GitkApp {
     /// still true.
     scope_notice: Option<ScopeNotice>,
     search_text: String,
-    search_matches: Vec<usize>,
-    search_cursor: usize,
     copied_toast: Option<std::time::Instant>,
     needs_reload: Arc<AtomicBool>,
     reload_armed_at: Option<std::time::Instant>, // debounce timer for watcher reloads
     /// Debounce timer for a diff load deferred behind a burst of input (see
-    /// `DIFF_LOAD_DEBOUNCE`): armed by `jump_to_current_match_deferred` and by the
+    /// `DIFF_LOAD_DEBOUNCE`): armed by `jump_to_match_deferred` and by the
     /// toolbar's context wheel, fired by `handle_deferred_diff_load`, cancelled by
     /// any direct `load_selected_diff`.
     deferred_diff_load_at: Option<std::time::Instant>,
     _watcher: Option<RecommendedWatcher>,
-    branch_highlight: HashSet<usize>, // indices of commits on the same branch as selected
-    commit_panel_height: f32,         // persisted commit-list panel height (see App::save)
-    file_list_width: f32,             // persisted file-list sidebar width (see App::save)
+    commit_panel_height: f32, // persisted commit-list panel height (see App::save)
+    file_list_width: f32,     // persisted file-list sidebar width (see App::save)
     // The diff-shaping settings, grouped into their one type. This IS what keys the diff
     // cache (see diff_cache_key), so a new data-affecting setting added to DiffSettings is
     // automatically part of the cache key AND the config-reload comparison — no separate
@@ -2325,15 +2154,6 @@ struct GitkApp {
     pending_provisional: Option<mpsc::Receiver<Vec<CommitInfo>>>,
     /// When the window was created — the clock `PROVISIONAL_HISTORY_DELAY` runs on.
     history_wait_since: std::time::Instant,
-    /// Is the list on screen the approximate one? While true it must NOT be
-    /// extended on scroll: `provisional_commits` can order rows past ~250 wrongly,
-    /// and `load_commits_tail`'s resume assumes the prefix came from the real walk.
-    history_is_provisional: bool,
-    /// The row `install_startup_history` picked on the reader's behalf, as opposed
-    /// to one they chose. What separates "the selection did not move" from "the
-    /// reader settled on the tip commit" when the real list replaces a provisional
-    /// one — see there.
-    startup_auto_selected: Option<git2::Oid>,
     /// Workers that own a repo handle each and serve the loads the user waits on.
     /// `None` only if not one could be spawned; every caller then falls back to
     /// loading synchronously, exactly as it did on a spawn failure before.
@@ -2877,9 +2697,9 @@ impl GitkApp {
         // `install_startup_history` below — the same function `apply_pending_history`
         // and the provisional path use. It used to derive and install inline, which
         // made two definitions of "what a commit list sets", and they had already
-        // drifted: this one left `startup_auto_selected` as `None` where the install
-        // records the row it picked, harmless only for as long as nothing but
-        // `history_is_provisional` reads that field.
+        // drifted: this one left the app's own startup pick unrecorded where the
+        // install records it, harmless only for as long as nothing but the provisional
+        // flag read it.
         let (startup_walk, pending_history) = match history_rx.try_recv() {
             Ok(walk) => {
                 log::debug!(
@@ -2898,17 +2718,6 @@ impl GitkApp {
                 None,
             ),
         };
-        // The empty-list derived state, taken from the real function rather than
-        // hand-written defaults, so it cannot drift from what one frame of
-        // `derive_from_commits` would produce.
-        let DerivedHistory {
-            graph_rows,
-            graph_max_cols,
-            commit_index_by_oid,
-            first_child_of,
-            layout_state,
-        } = derive_from_commits(&[]);
-
         // Restore persisted diff options — every control on the diff toolbar, so a
         // reader's view of a diff is the one they left. The defaults are the
         // toolbar's own; there is no config key behind any of them.
@@ -3011,13 +2820,11 @@ impl GitkApp {
         let diff_settings = config_diff_settings(&cfg.diff, toolbar_diff);
         let stats = StatsLedger::new(commit_list_cfg, diff_settings, Arc::clone(&diff_drivers));
         let mut app = Self {
-            commits: Vec::new(),
-            graph_rows,
-            graph_max_cols,
-            commit_index_by_oid,
-            first_child_of,
-            graph_layout_state: layout_state,
-            selected: None,
+            commit_list: CommitList::new(
+                scope.reflog,
+                scope.combined,
+                !scope.reflog && scope.paths.is_empty(),
+            ),
             // Re-decided by the install below when there is a list to decide from.
             startup_diff: StartupDiff::Done,
             shown: ShownDiff::default(),
@@ -3029,8 +2836,6 @@ impl GitkApp {
             scope,
             scope_notice: None,
             search_text: String::new(),
-            search_matches: Vec::new(),
-            search_cursor: 0,
             copied_toast: None,
             // True for an empty list, exactly as `real_commit_count(&[]) <
             // INITIAL_COMMITS` answered when this was computed here; the install
@@ -3039,7 +2844,6 @@ impl GitkApp {
             reload_armed_at: None,
             deferred_diff_load_at: None,
             _watcher: watcher,
-            branch_highlight: HashSet::new(),
             commit_panel_height,
             file_list_width,
             diff_settings,
@@ -3054,8 +2858,6 @@ impl GitkApp {
             pending_history,
             pending_provisional: provisional_rx,
             history_wait_since: std::time::Instant::now(),
-            history_is_provisional: false,
-            startup_auto_selected: None,
             foreground: foreground_workers,
             config_path,
             needs_config_reload,
@@ -3115,95 +2917,56 @@ impl GitkApp {
         Ok(app)
     }
 
-    fn refresh_search_matches(&mut self) {
-        if self.search_text.is_empty() {
-            self.search_matches.clear();
-            return;
-        }
-
-        let q = self.search_text.to_lowercase();
-        self.search_matches = self
-            .commits
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| commit_matches(c, &q))
-            .map(|(i, _)| i)
-            .collect();
-        if self.search_cursor >= self.search_matches.len() {
-            self.search_cursor = 0;
-        }
-    }
-
     /// The search box's text changed: rematch the loaded rows, jump to the first match,
     /// and for a hash that matched none of them, look past them
     /// (`HistoryLoader::query_changed`, which also keeps or abandons a reveal's walk in
     /// flight).
     fn on_search_changed(&mut self) {
-        self.search_cursor = 0;
-        self.refresh_search_matches();
-        // Jump to the first match (cursor just reset to 0) — selection and scroll
-        // now, the diff after the debounce.
-        self.jump_to_current_match_deferred();
-        let query = self.search_text.to_lowercase();
-        let dispatch = self.history.query_changed(&self.history_rows(&query));
+        // Jump to the first match — selection and scroll now, the diff after the
+        // debounce.
+        let first = self.commit_list.set_query(&self.search_text);
+        self.jump_to_match_deferred(first);
+        let dispatch = self
+            .history
+            .query_changed(&self.commit_list.rows(self.pending_history.is_none()));
         self.send_history_load(dispatch);
     }
 
     /// Look for a hash query past the loaded rows (`HistoryLoader::look`).
     fn reveal_unloaded_sha(&mut self) {
-        let query = self.search_text.to_lowercase();
-        let dispatch = self.history.look(&self.history_rows(&query));
+        let dispatch = self
+            .history
+            .look(&self.commit_list.rows(self.pending_history.is_none()));
         self.send_history_load(dispatch);
     }
 
-    /// What the history loader needs to know about the commit list, for `query`
-    /// (the search text, lowercased).
-    fn history_rows<'a>(&self, query: &'a str) -> history_loader::Rows<'a> {
-        history_loader::Rows {
-            query,
-            matched: !self.search_matches.is_empty(),
-            real: real_commit_count(&self.commits),
-            last_real: self
-                .commits
-                .iter()
-                .rev()
-                .find(|c| is_real_commit(c.oid))
-                .map(|c| c.oid),
-            // Not the provisional list, and not before the startup list has landed —
-            // `install_startup_history` looks again for both.
-            real_list: self.pending_history.is_none() && !self.history_is_provisional,
-            plain_scope: !self.scope.reflog && self.scope.paths.is_empty(),
-        }
-    }
-
-    /// Center the current search match (`search_matches[search_cursor]`) in the graph
-    /// and hand its row to `select`. No-op when there are no matches.
+    /// Center the search match `idx` (when there is one) in the graph and hand its row
+    /// to `select`.
     ///
-    /// The two ways in differ only in `select`, so where a match is and how it is
-    /// centered are decided once: a third caller, or a change to the `Align`, has one
-    /// place to reach rather than two that have to agree.
-    fn jump_to_match_with(&mut self, select: impl FnOnce(&mut Self, usize)) {
-        if let Some(&idx) = self.search_matches.get(self.search_cursor) {
+    /// The two ways in differ only in `select`, so how a match is centered is decided
+    /// once: a third caller, or a change to the `Align`, has one place to reach rather
+    /// than two that have to agree.
+    fn jump_to_match_with(&mut self, idx: Option<usize>, select: impl FnOnce(&mut Self, usize)) {
+        if let Some(idx) = idx {
             select(self, idx);
             self.graph_scroll_to = Some((idx, Some(egui::Align::Center)));
         }
     }
 
-    /// Select the current search match and center it. The index is already valid for
-    /// the loaded commit list, so this selects directly — no full reload/relayout.
-    fn jump_to_current_match(&mut self) {
-        self.jump_to_match_with(Self::select_loaded);
+    /// Select the search match `idx` and center it. The index is already valid for the
+    /// loaded commit list, so this selects directly — no full reload/relayout.
+    fn jump_to_match(&mut self, idx: Option<usize>) {
+        self.jump_to_match_with(idx, Self::select_loaded);
     }
 
-    /// `jump_to_current_match` with the diff load deferred behind
-    /// `DIFF_LOAD_DEBOUNCE`: selection and graph scroll track the keystroke
-    /// instantly, but the diff (a worker spawn + full `get_diff_data` per
-    /// dispatch) loads only once typing pauses — the pane keeps showing the
-    /// previous diff meanwhile, exactly as during an in-flight async load.
-    /// `handle_deferred_diff_load` fires the load; a direct `load_selected_diff`
-    /// (click, arrow key, Enter) cancels the pending one.
-    fn jump_to_current_match_deferred(&mut self) {
-        self.jump_to_match_with(|app, idx| {
+    /// `jump_to_match` with the diff load deferred behind `DIFF_LOAD_DEBOUNCE`:
+    /// selection and graph scroll track the keystroke instantly, but the diff (a
+    /// worker spawn + full `get_diff_data` per dispatch) loads only once typing
+    /// pauses — the pane keeps showing the previous diff meanwhile, exactly as during
+    /// an in-flight async load. `handle_deferred_diff_load` fires the load; a direct
+    /// `load_selected_diff` (click, arrow key, Enter) cancels the pending one.
+    fn jump_to_match_deferred(&mut self, idx: Option<usize>) {
+        self.jump_to_match_with(idx, |app, idx| {
             app.set_selected(idx);
             app.defer_diff_load();
         });
@@ -3223,35 +2986,13 @@ impl GitkApp {
         // A write error describes the diff it was raised on, so moving to another
         // row retires it — the second dismissal path besides Escape, and the one
         // that happens by itself in normal use.
-        if self.selected != Some(idx) {
+        if self.commit_list.select(idx) {
             self.apply_status.take_if(|&mut (_, is_error, _)| is_error);
         }
-        self.selected = Some(idx);
-        // Reflog entries are parentless, so branch-ancestry highlighting would dim
-        // every other row whenever one is selected — skip it in reflog mode.
-        if self.scope.reflog {
-            self.branch_highlight.clear();
-            return;
-        }
-        let highlight = compute_branch_highlight(
-            &self.commits,
-            idx,
-            &self.commit_index_by_oid,
-            &self.first_child_of,
-        );
-        self.branch_highlight = if highlight.len() < self.commits.len() {
-            highlight
-        } else {
-            HashSet::new()
-        };
     }
 
-    /// The selected commit's oid, when a selection exists and is in bounds — the
-    /// single bounds-checked `selected → commits → oid` lookup.
     fn selected_oid(&self) -> Option<git2::Oid> {
-        self.selected
-            .and_then(|s| self.commits.get(s))
-            .map(|c| c.oid)
+        self.commit_list.selected_oid()
     }
 
     /// The per-row diff scope for `oid` (delegates to the pure `diff_paths_for` /
@@ -3282,9 +3023,7 @@ impl GitkApp {
     /// accessor shares. Cheap enough (one hash lookup, no clone) for the callers that
     /// want one field, which `row_scope` is not: it clones the pathspec.
     fn commit_for(&self, oid: git2::Oid) -> Option<&CommitInfo> {
-        self.commit_index_by_oid
-            .get(&oid)
-            .and_then(|&i| self.commits.get(i))
+        self.commit_list.commit_for(oid)
     }
 
     /// The cache key for a row, as complete as it can be before the diff exists.
@@ -3358,7 +3097,7 @@ impl GitkApp {
         let oid = key.oid;
         log::debug!(
             "select: commit {oid} (#{})",
-            self.selected.unwrap_or_default()
+            self.commit_list.selected().unwrap_or_default()
         );
 
         // Key already complete: a cache hit installs synchronously — no worker, no
@@ -4207,7 +3946,7 @@ impl GitkApp {
     fn dispatch_commit_stats(&mut self, ctx: &egui::Context) {
         let pane_loading = self.pane.wait().map(|load| load.oid);
         let Some(Submission { oids, want, epoch }) = self.stats.dispatch(
-            &self.commits,
+            self.commit_list.commits(),
             self.commit_view_range.clone(),
             warm_band(&self.commit_view_range),
             pane_loading,
@@ -4241,7 +3980,7 @@ impl GitkApp {
     /// highlighter (`hl`, `PaneColour::band`'s answer) just means every row warms
     /// `DiffOnly`.
     fn dispatch_prefetch(&mut self, ctx: &egui::Context, hl: Option<Arc<Highlighter>>) {
-        let Some(sel) = self.selected else {
+        let Some(sel) = self.commit_list.selected() else {
             return;
         };
         // Each target carries its own pathspec, so --follow prefetches a pre-rename
@@ -4254,7 +3993,7 @@ impl GitkApp {
             // arrive regardless (the workers re-check at claim time; this filter is
             // just the early cut).
             let inflight = lock_inflight(&self.inflight_diffs);
-            prefetch_targets(&self.commits, sel, &view)
+            prefetch_targets(self.commit_list.commits(), sel, &view)
                 .into_iter()
                 .map(|(oid, depth, row)| PrefetchTarget {
                     probed: None,
@@ -4374,14 +4113,16 @@ impl GitkApp {
     }
 
     /// Install a finished background history load: append an extension tail
-    /// incrementally (`append_commits` — O(tail), no full relayout on the frame
+    /// incrementally (`CommitList::append` — O(tail), no full relayout on the frame
     /// loop), or swap in a rebuilt list whose derived state the worker already
     /// computed. Results superseded by a newer dispatch are dropped.
     fn drain_history_results(&mut self) {
         while let Ok(result) = self.history_load_rx.try_recv() {
-            let query = self.search_text.to_lowercase();
             let landing = history_loader::Landing::of(result.load.as_ref());
-            let Some(arrival) = self.history.arrive(result.epoch, landing, &query) else {
+            let Some(arrival) =
+                self.history
+                    .arrive(result.epoch, landing, self.commit_list.query())
+            else {
                 // Superseded; the newer dispatch is still in flight. Logged: the
                 // walk this result came from was wasted work.
                 log::debug!("history-load: drop superseded result");
@@ -4399,8 +4140,9 @@ impl GitkApp {
                 // A miss is the reveal's alone, and `arrive` has taken it.
                 None | Some(HistoryLoad::Missed(_)) => {}
                 Some(HistoryLoad::Extend { new, max_new }) => {
-                    let requested = real_commit_count(&self.commits) + max_new;
-                    self.append_commits(new, requested);
+                    let requested = self.commit_list.real_count() + max_new;
+                    let real = self.commit_list.append(new);
+                    self.history.loaded(real, requested);
                 }
                 Some(HistoryLoad::Rebuild {
                     commits,
@@ -4415,20 +4157,17 @@ impl GitkApp {
                     // still running lands as a rebuild and is then overwritten by
                     // that walk's pre-commit history: the two paths share no epoch,
                     // so nothing supersedes it, and nothing re-arms a reload either.
-                    // Clearing `history_is_provisional` here for the same reason —
-                    // this list is real, and only ever cleared by an install that
-                    // this path does not go through.
+                    // The list stops being provisional for the same reason — this one
+                    // is real (`CommitList::rebuild`).
                     self.pending_history = None;
                     self.pending_provisional = None;
-                    self.history_is_provisional = false;
-                    let previous_oid = self.selected_oid();
-                    let previous_index = self.selected;
-                    self.commits = commits;
+                    let real = self.commit_list.rebuild(commits, *derived);
                     // The cached oids describe this walk now (`HistoryLoader::rebuilt`).
                     self.history.rebuilt(oids);
-                    self.install_derived(*derived);
                     self.refresh_scope_notice(&tip);
-                    self.finish_resync(count, None, previous_oid, previous_index);
+                    // `count` budgets real commits, so the virtual rows don't make a
+                    // fully-loaded history read as "more available".
+                    self.history.loaded(real, count);
                 }
             }
             // Refresh the displayed diff: after a rebuild the selected row may
@@ -4437,11 +4176,13 @@ impl GitkApp {
             self.load_selected_diff();
             // After the refresh, so a revealed match's diff waits out the search
             // debounce like any other keystroke's.
-            let query = self.search_text.to_lowercase();
-            let settle = self.history.settle(arrival, &self.history_rows(&query));
+            let settle = self.history.settle(
+                arrival,
+                &self.commit_list.rows(self.pending_history.is_none()),
+            );
             if settle.jump {
-                self.search_cursor = 0;
-                self.jump_to_current_match_deferred();
+                let first = self.commit_list.rewind_matches();
+                self.jump_to_match_deferred(first);
             }
             self.send_history_load(settle.dispatch);
         }
@@ -4457,137 +4198,12 @@ impl GitkApp {
     /// matched". An append cannot reach a notice either — every case here is about
     /// rows being absent, and an append only adds.
     fn refresh_scope_notice(&mut self, tip: &TipPaths) {
-        let notice = scope_notice(&self.scope, &self.commits, tip);
+        let notice = scope_notice(&self.scope, self.commit_list.commits(), tip);
         if notice != self.scope_notice {
             if let Some(n) = &notice {
                 log::warn!("{}", n.text);
             }
             self.scope_notice = notice;
-        }
-    }
-
-    /// Install a `DerivedHistory` for the current `self.commits` — the one place
-    /// the four derived fields and the layout resume state change together.
-    fn install_derived(&mut self, derived: DerivedHistory) {
-        self.graph_rows = derived.graph_rows;
-        self.graph_max_cols = derived.graph_max_cols;
-        self.commit_index_by_oid = derived.commit_index_by_oid;
-        self.first_child_of = derived.first_child_of;
-        self.graph_layout_state = derived.layout_state;
-    }
-
-    /// Append `new` rows and extend the derived state incrementally — resume the
-    /// graph layout from the stored end-of-list state, extend the lookup maps and
-    /// search matches, leave the selection untouched (a pure append moves no row,
-    /// so scroll and selection stay put). O(tail) except the branch-highlight
-    /// recompute. Falls back to a full `resync_commits` when the resume would be
-    /// unsound: a previously out-of-scope merge parent landing in this tail gives
-    /// its (already laid-out) merge row a diagonal only a relayout can add.
-    fn append_commits(&mut self, new: Vec<CommitInfo>, requested: usize) {
-        if self.graph_layout_state.resume_unsound_for(&new) {
-            let previous_oid = self.selected_oid();
-            let previous_index = self.selected;
-            self.commits.extend(new);
-            self.resync_commits(requested, None, previous_oid, previous_index);
-            return;
-        }
-
-        let base = self.commits.len();
-        // The tail's own oids are the correct in-scope set: the walk is
-        // topological, so a tail commit's parent is never in the prefix (see
-        // layout_graph_rows).
-        let tail_oids: HashSet<git2::Oid> = new.iter().map(|c| c.oid).collect();
-        let rows = layout_graph_rows(
-            &new,
-            |oid| tail_oids.contains(oid),
-            &mut self.graph_layout_state,
-        );
-        self.graph_max_cols = self
-            .graph_max_cols
-            .max(rows.iter().map(|r| r.num_cols).max().unwrap_or(1));
-        self.graph_rows.extend(rows);
-        extend_commit_indexes(
-            &mut self.commit_index_by_oid,
-            &mut self.first_child_of,
-            &new,
-            base,
-        );
-        // Appending can only add matches, so extend instead of rescanning (the
-        // cursor stays valid — no match moved or vanished).
-        if !self.search_text.is_empty() {
-            let q = self.search_text.to_lowercase();
-            self.search_matches.extend(
-                new.iter()
-                    .enumerate()
-                    .filter(|(_, c)| commit_matches(c, &q))
-                    .map(|(j, _)| base + j),
-            );
-        }
-        self.commits.extend(new);
-        self.history
-            .loaded(real_commit_count(&self.commits), requested);
-        // The tail can extend the selected branch's ancestry — recompute the
-        // highlight through the same path a selection takes (mirroring
-        // finish_resync, including its select-row-0 fallback).
-        if let Some(sel) = self.selected {
-            self.set_selected(sel);
-        } else if !self.commits.is_empty() {
-            self.set_selected(0);
-        }
-    }
-
-    /// Rebuild everything derived from a freshly-(re)assigned `self.commits` (on
-    /// the UI thread — the watcher-reload path gets its derive from the worker and
-    /// calls `install_derived` + `finish_resync` directly), then restore the
-    /// selection. Used by `append_commits`' relayout fallback.
-    fn resync_commits(
-        &mut self,
-        count: usize,
-        preferred_oid: Option<git2::Oid>,
-        previous_oid: Option<git2::Oid>,
-        previous_index: Option<usize>,
-    ) {
-        let derived = derive_from_commits(&self.commits);
-        self.install_derived(derived);
-        self.finish_resync(count, preferred_oid, previous_oid, previous_index);
-    }
-
-    /// The non-derive tail of a resync: the `all_loaded` flag (vs the requested
-    /// `count`), search matches, and the restored selection + branch highlight.
-    /// Selection re-anchors to `preferred_oid`, else the previously-selected
-    /// commit (by oid for normal history; by index for reflog, where oids
-    /// repeat), else row 0. Requires the derived state for the current
-    /// `self.commits` to be installed already.
-    fn finish_resync(
-        &mut self,
-        count: usize,
-        preferred_oid: Option<git2::Oid>,
-        previous_oid: Option<git2::Oid>,
-        previous_index: Option<usize>,
-    ) {
-        // `count` budgets real commits; compare against the real count so the virtual
-        // rows don't make a fully-loaded history read as "more available".
-        self.history.loaded(real_commit_count(&self.commits), count);
-        self.refresh_search_matches();
-
-        // Reflog entries routinely share oids (reset-and-back, amends), so restoring
-        // selection by oid would snap to the first match (the wrong @{n}); keep the
-        // position instead. An explicit target (preferred_oid) still wins.
-        self.selected = if self.scope.reflog && preferred_oid.is_none() {
-            previous_index
-                .filter(|&i| i < self.commits.len())
-                .or_else(|| (!self.commits.is_empty()).then_some(0))
-        } else {
-            preferred_oid
-                .or(previous_oid)
-                .and_then(|oid| self.commit_index_by_oid.get(&oid).copied())
-                .or_else(|| (!self.commits.is_empty()).then_some(0))
-        };
-
-        if let Some(sel) = self.selected {
-            self.set_selected(sel);
-        } else {
-            self.branch_highlight.clear();
         }
     }
 
@@ -4928,7 +4544,7 @@ impl GitkApp {
         row_height: f32,
         cols: usize,
     ) {
-        let gr = &self.graph_rows[idx];
+        let gr = &self.commit_list.graph_rows()[idx];
         let y_top = y_center - row_height / 2.0;
         let y_bottom = y_center + row_height / 2.0;
         let gx = |col: usize| -> f32 { Self::graph_col_x(left_x, col, cols) };
@@ -4936,7 +4552,7 @@ impl GitkApp {
         // Whether this node has an incoming line from the row above is
         // loop-invariant — compute it once per row, not once per graph line.
         let has_incoming = idx > 0
-            && self.graph_rows[idx - 1]
+            && self.commit_list.graph_rows()[idx - 1]
                 .lines
                 .iter()
                 .any(|&(_, to, _)| to == gr.node_col);
@@ -5202,8 +4818,8 @@ impl GitkApp {
 
         // Summary — truncate to available space before the counts
         let summary_max_w = (stats_x - cursor_x - 12.0).max(20.0);
-        let has_highlight = !self.branch_highlight.is_empty();
-        let search_active = !self.search_matches.is_empty();
+        let has_highlight = self.commit_list.has_branch_highlight();
+        let search_active = self.commit_list.has_matches();
         let summary_color = if search_active || !has_highlight || is_branch_member {
             TEXT
         } else {
@@ -5280,7 +4896,7 @@ impl GitkApp {
             return;
         };
         let clicked_idx = first_row + ((pos.y - top_y) / row_height) as usize;
-        let Some(commit) = self.commits.get(clicked_idx) else {
+        let Some(commit) = self.commit_list.commits().get(clicked_idx) else {
             return;
         };
         let clicked_oid = commit.oid;
@@ -5327,7 +4943,7 @@ impl GitkApp {
         let Some(notice) = self
             .scope_notice
             .as_ref()
-            .filter(|_| !self.commits.is_empty())
+            .filter(|_| !self.commit_list.commits().is_empty())
         else {
             return;
         };
@@ -5367,7 +4983,7 @@ impl GitkApp {
         let Some(notice) = self
             .scope_notice
             .as_ref()
-            .filter(|_| self.commits.is_empty())
+            .filter(|_| self.commit_list.commits().is_empty())
         else {
             return;
         };
@@ -5444,14 +5060,14 @@ impl GitkApp {
             .default_size(saved_commit_h)
             .show(ui, |ui| {
                 self.show_scope_notice_bar(ui);
-                let num_commits = self.commits.len();
+                let num_commits = self.commit_list.commits().len();
                 // Reflog rows are parentless, so the graph is just a column of
                 // disconnected dots — drop it and reclaim the width for the text.
                 let reflog_mode = self.scope.reflog;
                 // One number decides both the reserved width and where a lane may
                 // be drawn — see `draw_graph_cell`, which saturates into it. Split
                 // them and a row past the cap loses its dot.
-                let graph_cols = self.graph_max_cols.min(max_graph_cols);
+                let graph_cols = self.commit_list.graph_max_cols().min(max_graph_cols);
                 let graph_width = if reflog_mode {
                     4.0
                 } else {
@@ -5503,7 +5119,7 @@ impl GitkApp {
                         );
 
                         for idx in row_range.clone() {
-                            let commit = &self.commits[idx];
+                            let commit = &self.commit_list.commits()[idx];
                             let row_offset = (idx - row_range.start) as f32;
                             let y_center = top_left.y + row_offset * row_height + row_height / 2.0;
                             let y_top = y_center - row_height / 2.0;
@@ -5514,10 +5130,9 @@ impl GitkApp {
                                 egui::vec2(response.rect.width(), row_height),
                             );
 
-                            let is_search_match = !self.search_matches.is_empty()
-                                && self.search_matches.binary_search(&idx).is_ok();
+                            let is_search_match = self.commit_list.is_match(idx);
                             let kind = CommitKind::of(commit.oid);
-                            let is_branch_member = self.branch_highlight.contains(&idx);
+                            let is_branch_member = self.commit_list.in_branch(idx);
 
                             // Virtual rows get a faint tint; branch members get none here
                             // (handled via brighter text below).
@@ -5536,7 +5151,7 @@ impl GitkApp {
                                 CommitKind::Real => {}
                             }
 
-                            if self.selected == Some(idx) {
+                            if self.commit_list.selected() == Some(idx) {
                                 painter.rect_filled(row_rect, 0.0, select_accent());
                             }
                             // Yellow accent bar on the left edge — independent of the
@@ -5545,7 +5160,7 @@ impl GitkApp {
                             if is_search_match {
                                 paint_row_bar(&painter, row_rect, YELLOW);
                             }
-                            if self.selected != Some(idx)
+                            if self.commit_list.selected() != Some(idx)
                                 && hover.is_some_and(|p| row_rect.contains(p))
                             {
                                 painter.rect_filled(row_rect, 0.0, mauve(12));
@@ -5619,8 +5234,9 @@ impl GitkApp {
                         // prefix it assumes the real walk produced. The real walk is
                         // already in flight and replaces the whole list.
                         if last_row + 50 >= num_commits {
-                            let query = self.search_text.to_lowercase();
-                            let page = self.history.page(&self.history_rows(&query));
+                            let page = self
+                                .history
+                                .page(&self.commit_list.rows(self.pending_history.is_none()));
                             self.send_history_load(page);
                         }
                     });
@@ -6036,7 +5652,7 @@ impl GitkApp {
                 // path filter there is no provisional list at all, so the window
                 // would stay empty for the session with nothing on screen saying
                 // why; and in the plain scope the approximate rows would be frozen
-                // at `INITIAL_COMMITS`, because `history_is_provisional` blocks the
+                // at `INITIAL_COMMITS`, because a provisional list blocks the
                 // scroll extension and only a real install clears it.
                 //
                 // So retry, once, down the ordinary background path — never inline,
@@ -6057,7 +5673,7 @@ impl GitkApp {
 
         // Still walking. Once the deadline passes, show the approximate list rather
         // than an empty window — but only once, and never over the real one.
-        if !self.history_is_provisional
+        if !self.commit_list.is_provisional()
             && self.history_wait_since.elapsed() >= PROVISIONAL_HISTORY_DELAY
             && let Some(Ok(commits)) = self
                 .pending_provisional
@@ -6083,26 +5699,10 @@ impl GitkApp {
 
     /// Install a startup commit list, real or provisional.
     ///
-    /// The ONE definition of what a loaded commit list sets — `new` calls it too, on
-    /// the empty app it builds, rather than deriving and installing inline. It used to
-    /// do both, and the two had already drifted: `new` left `startup_auto_selected` as
-    /// `None` where this records the row it picked, which was harmless only for as long
-    /// as nothing but `history_is_provisional` read that field, an argument no comment
-    /// made and nothing checked.
-    ///
-    /// A list replacing a PROVISIONAL one keeps the reader's selection by oid instead
-    /// of resetting: by then they may have clicked, and the whole point of showing
-    /// early rows is that they are usable.
-    ///
-    /// "The reader's" is the load-bearing word, and it is why the app's own pick is
-    /// remembered rather than merely the selection. The provisional list holds no
-    /// virtual rows — the probes that decide those cost 162ms + 358ms, far past the
-    /// deadline — so its auto-pick is the tip commit where the real list's is
-    /// "Uncommitted changes". Carrying that over would open a slow repo on the tip
-    /// commit while every other repo opens on the working tree, so a reader with
-    /// local edits on a 67k-commit checkout would simply not be shown them. A reader
-    /// who re-clicked that same already-selected row is the one case this cannot
-    /// tell from no click at all, and it lands them on the standard startup state.
+    /// The ONE definition of what a loaded startup list sets — `new` calls it too, on
+    /// the empty app it builds. Which row it selects, and why a list replacing a
+    /// provisional one keeps the READER's choice but not the app's own pick, is
+    /// `CommitList::install_startup`'s.
     fn install_startup_history(
         &mut self,
         walk: HistoryWalk,
@@ -6111,51 +5711,19 @@ impl GitkApp {
     ) {
         let HistoryWalk { commits, oids, tip } = walk;
         let t = std::time::Instant::now();
-        let chosen_by_reader = self
-            .history_is_provisional
-            .then(|| self.selected_oid())
-            .flatten()
-            .filter(|oid| Some(*oid) != self.startup_auto_selected);
-        let derived = derive_from_commits(&commits);
-        self.commits = commits;
-        self.install_derived(derived);
+        let real = self.commit_list.install_startup(commits, provisional);
         if !provisional {
             self.refresh_scope_notice(&tip);
         }
         // Never "all there is" if provisional, and no cached walk — see
         // `HistoryLoader::installed_startup`.
-        self.history.installed_startup(
-            provisional,
-            real_commit_count(&self.commits),
-            INITIAL_COMMITS,
-            oids,
-        );
-        self.history_is_provisional = provisional;
-        // A query typed while the list was empty matched nothing; re-run it now
-        // that there are rows to match — and, for a hash none of them holds, look
-        // past them, which `reveal_unloaded_sha` declined to do before the real list
-        // was here.
-        self.refresh_search_matches();
+        self.history
+            .installed_startup(provisional, real, INITIAL_COMMITS, oids);
+        // A query typed while the list was empty matched nothing, and the install has
+        // rematched it; for a hash none of the rows holds, look past them, which
+        // `reveal_unloaded_sha` declined to do before the real list was here.
         self.reveal_unloaded_sha();
-        // The selection, and with it the branch highlight, which holds row INDICES.
-        // This list is a different list: the real one prepends the working-tree rows
-        // the provisional one has none of, so an index computed against that one
-        // names a different commit here. Carrying a reader's choice over therefore
-        // goes through `set_selected`, which recomputes the highlight exactly as a
-        // click does; the app's own pick clears it, which is the empty-highlight
-        // state `new()` starts in and the reason nothing is dimmed before the reader
-        // has chosen a row.
-        if let Some(i) =
-            chosen_by_reader.and_then(|oid| self.commit_index_by_oid.get(&oid).copied())
-        {
-            self.startup_auto_selected = None;
-            self.set_selected(i);
-        } else {
-            self.selected = startup_selection(&self.commits, self.scope.combined);
-            self.startup_auto_selected = self.selected_oid();
-            self.branch_highlight.clear();
-        }
-        self.startup_diff = if self.selected.is_none() {
+        self.startup_diff = if self.commit_list.selected().is_none() {
             StartupDiff::Done
         } else {
             StartupDiff::NeedsPaint
@@ -6163,7 +5731,7 @@ impl GitkApp {
         log::debug!(
             "perf: startup: {} history installed ({} rows) {:?}",
             if provisional { "provisional" } else { "real" },
-            self.commits.len(),
+            self.commit_list.commits().len(),
             t.elapsed()
         );
         ctx.request_repaint();
@@ -6346,13 +5914,13 @@ impl GitkApp {
             // Rebuild on a worker (the walk stalls the frame loop on a
             // long-loaded history); the result lands in drain_history_results,
             // which re-anchors the selection and refreshes the diff.
-            let count = real_commit_count(&self.commits).max(INITIAL_COMMITS);
+            let count = self.commit_list.real_count().max(INITIAL_COMMITS);
             self.dispatch_history_load(HistoryJobKind::Rebuild { count });
         }
     }
 
     /// Fire the debounced search diff load once typing has paused (see
-    /// `jump_to_current_match_deferred`) — the same arm/expire shape as
+    /// `jump_to_match_deferred`) — the same arm/expire shape as
     /// `handle_git_reload`.
     fn handle_deferred_diff_load(&mut self, ctx: &egui::Context) {
         if debounce_expired(&mut self.deferred_diff_load_at, DIFF_LOAD_DEBOUNCE, ctx) {
@@ -6571,17 +6139,18 @@ impl GitkApp {
         // Where the reader is NOW, every frame: the tokenizer ranks its queue against it,
         // and a dispatch only runs when the band needs re-aiming — arrow-keying within an
         // already-warm band submits nothing.
-        if let (Some(pool), Some(sel)) = (&self.prefetch_pool, self.selected) {
+        if let (Some(pool), Some(sel)) = (&self.prefetch_pool, self.commit_list.selected()) {
             pool.aim(prefetch_anchor(sel, &self.commit_view_range));
         }
         // Once per settled diff, and again whenever the view has scrolled half a window
         // off the last dispatch — never competing with the pane's own colour pass. See
         // `PaneColour::band`.
         let awaiting = self.awaiting_first_diff();
-        if let Some(band) =
-            self.colour
-                .band(&self.commit_view_range, awaiting, self.selected.is_some())
-        {
+        if let Some(band) = self.colour.band(
+            &self.commit_view_range,
+            awaiting,
+            self.commit_list.selected().is_some(),
+        ) {
             self.dispatch_prefetch(ctx, band.highlighter);
         }
     }
@@ -6666,18 +6235,15 @@ impl GitkApp {
         });
         if arrow_delta != 0 {
             if search_has_focus {
-                if !self.search_matches.is_empty() {
-                    let len = self.search_matches.len() as isize;
-                    self.search_cursor =
-                        (self.search_cursor as isize + arrow_delta).rem_euclid(len) as usize;
-                    self.jump_to_current_match();
-                }
-            } else if !self.commits.is_empty() {
-                let last = self.commits.len() as isize - 1;
+                let next = self.commit_list.step_match(arrow_delta);
+                self.jump_to_match(next);
+            } else if !self.commit_list.commits().is_empty() {
+                let last = self.commit_list.commits().len() as isize - 1;
                 let new = self
-                    .selected
+                    .commit_list
+                    .selected()
                     .map_or(0, |s| (s as isize + arrow_delta).clamp(0, last) as usize);
-                if Some(new) != self.selected {
+                if Some(new) != self.commit_list.selected() {
                     self.select_loaded(new);
                     self.graph_scroll_to = Some((new, None));
                 }
@@ -6901,22 +6467,14 @@ impl eframe::App for GitkApp {
                     }
                     // Enter cycles through matches
                     if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        if !self.search_matches.is_empty() {
-                            self.search_cursor =
-                                (self.search_cursor + 1) % self.search_matches.len();
-                            self.jump_to_current_match();
-                        }
+                        let next = self.commit_list.step_match(1);
+                        self.jump_to_match(next);
                         resp.request_focus();
                     }
-                    let count = if self.search_matches.is_empty() {
-                        self.history.status()
-                    } else {
-                        Some(format!(
-                            "{}/{}",
-                            self.search_cursor + 1,
-                            self.search_matches.len()
-                        ))
-                    };
+                    let count = self.commit_list.match_position().map_or_else(
+                        || self.history.status(),
+                        |(at, of)| Some(format!("{at}/{of}")),
+                    );
                     if let Some(count) = count {
                         ui.label(
                             egui::RichText::new(count)
@@ -7667,69 +7225,6 @@ mod tests {
             vec![],
             None,
         )
-    }
-
-    /// `extend_commit_indexes` continues `build_commit_indexes`' fold: extending
-    /// a prefix's maps with the tail must equal building from the full list.
-    #[test]
-    fn extend_commit_indexes_matches_full_build() {
-        // Includes a shared first parent (3 and 4 both point at 2) so the
-        // first-wins `or_insert` semantics are exercised across the split.
-        let commits = vec![
-            commit(6, &[5, 3]),
-            commit(5, &[4]),
-            commit(4, &[2]),
-            commit(3, &[2]),
-            commit(2, &[1]),
-            commit(1, &[]),
-        ];
-        let (full_index, full_first_child) = build_commit_indexes(&commits);
-        for split in 1..commits.len() {
-            let (prefix, tail) = commits.split_at(split);
-            let (mut index, mut first_child) = build_commit_indexes(prefix);
-            extend_commit_indexes(&mut index, &mut first_child, tail, split);
-            assert_eq!(index, full_index, "index map diverged at split {split}");
-            assert_eq!(
-                first_child, full_first_child,
-                "first-child map diverged at split {split}"
-            );
-        }
-    }
-
-    #[test]
-    fn test_merge_highlight_includes_merged_branch_ancestry() {
-        //   1 (merge: parents 2, 3)
-        //  / \
-        // 2   3
-        // |   |
-        // 5   4
-        //  \ /
-        //   6
-        let commits = vec![
-            commit(1, &[2, 3]),
-            commit(2, &[5]),
-            commit(3, &[4]),
-            commit(4, &[6]),
-            commit(5, &[6]),
-            commit(6, &[]),
-        ];
-
-        let (index_by_oid, first_child_of) = build_commit_indexes(&commits);
-        let highlight = compute_branch_highlight(&commits, 0, &index_by_oid, &first_child_of);
-
-        assert!(highlight.contains(&0), "merge commit should be highlighted");
-        assert!(
-            highlight.contains(&1),
-            "first-parent side should be highlighted"
-        );
-        assert!(
-            highlight.contains(&2),
-            "merged branch tip should be highlighted"
-        );
-        assert!(
-            highlight.contains(&3),
-            "merged branch ancestry should be highlighted"
-        );
     }
 
     #[test]
@@ -9743,39 +9238,6 @@ mod tests {
         }
     }
 
-    /// `--combined` selects the row; without it the launch selection is unchanged.
-    #[test]
-    fn combined_flag_selects_the_range_row_at_startup() {
-        let commits = vec![
-            ci(range_row()),
-            ci(DiffSource::Commit(oid(1))),
-            ci(DiffSource::Commit(oid(2))),
-        ];
-        assert_eq!(startup_selection(&commits, true), Some(0));
-        assert_eq!(startup_selection(&commits, false), Some(1));
-
-        // No range row: the flag has nothing to select and must not shift anything.
-        let plain = vec![
-            ci(DiffSource::Commit(oid(1))),
-            ci(DiffSource::Commit(oid(2))),
-        ];
-        assert_eq!(startup_selection(&plain, true), Some(0));
-        assert_eq!(startup_selection(&plain, false), Some(0));
-
-        assert_eq!(startup_selection(&[], true), None);
-    }
-
-    /// An empty walk (`a..b` with `b` an ancestor of `a`) leaves the range row alone in
-    /// the list. Without the flag it is not PREFERRED, but it is still the only thing
-    /// there — selecting nothing would open a window whose one visible row has an empty
-    /// pane until it is clicked.
-    #[test]
-    fn a_lone_range_row_is_selected_even_without_the_flag() {
-        let only = vec![ci(range_row())];
-        assert_eq!(startup_selection(&only, false), Some(0));
-        assert_eq!(startup_selection(&only, true), Some(0));
-    }
-
     /// Synthetic width: one unit per char (including the "…", which is one char).
     fn char_count(s: &str) -> f32 {
         s.chars().count() as f32
@@ -9937,7 +9399,8 @@ mod tests {
         let mut h = idle_app(&dir);
         let app = &mut h.app;
         app.foreground = None;
-        app.selected = Some(app.commit_index_by_oid[&tip]);
+        let row = app.commit_list.index_of(tip).expect("the tip is listed");
+        let _ = app.commit_list.select(row);
         // Unreadable now, as a pruned odb would leave it: the list was walked before.
         drop(repo);
         crate::test_repo::remove_loose_object(dir.path(), tip);
@@ -9965,7 +9428,8 @@ mod tests {
         let app = &mut h.app;
         app.foreground = None;
         assert!(app.colour.settled(), "control: nothing is colouring");
-        app.selected = Some(app.commit_index_by_oid[&tip]);
+        let row = app.commit_list.index_of(tip).expect("the tip is listed");
+        let _ = app.commit_list.select(row);
         app.load_selected_diff();
         assert!(app.pane.shown().is_some_and(|k| k.oid == tip), "installed");
         assert!(
@@ -10428,12 +9892,12 @@ mod tests {
     /// The target is loaded, selected and centred, the pending reveal is gone, and a
     /// few frames later the list is actually showing it.
     fn assert_revealed(h: &mut HeadlessApp, target: git2::Oid) {
-        let idx = *h
+        let idx = h
             .app
-            .commit_index_by_oid
-            .get(&target)
+            .commit_list
+            .index_of(target)
             .expect("the target row is loaded");
-        assert_eq!(h.app.commits[idx].oid, target);
+        assert_eq!(h.app.commit_list.commits()[idx].oid, target);
         assert_eq!(h.app.selected_oid(), Some(target));
         assert_eq!(
             h.app.graph_scroll_to,
@@ -10445,7 +9909,7 @@ mod tests {
             None,
             "the pending reveal is cleared"
         );
-        assert_eq!(h.app.search_matches.get(h.app.search_cursor), Some(&idx));
+        assert_eq!(h.app.commit_list.current_match(), Some(idx));
         assert_centred_on_screen(h, idx);
     }
 
@@ -10514,7 +9978,7 @@ mod tests {
         let target = walk[position];
         let mut h = open_fixture(&dir, cli::Scope::default(), !graph);
         assert!(
-            !h.app.commit_index_by_oid.contains_key(&target),
+            h.app.commit_list.index_of(target).is_none(),
             "control: the target starts out unloaded"
         );
 
@@ -10530,7 +9994,7 @@ mod tests {
             "graph={graph} len={len}: the target was never selected"
         );
         assert_eq!(
-            real_commit_count(&h.app.commits),
+            h.app.commit_list.real_count(),
             len.min(reveal_loads(position)),
             "graph={graph} len={len}: loaded through the match and a page past it"
         );
@@ -10540,7 +10004,7 @@ mod tests {
             "graph={graph} len={len}: the list is complete only if the history ended"
         );
         assert_ne!(
-            h.app.commits.last().map(|c| c.oid),
+            h.app.commit_list.commits().last().map(|c| c.oid),
             Some(target),
             "the match is not the last loaded row"
         );
@@ -10553,7 +10017,7 @@ mod tests {
     fn a_hash_in_no_commit_is_walked_for_without_a_cache() {
         let (dir, _walk) = reveal_fixture(true);
         let mut h = open_fixture(&dir, cli::Scope::default(), false);
-        let rows = h.app.commits.len();
+        let rows = h.app.commit_list.commits().len();
 
         search(&mut h, "deadbeefdeadbeef");
         assert_eq!(h.app.history.reveal(), Some(ShaReveal::Searching));
@@ -10569,7 +10033,11 @@ mod tests {
             h.app.history.status().as_deref(),
             Some("not in this history")
         );
-        assert_eq!(h.app.commits.len(), rows, "nothing was appended");
+        assert_eq!(
+            h.app.commit_list.commits().len(),
+            rows,
+            "nothing was appended"
+        );
     }
 
     /// A commit past the cap is not claimed to be absent. The search names how far it
@@ -10580,7 +10048,7 @@ mod tests {
             history_loader::with_seek_cap(INITIAL_COMMITS + 10, || {
                 let (dir, walk) = reveal_fixture(graph);
                 let mut h = open_fixture(&dir, cli::Scope::default(), !graph);
-                let rows = h.app.commits.len();
+                let rows = h.app.commit_list.commits().len();
 
                 search(&mut h, &walk[REVEAL_TARGET_POSITION].to_string()[..8]);
                 assert!(
@@ -10599,7 +10067,11 @@ mod tests {
                     h.app.history.status().as_deref(),
                     Some("not in the first 210 commits")
                 );
-                assert_eq!(h.app.commits.len(), rows, "graph={graph}: nothing appended");
+                assert_eq!(
+                    h.app.commit_list.commits().len(),
+                    rows,
+                    "graph={graph}: nothing appended"
+                );
             });
         }
     }
@@ -10614,9 +10086,9 @@ mod tests {
             ..Default::default()
         };
         let mut h = open_fixture(&dir, scope, false);
-        let rows = h.app.commits.len();
+        let rows = h.app.commit_list.commits().len();
         let target = walk[REVEAL_TARGET_POSITION];
-        assert!(!h.app.commit_index_by_oid.contains_key(&target));
+        assert!(h.app.commit_list.index_of(target).is_none());
 
         search(&mut h, &target.to_string()[..8]);
         assert_eq!(h.app.history.reveal(), None);
@@ -10625,8 +10097,12 @@ mod tests {
             h.frame();
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        assert_eq!(h.app.commits.len(), rows, "nothing was appended");
-        assert_eq!(h.app.search_matches, [] as [usize; 0]);
+        assert_eq!(
+            h.app.commit_list.commits().len(),
+            rows,
+            "nothing was appended"
+        );
+        assert!(!h.app.commit_list.has_matches());
     }
 
     /// A commit at walk position `REVEAL_DEEP_POSITION` is more than a page past the
@@ -10679,7 +10155,7 @@ mod tests {
         let target = walk[REVEAL_TARGET_POSITION];
         let hex = target.to_string();
         let mut h = open_fixture(&dir, cli::Scope::default(), !graph);
-        let rows = h.app.commits.len();
+        let rows = h.app.commit_list.commits().len();
 
         search(&mut h, &hex[..8]);
         assert_eq!(h.app.history.reveal(), Some(ShaReveal::Searching));
@@ -10701,15 +10177,17 @@ mod tests {
         h.app.history_load_tx.send(abandoned).unwrap();
         h.app.drain_history_results();
         assert_eq!(
-            h.app.commits.len(),
+            h.app.commit_list.commits().len(),
             rows,
             "{case}: the abandoned search appended nothing"
         );
-        assert!(!h.app.commit_index_by_oid.contains_key(&target), "{case}");
+        assert!(h.app.commit_list.index_of(target).is_none(), "{case}");
 
         // The scroll extension, as the list dispatches it near its bottom.
-        let query = h.app.search_text.to_lowercase();
-        let page = h.app.history.page(&h.app.history_rows(&query));
+        let page = h
+            .app
+            .history
+            .page(&h.app.commit_list.rows(h.app.pending_history.is_none()));
         assert!(page.is_some(), "{case}: the extension's gate is open");
         h.app.send_history_load(page);
         assert!(
@@ -10717,7 +10195,7 @@ mod tests {
             "{case}: the extension never landed"
         );
         assert_eq!(
-            real_commit_count(&h.app.commits),
+            h.app.commit_list.real_count(),
             REVEAL_HISTORY,
             "{case}: the extension loaded the rest"
         );
@@ -10742,7 +10220,7 @@ mod tests {
                 let walking = h.app.history.epoch().current();
                 search(&mut h, &hex[..len]);
                 assert!(
-                    h.app.search_matches.is_empty(),
+                    !h.app.commit_list.has_matches(),
                     "control: no loaded row has the prefix"
                 );
                 assert_eq!(
