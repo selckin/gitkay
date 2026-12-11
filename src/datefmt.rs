@@ -237,4 +237,16 @@ mod tests {
         check(i64::MAX);
         check(0);
     }
+
+    #[test]
+    fn format_commit_time_applies_recorded_offset() {
+        let secs = 1_609_459_200; // 2021-01-01 00:00:00 UTC
+        assert_eq!(format_commit_time(secs, 0, true), "2021-01-01 00:00:00");
+        // +120 min (UTC+2): 02:00 the same day.
+        assert_eq!(format_commit_time(secs, 120, false), "2021-01-01 02:00");
+        // -300 min (UTC-5): 19:00 the *previous* day — the offset shifts the date.
+        assert_eq!(format_commit_time(secs, -300, false), "2020-12-31 19:00");
+        // Out-of-range offset → "" (treated as "no date" by callers).
+        assert_eq!(format_commit_time(secs, 100_000, false), "");
+    }
 }

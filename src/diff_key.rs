@@ -193,6 +193,7 @@ mod tests {
     use super::*;
     use crate::diff;
     use crate::diff::tests::base_settings as ds;
+    use crate::diff_cache::DiffCache;
     use crate::tests::oid;
 
     /// The invariant the range row's synchronous cache hit rests on: the key its worker
@@ -322,5 +323,140 @@ mod tests {
         // A grammar-map change alone: spans tokenized with the old grammar are wrong.
         assert!(spans_outlived(&moved(|k| k.languages = 7), &current));
         assert!(!spans_outlived(&current, &current));
+    }
+
+    #[test]
+    fn diff_cache_key_includes_theme_enabled_show_stats_and_content() {
+        use highlight::EmbeddedThemeName as T;
+        let key = |theme: T, enabled: bool, show_stats: bool, content: u64| DiffCacheKey {
+            oid: git2::Oid::ZERO_SHA1,
+            settings: DiffSettings { show_stats, ..ds() },
+            theme,
+            enabled,
+            content,
+            drivers: 0,
+            languages: 0,
+        };
+        let dark = T::CatppuccinMocha;
+        let mut c: DiffCache<DiffCacheKey, u32> = DiffCache::new(100);
+        assert_eq!(c.insert(key(dark, true, true, 0), 1, 1), [] as [u32; 0]);
+        assert_eq!(
+            c.remove(&key(T::CatppuccinLatte, true, true, 0)),
+            None,
+            "different theme ⇒ miss"
+        );
+        assert_eq!(
+            c.remove(&key(dark, false, true, 0)),
+            None,
+            "different enabled ⇒ miss"
+        );
+        assert_eq!(
+            c.remove(&key(dark, true, false, 0)),
+            None,
+            "different show_stats ⇒ miss"
+        );
+        // content distinguishes virtual diffs whose working-tree content changed.
+        assert_eq!(
+            c.remove(&key(dark, true, true, 7)),
+            None,
+            "different content ⇒ miss"
+        );
+        assert_eq!(
+            c.remove(&key(dark, true, true, 0)),
+            Some(1),
+            "same key ⇒ hit"
+        );
+    }
+
+    /// An edited `diff.<name>.textconv` replaces a driven file's whole body without
+    /// moving the oid or any setting, so the driver fingerprint has to be in the key.
+    ///
+    /// Three things rest on it, and none of them is an eviction sweep: a warm still
+    /// running under the pre-edit map now MISSES instead of landing back in the cache
+    /// the edit just cleared, `load_selected_diff` rebuilds the pane the reader is
+    /// looking at instead of early-returning on an identical key, and
+    /// the install puts that rebuild on screen instead of keeping the old copy.
+    /// The grammar map decides which syntax a file is tokenized with, so an edited
+    /// `[diff.languages]` changes a cached diff's SPANS without moving its oid or any
+    /// `DiffSettings` field. In the key it simply misses.
+    ///
+    /// This replaced a `span_gen` epoch stamped on every warm job and threaded through
+    /// the pool's whole protocol. Without the field, a warm dispatched under the old
+    /// map comes back passing `key_is_current`, is cached carrying plain-text spans,
+    /// and is then skipped by every later dispatch via `diff_cache.contains` — flat for
+    /// the rest of the session.
+    #[test]
+    fn diff_cache_key_includes_the_language_map() {
+        let key = |languages: u64| DiffCacheKey {
+            oid: git2::Oid::ZERO_SHA1,
+            settings: ds(),
+            theme: highlight::DEFAULT_THEME,
+            enabled: true,
+            content: 0,
+            drivers: 0,
+            languages,
+        };
+        let mut c: DiffCache<DiffCacheKey, u32> = DiffCache::new(100);
+        assert_eq!(c.insert(key(0), 1, 1), [] as [u32; 0]);
+        assert_eq!(c.remove(&key(7)), None, "different language map ⇒ miss");
+        assert_eq!(c.remove(&key(0)), Some(1), "same key ⇒ hit");
+        assert!(
+            !key(0).same_modulo_content(&key(7)),
+            "and it is row identity, not a content hash: the virtual rows' eviction \
+             sweep must not treat two grammar maps as one row"
+        );
+    }
+
+    #[test]
+    fn diff_cache_key_includes_the_driver_fingerprint() {
+        let key = |drivers: u64| DiffCacheKey {
+            oid: git2::Oid::ZERO_SHA1,
+            settings: ds(),
+            theme: highlight::DEFAULT_THEME,
+            enabled: true,
+            content: 0,
+            drivers,
+            languages: 0,
+        };
+        let mut c: DiffCache<DiffCacheKey, u32> = DiffCache::new(100);
+        assert_eq!(c.insert(key(0), 1, 1), [] as [u32; 0]);
+        assert_eq!(c.remove(&key(7)), None, "different drivers ⇒ miss");
+        assert_eq!(c.remove(&key(0)), Some(1), "same key ⇒ hit");
+        assert!(
+            !key(0).same_modulo_content(&key(7)),
+            "and it is row identity, not a content hash: the virtual rows' eviction \
+             sweep must not treat two driver maps as one row"
+        );
+    }
+
+    #[test]
+    fn diff_cache_key_includes_detect_toggles() {
+        let key = |detect_renames: bool, detect_copies: bool| DiffCacheKey {
+            oid: git2::Oid::ZERO_SHA1,
+            settings: DiffSettings {
+                show_stats: true,
+                detect_renames,
+                detect_copies,
+                ..ds()
+            },
+            theme: highlight::DEFAULT_THEME,
+            enabled: true,
+            content: 0,
+            drivers: 0,
+            languages: 0,
+        };
+        let mut c: DiffCache<DiffCacheKey, u32> = DiffCache::new(100);
+        assert_eq!(c.insert(key(false, false), 1, 1), [] as [u32; 0]);
+        assert_eq!(
+            c.remove(&key(true, false)),
+            None,
+            "different detect_renames ⇒ miss"
+        );
+        assert_eq!(
+            c.remove(&key(false, true)),
+            None,
+            "different detect_copies ⇒ miss"
+        );
+        assert_eq!(c.remove(&key(false, false)), Some(1), "same key ⇒ hit");
     }
 }

@@ -644,4 +644,20 @@ mod tests {
         assert_eq!(adds.max_linenos(), (0, 42));
         assert_eq!(adds.wrap_blocks(), [1]);
     }
+
+    #[test]
+    fn diff_line_body_strips_marker_by_kind() {
+        let body = |text: &str, kind| {
+            DiffLines::from(vec![DiffLine::new(text, kind)])
+                .line(0)
+                .body()
+                .to_string()
+        };
+        assert_eq!(body("+added", LineKind::Add), "added");
+        assert_eq!(body("-removed", LineKind::Del), "removed");
+        assert_eq!(body("context", LineKind::Context), "context");
+        assert_eq!(body("@@ hunk", LineKind::Hunk), "@@ hunk");
+        // A marker-only add/del line → empty body, no panic.
+        assert_eq!(body("+", LineKind::Add), "");
+    }
 }

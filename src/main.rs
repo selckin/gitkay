@@ -7127,11 +7127,10 @@ mod tests {
 
     use super::*;
     use crate::diff::DiffLines;
-    use crate::diff::{BuildEnv, DiffLine, RowSpans, get_diff_data};
-    use crate::diff_highlight::{file_fully_highlighted, pending_files};
+    use crate::diff::{BuildEnv, DiffLine, get_diff_data};
+    use crate::diff_highlight::pending_files;
     use crate::history::{SeekMiss, load_commits};
     use crate::history_loader::ShaReveal;
-    use crate::prefetch::view_moved_enough;
     use crate::test_repo::{
         commit_file, commit_index, commit_rename, rename_file, temp_repo, write_commit_graph,
     };
@@ -7240,18 +7239,6 @@ mod tests {
         assert_eq!(dirs, vec![PathBuf::from("/home/u/.config/gitkay")]);
     }
 
-    #[test]
-    fn format_commit_time_applies_recorded_offset() {
-        let secs = 1_609_459_200; // 2021-01-01 00:00:00 UTC
-        assert_eq!(format_commit_time(secs, 0, true), "2021-01-01 00:00:00");
-        // +120 min (UTC+2): 02:00 the same day.
-        assert_eq!(format_commit_time(secs, 120, false), "2021-01-01 02:00");
-        // -300 min (UTC-5): 19:00 the *previous* day — the offset shifts the date.
-        assert_eq!(format_commit_time(secs, -300, false), "2020-12-31 19:00");
-        // Out-of-range offset → "" (treated as "no date" by callers).
-        assert_eq!(format_commit_time(secs, 100_000, false), "");
-    }
-
     /// A context menu is keyed on its widget's id, and egui keeps a popup open
     /// across frames. So the id has to carry the identity of the diff the menu
     /// was opened over: if it does not, a diff that swaps underneath an open menu
@@ -7313,8 +7300,6 @@ mod tests {
         );
     }
 
-    use crate::test_repo::file_entry as fe;
-
     /// Baseline `DiffSettings` (default context, every toggle off); tests flip the
     /// flag under test via struct-update syntax: `DiffSettings { show_stats: true, ..ds() }`.
     pub use crate::diff::tests::base_settings as ds;
@@ -7330,22 +7315,6 @@ mod tests {
         assert_eq!(diff_pad_rows(100, Some(90), 30), 20); // 10 below, need 30
         // One-line last file at the very end → almost a full screenful.
         assert_eq!(diff_pad_rows(100, Some(99), 30), 29); // 1 below, need 30
-    }
-
-    #[test]
-    fn diff_line_body_strips_marker_by_kind() {
-        let body = |text: &str, kind| {
-            DiffLines::from(vec![DiffLine::new(text, kind)])
-                .line(0)
-                .body()
-                .to_string()
-        };
-        assert_eq!(body("+added", LineKind::Add), "added");
-        assert_eq!(body("-removed", LineKind::Del), "removed");
-        assert_eq!(body("context", LineKind::Context), "context");
-        assert_eq!(body("@@ hunk", LineKind::Hunk), "@@ hunk");
-        // A marker-only add/del line → empty body, no panic.
-        assert_eq!(body("+", LineKind::Add), "");
     }
 
     #[test]
@@ -8134,276 +8103,6 @@ mod tests {
     }
 
     #[test]
-    fn file_fully_highlighted_predicate() {
-        let span = || (egui::Color32::WHITE, 0..1);
-
-        // Structural-only range is vacuously done.
-        let structural = DiffLines::from(vec![DiffLine::new("@@ -1 +1 @@", LineKind::Hunk)]);
-        assert!(file_fully_highlighted(
-            &structural,
-            &RowSpans::blank(1),
-            0,
-            1
-        ));
-
-        // All code lines set (incl. one set to no tokens at all); structural ignored.
-        let done = DiffLines::from(vec![
-            DiffLine::new("+a", LineKind::Add),
-            DiffLine::new("+", LineKind::Add),
-            DiffLine::new("@@ -1 +1 @@", LineKind::Hunk),
-        ]);
-        let mut spans = RowSpans::blank(3);
-        spans.set(0, vec![span()]);
-        spans.set(1, Vec::new()); // highlighted, produced no tokens
-        assert!(file_fully_highlighted(&done, &spans, 0, 3));
-
-        // One code line still unset ⇒ not done.
-        let partial = DiffLines::from(vec![
-            DiffLine::new("+a", LineKind::Add),
-            DiffLine::new("+b", LineKind::Add),
-        ]);
-        let mut spans = RowSpans::blank(2);
-        spans.set(0, vec![span()]);
-        assert!(!file_fully_highlighted(&partial, &spans, 0, 2));
-    }
-
-    /// A code line outside every tokenizable file range is never coloured and must not
-    /// keep the diff listed as pending: that is the bug that made the prefetch trigger
-    /// never fire when the question was asked over `[0, len)`.
-    #[test]
-    fn a_row_outside_every_file_range_is_not_pending() {
-        let span = || (egui::Color32::WHITE, 0..1);
-        let lines = DiffLines::from(vec![
-            DiffLine::new("commit abc", LineKind::Meta), // 0 header (structural)
-            // 1: a `Context` line outside any file range (as a no-patch/binary
-            // file's placeholder would be) — is_code, but never tokenized.
-            DiffLine::new("Binary files differ", LineKind::Context),
-            DiffLine::new("+a", LineKind::Add),     // 2 file code
-            DiffLine::new(" b", LineKind::Context), // 3 file code
-        ]);
-        let files = vec![fe("x.rs", Some(2))]; // file's range starts at index 2
-        let mut spans = RowSpans::blank(lines.len());
-        spans.set(2, vec![span()]);
-        spans.set(3, vec![span()]);
-        assert_eq!(
-            pending_files(&lines, &spans, &files),
-            [] as [(usize, usize, usize); 0]
-        );
-
-        // An unset code line *inside* the file range ⇒ still pending.
-        let mut partial = RowSpans::blank(lines.len());
-        partial.set(2, vec![span()]);
-        assert_eq!(pending_files(&lines, &partial, &files).len(), 1);
-    }
-
-    #[test]
-    fn pending_files_skips_fully_highlighted() {
-        // file A starts at line 1 [1,3): both code lines Some ⇒ done.
-        // file B starts at line 3 [3,5): one code line None ⇒ pending.
-        let span = || (egui::Color32::WHITE, 0..1);
-        let lines = DiffLines::from(vec![
-            DiffLine::new("diff --git", LineKind::FileMeta), // 0 (pre-file header)
-            DiffLine::new("+a0", LineKind::Add),
-            DiffLine::new("+a1", LineKind::Add), // file A: [1,3)
-            DiffLine::new("+b0", LineKind::Add),
-            DiffLine::new("+b1", LineKind::Add), // file B: [3,5)
-        ]);
-        let files = vec![fe("a.rs", Some(1)), fe("b.rs", Some(3))];
-        let mut spans = RowSpans::blank(lines.len());
-        for row in [1, 2, 3] {
-            spans.set(row, vec![span()]);
-        }
-        // Row 4 is left unset ⇒ file B is not done.
-
-        let pending: Vec<usize> = pending_files(&lines, &spans, &files)
-            .into_iter()
-            .map(|(fi, _, _)| fi)
-            .collect();
-        assert_eq!(pending, vec![1], "only file B (index 1) still needs work");
-    }
-
-    #[test]
-    fn diff_cache_key_includes_theme_enabled_show_stats_and_content() {
-        use highlight::EmbeddedThemeName as T;
-        let key = |theme: T, enabled: bool, show_stats: bool, content: u64| DiffCacheKey {
-            oid: git2::Oid::ZERO_SHA1,
-            settings: DiffSettings { show_stats, ..ds() },
-            theme,
-            enabled,
-            content,
-            drivers: 0,
-            languages: 0,
-        };
-        let dark = T::CatppuccinMocha;
-        let mut c: DiffCache<DiffCacheKey, u32> = DiffCache::new(100);
-        assert_eq!(c.insert(key(dark, true, true, 0), 1, 1), [] as [u32; 0]);
-        assert_eq!(
-            c.remove(&key(T::CatppuccinLatte, true, true, 0)),
-            None,
-            "different theme ⇒ miss"
-        );
-        assert_eq!(
-            c.remove(&key(dark, false, true, 0)),
-            None,
-            "different enabled ⇒ miss"
-        );
-        assert_eq!(
-            c.remove(&key(dark, true, false, 0)),
-            None,
-            "different show_stats ⇒ miss"
-        );
-        // content distinguishes virtual diffs whose working-tree content changed.
-        assert_eq!(
-            c.remove(&key(dark, true, true, 7)),
-            None,
-            "different content ⇒ miss"
-        );
-        assert_eq!(
-            c.remove(&key(dark, true, true, 0)),
-            Some(1),
-            "same key ⇒ hit"
-        );
-    }
-
-    /// An edited `diff.<name>.textconv` replaces a driven file's whole body without
-    /// moving the oid or any setting, so the driver fingerprint has to be in the key.
-    ///
-    /// Three things rest on it, and none of them is an eviction sweep: a warm still
-    /// running under the pre-edit map now MISSES instead of landing back in the cache
-    /// the edit just cleared, `load_selected_diff` rebuilds the pane the reader is
-    /// looking at instead of early-returning on an identical key, and
-    /// the install puts that rebuild on screen instead of keeping the old copy.
-    /// The grammar map decides which syntax a file is tokenized with, so an edited
-    /// `[diff.languages]` changes a cached diff's SPANS without moving its oid or any
-    /// `DiffSettings` field. In the key it simply misses.
-    ///
-    /// This replaced a `span_gen` epoch stamped on every warm job and threaded through
-    /// the pool's whole protocol. Without the field, a warm dispatched under the old
-    /// map comes back passing `key_is_current`, is cached carrying plain-text spans,
-    /// and is then skipped by every later dispatch via `diff_cache.contains` — flat for
-    /// the rest of the session.
-    #[test]
-    fn diff_cache_key_includes_the_language_map() {
-        let key = |languages: u64| DiffCacheKey {
-            oid: git2::Oid::ZERO_SHA1,
-            settings: ds(),
-            theme: highlight::DEFAULT_THEME,
-            enabled: true,
-            content: 0,
-            drivers: 0,
-            languages,
-        };
-        let mut c: DiffCache<DiffCacheKey, u32> = DiffCache::new(100);
-        assert_eq!(c.insert(key(0), 1, 1), [] as [u32; 0]);
-        assert_eq!(c.remove(&key(7)), None, "different language map ⇒ miss");
-        assert_eq!(c.remove(&key(0)), Some(1), "same key ⇒ hit");
-        assert!(
-            !key(0).same_modulo_content(&key(7)),
-            "and it is row identity, not a content hash: the virtual rows' eviction \
-             sweep must not treat two grammar maps as one row"
-        );
-    }
-
-    /// The fingerprint is a function of the map's CONTENT, not of its identity — two
-    /// equal maps must key alike or every reload of an unchanged config would miss the
-    /// whole cache, and two different ones must not or the miss never happens.
-    #[test]
-    fn the_language_fingerprint_follows_the_maps_content() {
-        let map = |pairs: &[(&str, &str)]| -> highlight::LanguageMap {
-            pairs
-                .iter()
-                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-                .collect()
-        };
-        let fp = highlight::languages_fingerprint;
-        assert_eq!(
-            fp(&map(&[("oml", "xml"), ("tfvars", "hcl")])),
-            fp(&map(&[("tfvars", "hcl"), ("oml", "xml")])),
-            "a BTreeMap is ordered, so insertion order must not change the fingerprint"
-        );
-        assert_ne!(
-            fp(&map(&[("oml", "xml")])),
-            fp(&map(&[("oml", "json")])),
-            "a changed grammar must move it"
-        );
-        assert_ne!(
-            fp(&map(&[("oml", "xml")])),
-            fp(&map(&[("oml", "xml"), ("tfvars", "hcl")])),
-            "an added extension must move it"
-        );
-        assert_ne!(
-            fp(&map(&[])),
-            fp(&map(&[("oml", "xml")])),
-            "and the empty map — the default — must not collide with a configured one"
-        );
-    }
-
-    #[test]
-    fn diff_cache_key_includes_the_driver_fingerprint() {
-        let key = |drivers: u64| DiffCacheKey {
-            oid: git2::Oid::ZERO_SHA1,
-            settings: ds(),
-            theme: highlight::DEFAULT_THEME,
-            enabled: true,
-            content: 0,
-            drivers,
-            languages: 0,
-        };
-        let mut c: DiffCache<DiffCacheKey, u32> = DiffCache::new(100);
-        assert_eq!(c.insert(key(0), 1, 1), [] as [u32; 0]);
-        assert_eq!(c.remove(&key(7)), None, "different drivers ⇒ miss");
-        assert_eq!(c.remove(&key(0)), Some(1), "same key ⇒ hit");
-        assert!(
-            !key(0).same_modulo_content(&key(7)),
-            "and it is row identity, not a content hash: the virtual rows' eviction \
-             sweep must not treat two driver maps as one row"
-        );
-    }
-
-    /// Endpoint keying is only sound if the hash moves whenever the endpoints do —
-    /// `HEAD` advancing under `main..` resolves a new head oid, and the diff cached for
-    /// the old pair must not be served for the new one.
-    #[test]
-    fn the_range_key_moves_with_its_endpoints() {
-        let h = |base, head| diff::hash_range_ends(diff::RangeEnds { base, head });
-        assert_eq!(h(oid(1), oid(2)), h(oid(1), oid(2)));
-        assert_ne!(h(oid(1), oid(2)), h(oid(1), oid(3)), "head moved");
-        assert_ne!(h(oid(1), oid(2)), h(oid(3), oid(2)), "base moved");
-        assert_ne!(h(oid(1), oid(2)), h(oid(2), oid(1)), "the pair is ordered");
-    }
-
-    #[test]
-    fn diff_cache_key_includes_detect_toggles() {
-        let key = |detect_renames: bool, detect_copies: bool| DiffCacheKey {
-            oid: git2::Oid::ZERO_SHA1,
-            settings: DiffSettings {
-                show_stats: true,
-                detect_renames,
-                detect_copies,
-                ..ds()
-            },
-            theme: highlight::DEFAULT_THEME,
-            enabled: true,
-            content: 0,
-            drivers: 0,
-            languages: 0,
-        };
-        let mut c: DiffCache<DiffCacheKey, u32> = DiffCache::new(100);
-        assert_eq!(c.insert(key(false, false), 1, 1), [] as [u32; 0]);
-        assert_eq!(
-            c.remove(&key(true, false)),
-            None,
-            "different detect_renames ⇒ miss"
-        );
-        assert_eq!(
-            c.remove(&key(false, true)),
-            None,
-            "different detect_copies ⇒ miss"
-        );
-        assert_eq!(c.remove(&key(false, false)), Some(1), "same key ⇒ hit");
-    }
-
-    #[test]
     fn oid_hex_starts_with_matches_full_string_semantics() {
         let oid = git2::Oid::from_bytes(&[0xab; 20]).unwrap(); // hex "abab…ab" (40 chars)
         assert!(oid_hex_starts_with(oid, "")); // empty prefix always matches
@@ -8556,59 +8255,6 @@ mod tests {
             !logs(&logger, "wgpu_hal::vulkan", log::Level::Warn),
             "and nothing else, not even at warn"
         );
-    }
-
-    #[test]
-    fn view_moved_enough_needs_half_a_window() {
-        let prev = 100..118; // 18 rows
-        assert!(!view_moved_enough(&prev, &(100..118)), "unmoved");
-        assert!(
-            !view_moved_enough(&prev, &(103..121)),
-            "3 rows — under half"
-        );
-        assert!(
-            !view_moved_enough(&prev, &(92..110)),
-            "8 rows up — under half"
-        );
-        assert!(
-            view_moved_enough(&prev, &(109..127)),
-            "9 rows — half a window"
-        );
-        assert!(
-            view_moved_enough(&prev, &(91..109)),
-            "9 rows up — half a window"
-        );
-    }
-
-    /// The band is derived from the window length, so growing the pane extends the
-    /// band past what the last dispatch covered without the top row moving at all.
-    #[test]
-    fn view_moved_enough_on_a_resized_window() {
-        assert!(view_moved_enough(&(100..118), &(100..130)), "grown by 12");
-        assert!(view_moved_enough(&(100..118), &(100..112)), "shrunk by 6");
-    }
-
-    /// `show_rows` hands back a range whose length wobbles by a row while a window
-    /// lays out or a fractional scroll offset rounds. Re-aiming on that — which
-    /// comparing lengths for inequality did — is a dispatch storm: measured at
-    /// startup as 127 rows, then 21, 17, 2, 1, 4, 1 …, each bumping the epoch and
-    /// stacking a fresh pool on the previous one's still-running diffs.
-    #[test]
-    fn view_moved_enough_ignores_a_one_row_wobble() {
-        assert!(!view_moved_enough(&(100..118), &(100..119)), "grown by one");
-        assert!(
-            !view_moved_enough(&(100..118), &(100..117)),
-            "shrunk by one"
-        );
-        assert!(!view_moved_enough(&(100..118), &(101..119)), "slid by one");
-    }
-
-    /// A zero-length view (before the first render stores a range) would give a zero
-    /// threshold, and `>=` would then call every frame a move.
-    #[test]
-    fn view_moved_enough_on_an_empty_view_needs_an_actual_move() {
-        assert!(!view_moved_enough(&(0..0), &(0..0)));
-        assert!(view_moved_enough(&(0..0), &(1..1)));
     }
 
     /// The commit list's right-hand fields line up only because every row asks

@@ -4162,4 +4162,57 @@ pub mod tests {
             "a settings change the oid key cannot carry has to drop the memo"
         );
     }
+
+    #[test]
+    fn view_moved_enough_needs_half_a_window() {
+        let prev = 100..118; // 18 rows
+        assert!(!view_moved_enough(&prev, &(100..118)), "unmoved");
+        assert!(
+            !view_moved_enough(&prev, &(103..121)),
+            "3 rows — under half"
+        );
+        assert!(
+            !view_moved_enough(&prev, &(92..110)),
+            "8 rows up — under half"
+        );
+        assert!(
+            view_moved_enough(&prev, &(109..127)),
+            "9 rows — half a window"
+        );
+        assert!(
+            view_moved_enough(&prev, &(91..109)),
+            "9 rows up — half a window"
+        );
+    }
+
+    /// The band is derived from the window length, so growing the pane extends the
+    /// band past what the last dispatch covered without the top row moving at all.
+    #[test]
+    fn view_moved_enough_on_a_resized_window() {
+        assert!(view_moved_enough(&(100..118), &(100..130)), "grown by 12");
+        assert!(view_moved_enough(&(100..118), &(100..112)), "shrunk by 6");
+    }
+
+    /// `show_rows` hands back a range whose length wobbles by a row while a window
+    /// lays out or a fractional scroll offset rounds. Re-aiming on that — which
+    /// comparing lengths for inequality did — is a dispatch storm: measured at
+    /// startup as 127 rows, then 21, 17, 2, 1, 4, 1 …, each bumping the epoch and
+    /// stacking a fresh pool on the previous one's still-running diffs.
+    #[test]
+    fn view_moved_enough_ignores_a_one_row_wobble() {
+        assert!(!view_moved_enough(&(100..118), &(100..119)), "grown by one");
+        assert!(
+            !view_moved_enough(&(100..118), &(100..117)),
+            "shrunk by one"
+        );
+        assert!(!view_moved_enough(&(100..118), &(101..119)), "slid by one");
+    }
+
+    /// A zero-length view (before the first render stores a range) would give a zero
+    /// threshold, and `>=` would then call every frame a move.
+    #[test]
+    fn view_moved_enough_on_an_empty_view_needs_an_actual_move() {
+        assert!(!view_moved_enough(&(0..0), &(0..0)));
+        assert!(view_moved_enough(&(0..0), &(1..1)));
+    }
 }

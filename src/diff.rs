@@ -4620,4 +4620,31 @@ pub mod tests {
             "if these ever agree, this test is no longer testing anything"
         );
     }
+
+    /// Endpoint keying is only sound if the hash moves whenever the endpoints do —
+    /// `HEAD` advancing under `main..` resolves a new head oid, and the diff cached for
+    /// the old pair must not be served for the new one.
+    #[test]
+    fn the_range_key_moves_with_its_endpoints() {
+        let h = |base, head| hash_range_ends(RangeEnds { base, head });
+        assert_eq!(
+            h(crate::tests::oid(1), crate::tests::oid(2)),
+            h(crate::tests::oid(1), crate::tests::oid(2))
+        );
+        assert_ne!(
+            h(crate::tests::oid(1), crate::tests::oid(2)),
+            h(crate::tests::oid(1), crate::tests::oid(3)),
+            "head moved"
+        );
+        assert_ne!(
+            h(crate::tests::oid(1), crate::tests::oid(2)),
+            h(crate::tests::oid(3), crate::tests::oid(2)),
+            "base moved"
+        );
+        assert_ne!(
+            h(crate::tests::oid(1), crate::tests::oid(2)),
+            h(crate::tests::oid(2), crate::tests::oid(1)),
+            "the pair is ordered"
+        );
+    }
 }

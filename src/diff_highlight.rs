@@ -1758,4 +1758,93 @@ mod tests {
             vec!["rs".to_string(), "py".to_string()]
         );
     }
+
+    #[test]
+    fn file_fully_highlighted_predicate() {
+        let span = || (egui::Color32::WHITE, 0..1);
+
+        // Structural-only range is vacuously done.
+        let structural = DiffLines::from(vec![DiffLine::new("@@ -1 +1 @@", LineKind::Hunk)]);
+        assert!(file_fully_highlighted(
+            &structural,
+            &RowSpans::blank(1),
+            0,
+            1
+        ));
+
+        // All code lines set (incl. one set to no tokens at all); structural ignored.
+        let done = DiffLines::from(vec![
+            DiffLine::new("+a", LineKind::Add),
+            DiffLine::new("+", LineKind::Add),
+            DiffLine::new("@@ -1 +1 @@", LineKind::Hunk),
+        ]);
+        let mut spans = RowSpans::blank(3);
+        spans.set(0, vec![span()]);
+        spans.set(1, Vec::new()); // highlighted, produced no tokens
+        assert!(file_fully_highlighted(&done, &spans, 0, 3));
+
+        // One code line still unset ⇒ not done.
+        let partial = DiffLines::from(vec![
+            DiffLine::new("+a", LineKind::Add),
+            DiffLine::new("+b", LineKind::Add),
+        ]);
+        let mut spans = RowSpans::blank(2);
+        spans.set(0, vec![span()]);
+        assert!(!file_fully_highlighted(&partial, &spans, 0, 2));
+    }
+
+    /// A code line outside every tokenizable file range is never coloured and must not
+    /// keep the diff listed as pending: that is the bug that made the prefetch trigger
+    /// never fire when the question was asked over `[0, len)`.
+    #[test]
+    fn a_row_outside_every_file_range_is_not_pending() {
+        let span = || (egui::Color32::WHITE, 0..1);
+        let lines = DiffLines::from(vec![
+            DiffLine::new("commit abc", LineKind::Meta), // 0 header (structural)
+            // 1: a `Context` line outside any file range (as a no-patch/binary
+            // file's placeholder would be) — is_code, but never tokenized.
+            DiffLine::new("Binary files differ", LineKind::Context),
+            DiffLine::new("+a", LineKind::Add),     // 2 file code
+            DiffLine::new(" b", LineKind::Context), // 3 file code
+        ]);
+        let files = vec![fe("x.rs", Some(2))]; // file's range starts at index 2
+        let mut spans = RowSpans::blank(lines.len());
+        spans.set(2, vec![span()]);
+        spans.set(3, vec![span()]);
+        assert_eq!(
+            pending_files(&lines, &spans, &files),
+            [] as [(usize, usize, usize); 0]
+        );
+
+        // An unset code line *inside* the file range ⇒ still pending.
+        let mut partial = RowSpans::blank(lines.len());
+        partial.set(2, vec![span()]);
+        assert_eq!(pending_files(&lines, &partial, &files).len(), 1);
+    }
+
+    #[test]
+    fn pending_files_skips_fully_highlighted() {
+        // file A starts at line 1 [1,3): both code lines Some ⇒ done.
+        // file B starts at line 3 [3,5): one code line None ⇒ pending.
+        let span = || (egui::Color32::WHITE, 0..1);
+        let lines = DiffLines::from(vec![
+            DiffLine::new("diff --git", LineKind::FileMeta), // 0 (pre-file header)
+            DiffLine::new("+a0", LineKind::Add),
+            DiffLine::new("+a1", LineKind::Add), // file A: [1,3)
+            DiffLine::new("+b0", LineKind::Add),
+            DiffLine::new("+b1", LineKind::Add), // file B: [3,5)
+        ]);
+        let files = vec![fe("a.rs", Some(1)), fe("b.rs", Some(3))];
+        let mut spans = RowSpans::blank(lines.len());
+        for row in [1, 2, 3] {
+            spans.set(row, vec![span()]);
+        }
+        // Row 4 is left unset ⇒ file B is not done.
+
+        let pending: Vec<usize> = pending_files(&lines, &spans, &files)
+            .into_iter()
+            .map(|(fi, _, _)| fi)
+            .collect();
+        assert_eq!(pending, vec![1], "only file B (index 1) still needs work");
+    }
 }

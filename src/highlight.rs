@@ -1326,4 +1326,38 @@ mod tests {
         // 2-byte codepoints: 3 × U+00E9 (é) = 6 bytes, no panic either.
         assert_eq!(parse_hex("\u{00e9}\u{00e9}\u{00e9}"), None);
     }
+
+    /// The fingerprint is a function of the map's CONTENT, not of its identity — two
+    /// equal maps must key alike or every reload of an unchanged config would miss the
+    /// whole cache, and two different ones must not or the miss never happens.
+    #[test]
+    fn the_language_fingerprint_follows_the_maps_content() {
+        let map = |pairs: &[(&str, &str)]| -> LanguageMap {
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect()
+        };
+        let fp = languages_fingerprint;
+        assert_eq!(
+            fp(&map(&[("oml", "xml"), ("tfvars", "hcl")])),
+            fp(&map(&[("tfvars", "hcl"), ("oml", "xml")])),
+            "a BTreeMap is ordered, so insertion order must not change the fingerprint"
+        );
+        assert_ne!(
+            fp(&map(&[("oml", "xml")])),
+            fp(&map(&[("oml", "json")])),
+            "a changed grammar must move it"
+        );
+        assert_ne!(
+            fp(&map(&[("oml", "xml")])),
+            fp(&map(&[("oml", "xml"), ("tfvars", "hcl")])),
+            "an added extension must move it"
+        );
+        assert_ne!(
+            fp(&map(&[])),
+            fp(&map(&[("oml", "xml")])),
+            "and the empty map — the default — must not collide with a configured one"
+        );
+    }
 }
