@@ -888,7 +888,7 @@ impl LineKind {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileEntry {
     pub path: String,
     /// For a `Renamed`/`Copied` delta, the source path (old side) when it differs
@@ -1191,13 +1191,6 @@ struct RowsPart {
     rows: Vec<Row>,
     text: TextArena,
     max_chars: usize,
-}
-
-impl RowsPart {
-    /// Did the worker write no rows at all — a delta whose patch printed nothing?
-    const fn is_empty(&self) -> bool {
-        self.rows.is_empty()
-    }
 }
 
 /// A point in a `DiffRows` a build can rewind to: the arena's position, and the widest

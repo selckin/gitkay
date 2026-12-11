@@ -903,13 +903,20 @@ The big picture, ahead of the detail sections below:
 - **`hide_deleted` (toolbar) drops a fully deleted file's ROWS, never its entry.**
   `hidden_deletions` answers once per build — `Deleted`, and no other delta on its path,
   since libgit2 splits a typechange into a delete and an add sharing one (gitkay sets no
-  `include_typechange`) — and every emit site reads that one answer: the sequential print
-  counts the delta's lines (`count_patch_line`) without pushing them, a split worker
-  likewise, and the result is the bodyless entry (`diff_line_idx: None`) `ignore_ws`
-  already produces, its counts intact. So the sidebar's `-N`, the diffstat block and the
-  stats column do not move with the toggle. **`merge_delta_patches` copies a worker's
-  counts before it looks at the rows** — gated on a non-empty part, as they once were,
-  every hidden deletion came back `-0` on any commit large enough to split.
+  `include_typechange`) — and every emit site applies it through one `DeltaEmit`
+  (`src/diff/patch.rs`): the sequential print, a split worker and the textconv sweep each
+  open a delta through it, and a hidden one counts its lines (`count_patch_line`) without
+  keeping them — converted rows included, written and given back (`DeltaEmit::write`) —
+  leaving the bodyless entry (`diff_line_idx: None`) `ignore_ws` already produces, its
+  counts intact. So the sidebar's `-N`, the diffstat block and the stats column do not
+  move with the toggle. **The two generators stay two**: the sequential pass streams
+  `Diff::print`, where `Patch::from_diff` — what a split worker must use, one delta at a
+  time — holds every line of its delta in libgit2 before printing one, ~60 B a line on a
+  single-delta diff that cannot split anyway. **The merge takes a worker's entry through
+  `FileEntry::absorb_patch`, which destructures it exhaustively**, so a field added to
+  `FileEntry` does not compile until it is classified there; it was three assignments by
+  name, and its counts were once gated on a non-empty part, which brought every hidden
+  deletion back `-0` on any commit large enough to split.
   **With rename detection off, a rename's old half IS hidden** — deliberately: git
   itself then shows a rename as a delete and an add on two paths, and only a SHARED
   path (the typechange split) is spared.

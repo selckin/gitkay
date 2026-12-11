@@ -132,6 +132,113 @@ pub(super) fn push_patch_line(
     }
 }
 
+/// One delta's patch, written the way every pass writes it: the sequential print, a
+/// split worker, and the textconv sweep.
+///
+/// The per-delta rules used to be spelled out at each of those sites — where the
+/// entry's `diff_line_idx` points, the back-filled `new_blob`, and the hide rule
+/// (`hidden_deletions`: count every row, keep none) — and the split pass's copy is
+/// where a rule goes missing without a test noticing, since it runs only for builds
+/// large enough to split. The generators stay two, deliberately: the sequential pass
+/// streams `Diff::print`, where `Patch::from_diff` would hold every line of a delta in
+/// libgit2 before printing one (`patch_generated_line_cb`), ~60 B a line on a
+/// single-delta diff that cannot split anyway.
+///
+/// Progress is left to the generators, which report a file at different moments for a
+/// reason: a split worker names its delta before `Patch::from_diff`, which is where
+/// its time goes; the stream names one at its header.
+#[derive(Clone, Copy)]
+pub(super) struct DeltaEmit {
+    /// The delta's entry in `files`; `None` for rows no entry owns.
+    fi: Option<usize>,
+    hidden: bool,
+}
+
+impl DeltaEmit {
+    /// Rows before any delta's header — none in a well-formed patch — belong to no entry.
+    pub(super) const NONE: Self = Self {
+        fi: None,
+        hidden: false,
+    };
+
+    /// Open a delta at its file header, before the header row is written.
+    ///
+    /// Only a delta that prints a header is begun, on both generators: one whose every
+    /// hunk an option suppressed prints nothing, keeps `diff_line_idx: None`, and is
+    /// the sweep's to convert if it is driven.
+    pub(super) fn begin(
+        rows: &DiffRows,
+        files: &mut [FileEntry],
+        fi: Option<usize>,
+        hidden: &[bool],
+        delta: &git2::DiffDelta<'_>,
+    ) -> Self {
+        let hidden = fi.is_some_and(|fi| hidden[fi]);
+        if let Some(entry) = fi.map(|fi| &mut files[fi]) {
+            // A hidden delta writes no rows, so it gives its entry no body.
+            if !hidden {
+                entry.diff_line_idx = Some(rows.len());
+            }
+            // An untracked file's id exists only once its content has been read, which
+            // is what printing it just did — the entry was built before.
+            if entry.new_blob.is_none() {
+                entry.new_blob = Some(delta.new_file().id()).filter(|id| !id.is_zero());
+            }
+        }
+        Self { fi, hidden }
+    }
+
+    /// A delta the sweep converts: it printed no header, so nothing was begun, and the
+    /// conversion sets `diff_line_idx` itself where its synthesized header begins.
+    pub(super) const fn headless(fi: usize, hidden: bool) -> Self {
+        Self {
+            fi: Some(fi),
+            hidden,
+        }
+    }
+
+    /// One of libgit2's rows for this delta: counted always, kept unless hidden.
+    pub(super) fn line(
+        self,
+        rows: &mut DiffRows,
+        files: &mut [FileEntry],
+        line: &git2::DiffLine<'_>,
+    ) {
+        if self.hidden {
+            count_patch_line(files, self.fi, line.origin());
+        } else {
+            push_patch_line(rows, files, self.fi, line);
+        }
+    }
+
+    /// Rows this delta writes itself rather than through `line` — a textconv
+    /// conversion. A hidden delta still writes them, since their counts are the file's
+    /// (the diffstat and the sidebar promise the converted numbers), and then gives
+    /// back every row, the text and the widest-row measure with them; the counts stay
+    /// on its entry and the entry stays bodyless.
+    pub(super) fn write<T>(
+        self,
+        rows: &mut DiffRows,
+        files: &mut [FileEntry],
+        f: impl FnOnce(&mut DiffRows, &mut [FileEntry]) -> T,
+    ) -> T {
+        let mark = self.hidden.then(|| rows.mark());
+        let out = f(rows, files);
+        if let Some(mark) = mark {
+            rows.rewind(mark);
+            if let Some(fi) = self.fi {
+                files[fi].diff_line_idx = None;
+            }
+        }
+        out
+    }
+
+    /// Whether this delta's rows are kept, i.e. whether it gave its entry a body.
+    pub(super) const fn shown(self) -> bool {
+        !self.hidden
+    }
+}
+
 /// Append a git2 diff (per-file stats, the optional diffstat block, then the patch
 /// body) onto an already-started `lines`/`files` pair. The caller pushes whatever
 /// header lines it wants first; everything from here on is identical for a commit
@@ -261,6 +368,7 @@ pub(super) fn append_diff_body(
 
     // Patch — track which delta we're in.
     let mut current_file_idx: Option<usize> = None;
+    let mut emit = DeltaEmit::NONE;
     // The delta being substituted, if any: its raw body is replaced, so every
     // further line of it is swallowed.
     let mut substituting = false;
@@ -354,21 +462,10 @@ pub(super) fn append_diff_body(
                 .map(|i| i + from)
                 .or_else(|| files.iter().position(|f| f.path_bytes == path));
             // A hidden delta still runs everything below — progress, `new_blob`, a
-            // driver's conversion, whose counts are the file's — and then gives back
-            // every row it wrote. Its counts live on its entry and survive the rewind.
-            let mark = current_file_idx
-                .filter(|fi| hidden[*fi])
-                .map(|_| lines.mark());
+            // driver's conversion, whose counts are the file's — and keeps no row.
+            emit = DeltaEmit::begin(lines, files, current_file_idx, &hidden, &delta);
             substituting = false;
-            if let Some(fi) = current_file_idx {
-                files[fi].diff_line_idx = Some(lines.len());
-                // An untracked file's id exists only once its content has been read,
-                // which is what printing it just did — the entry was built before.
-                if files[fi].new_blob.is_none() {
-                    files[fi].new_blob = Some(delta.new_file().id()).filter(|id| !id.is_zero());
-                }
-            }
-            push_patch_line(lines, files, current_file_idx, &line);
+            emit.line(lines, files, &line);
             let header = String::from_utf8_lossy(line.content());
             let driven = current_file_idx.filter(|fi| tc.is_some() && driver_at(*fi).is_some());
             // Read back off THIS delta's header, and only when something needs it:
@@ -414,15 +511,13 @@ pub(super) fn append_diff_body(
                     .or(prefixes.as_ref())
                     .map_or(DEFAULT_PREFIXES, |(old, new)| (old.as_str(), new.as_str()));
                 let header = HeaderOf::OnScreen { prefixes: pair };
-                match emit_converted(lines, files, ctx, fi, &delta, header) {
+                match emit.write(lines, files, |lines, files| {
+                    emit_converted(lines, files, ctx, fi, &delta, header)
+                }) {
                     Substitution::Done => substituting = true,
                     Substitution::Unconvertible => {}
                     Substitution::Failed => failed = true,
                 }
-            }
-            if let (Some(mark), Some(fi)) = (mark, current_file_idx) {
-                lines.rewind(mark);
-                files[fi].diff_line_idx = None;
             }
             return true;
         }
@@ -435,11 +530,7 @@ pub(super) fn append_diff_body(
             // stops treating a side as binary once a textconv applies.
             return true;
         }
-        if current_file_idx.is_some_and(|fi| hidden[fi]) {
-            count_patch_line(files, current_file_idx, line.origin());
-            return true;
-        }
-        push_patch_line(lines, files, current_file_idx, &line);
+        emit.line(lines, files, &line);
         true
     });
     if let Err(e) = printed {
@@ -506,16 +597,18 @@ pub(super) fn append_diff_body(
             // `diff_line_idx` is `emit_converted`'s to set and to take back — it means
             // exactly "this call wrote rows", which only that function knows. A hidden
             // delta converts for its counts and gives its rows back, as in the print
-            // pass; it wrote nothing, so it is not moved to the end either.
-            let mark = hidden[fi].then(|| lines.mark());
-            match emit_converted(lines, files, ctx, fi, &delta, header) {
-                Substitution::Done if mark.is_none() => swept.push(fi),
+            // pass; it wrote nothing, so it is not moved to the end either. (Never
+            // reached today: a deletion's modes differ, which makes libgit2 print its
+            // header whatever an option suppressed — `should_force_header` — so a hidden
+            // deletion is always converted in the print pass. Kept, rather than assumed,
+            // because that is libgit2's rule and not ours.)
+            let emit = DeltaEmit::headless(fi, hidden[fi]);
+            match emit.write(lines, files, |lines, files| {
+                emit_converted(lines, files, ctx, fi, &delta, header)
+            }) {
+                Substitution::Done if emit.shown() => swept.push(fi),
                 Substitution::Done | Substitution::Unconvertible => {}
                 Substitution::Failed => failed = true,
-            }
-            if let Some(mark) = mark {
-                lines.rewind(mark);
-                files[fi].diff_line_idx = None;
             }
         }
         move_to_end(files, &swept);
@@ -804,14 +897,16 @@ pub(super) fn parallel_delta_patches(
                         let mut entry = blank_entry();
                         env.enter_file(delta_path_bytes(&diff.get_delta(i)?));
                         if let Some(mut patch) = git2::Patch::from_diff(&diff, i).ok()? {
-                            let hide = hidden[i];
-                            let ok = patch.print(&mut |_, _, line| {
+                            // The delta's own flag, read as the emitter reads the whole
+                            // list: this worker's entry is index 0 of a slice of one.
+                            let hidden = [hidden[i]];
+                            let mut emit = DeltaEmit::NONE;
+                            let ok = patch.print(&mut |delta, _, line| {
                                 let entry = std::slice::from_mut(&mut entry);
-                                if hide {
-                                    count_patch_line(entry, Some(0), line.origin());
-                                } else {
-                                    push_patch_line(&mut rows, entry, Some(0), &line);
+                                if line.origin() == 'F' {
+                                    emit = DeltaEmit::begin(&rows, entry, Some(0), &hidden, &delta);
                                 }
+                                emit.line(&mut rows, entry, &line);
                                 true
                             });
                             ok.ok()?;
@@ -892,21 +987,51 @@ pub(super) struct PatchPass {
 /// concatenation and two assignments — the whole reason the pass can be split at all.
 fn merge_delta_patches(lines: &mut DiffRows, files: &mut [FileEntry], patches: Vec<DeltaPatch>) {
     for (fi, patch) in patches.into_iter().enumerate() {
-        // Counts first and unconditionally: a delta `hidden_deletions` hides wrote no
-        // rows but counted every line, and its sidebar `-N`, its diffstat line and the
-        // column's numbers all read these. A delta that printed nothing at all carries
-        // zeros, which its entry already holds.
-        files[fi].additions = patch.entry.additions;
-        files[fi].deletions = patch.entry.deletions;
-        files[fi].is_binary = patch.entry.is_binary;
-        // A delta with no rows — hidden, an option that hides changes suppressing every
-        // hunk, an unchanged file — keeps `diff_line_idx: None`, exactly as the
-        // sequential pass leaves it when the 'F' callback never fires.
-        if patch.part.is_empty() {
-            continue;
-        }
-        files[fi].diff_line_idx = Some(lines.len());
+        files[fi].absorb_patch(&patch.entry, lines.len());
         lines.extend_measured(patch.part);
+    }
+}
+
+impl FileEntry {
+    /// Take what a split worker's patch pass wrote into `from` — its delta's counts,
+    /// and where its rows begin, relative to `row_base`, the row the worker's part is
+    /// appended at.
+    ///
+    /// **`from` is destructured exhaustively**, so a field added to `FileEntry` does
+    /// not compile until it is classified here. This used to be a list of three
+    /// assignments, and a field the pass wrote but the list did not name would have
+    /// been dropped on the split path alone — which runs only for builds large enough
+    /// to split, where no ordinary test looks.
+    fn absorb_patch(&mut self, from: &Self, row_base: usize) {
+        let Self {
+            // The delta list's, written before the pass from the same deltas the worker
+            // reproduced (it checks their paths and statuses first).
+            path: _,
+            old_path: _,
+            path_bytes: _,
+            old_path_bytes: _,
+            status: _,
+            // Set only by a textconv conversion, and a diff with a driven delta never
+            // splits (`parallel_patch_workers`).
+            is_converted: _,
+            additions,
+            deletions,
+            is_binary,
+            new_blob,
+            diff_line_idx,
+        } = *from;
+        // Counts unconditionally: a delta `hidden_deletions` hides wrote no rows but
+        // counted every line, and its sidebar `-N`, its diffstat line and the column's
+        // numbers all read these. A delta that printed nothing carries zeros, which the
+        // entry already holds.
+        self.additions = additions;
+        self.deletions = deletions;
+        self.is_binary = is_binary;
+        // The back-fill `DeltaEmit::begin` makes, if the delta list had no id.
+        self.new_blob = self.new_blob.or(new_blob);
+        // `None` for a delta that kept no rows — hidden, or with every hunk suppressed —
+        // exactly as the sequential pass leaves it.
+        self.diff_line_idx = diff_line_idx.map(|at| row_base + at);
     }
 }
 
@@ -1254,29 +1379,11 @@ mod tests {
                             parallel.files.len(),
                             "{what}: file count"
                         );
+                        // Whole entries, not a list of fields: a list is the same
+                        // gap the merge's field-by-field copy was — a field the split
+                        // pass dropped and the list did not name passed both.
                         for (a, b) in sequential.files.iter().zip(parallel.files.iter()) {
-                            assert_eq!(
-                                (
-                                    &a.path,
-                                    &a.old_path,
-                                    a.status,
-                                    a.is_binary,
-                                    a.additions,
-                                    a.deletions,
-                                    a.diff_line_idx
-                                ),
-                                (
-                                    &b.path,
-                                    &b.old_path,
-                                    b.status,
-                                    b.is_binary,
-                                    b.additions,
-                                    b.deletions,
-                                    b.diff_line_idx
-                                ),
-                                "{what}: file {}",
-                                a.path
-                            );
+                            assert_eq!(a, b, "{what}: file {}", a.path);
                         }
                         assert_eq!(
                             sequential.max_chars, parallel.max_chars,
