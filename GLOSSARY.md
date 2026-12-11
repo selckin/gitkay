@@ -32,6 +32,21 @@ A **warm** of the selected row that the **diff pane** waits on instead of starti
 **foreground load** of its own.
 _Avoid_: reused warm, shared build
 
+**Reading position**:
+Where in the **diff pane** the reader is: a line of the diff, and how far its file list
+is scrolled.
+_Avoid_: scroll row, scroll offset (a line is not a row once long lines wrap)
+
+**Anchor**:
+A **reading position** taken just before the row on screen is rebuilt under new
+settings, and found again in the rebuilt diff.
+_Avoid_: bookmark, saved scroll
+
+**Remembered position**:
+The **reading position** a commit's diff was left at, kept for the session and restored
+when the reader selects that commit again.
+_Avoid_: scroll memory (a field's name), saved position
+
 **Stats column**:
 The per-commit change counts the commit list shows beside each summary: files changed,
 and lines added and removed.
