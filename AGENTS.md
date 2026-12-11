@@ -260,680 +260,482 @@ cp target/release/gitkay ~/.local/bin/   # install
 
 ## Architecture
 
-One egui/eframe immediate-mode app — all app state lives in the `GitkApp`
-struct. `src/main.rs` holds that state, the frame loop and the rendering; every
-subsystem it drives has been lifted out beside it, so what remains there is the UI
-and the wiring. **A bound lives in the module that enforces it**, not at the root:
-`diff_highlight` owns the highlight chunk/line/time budgets and the prewarm caps,
-`prefetch` the `PREFETCH_*` bounds, `workers` the pre-highlight ceiling,
-`diff_store` the entry-cap divisor both caches share — each with the compile-time
-consistency block that checks it, so a reader adjusting a number meets its
-constraints in the same file. What the root still holds are the UI's own samples and
-the diff-cache budget derivation the pool's bounds are fractions of. Those modules: `src/diff.rs` (the diff **data** layer: `DiffLine` /
-`DiffData` / `FileEntry` / `DiffSettings` — a built diff's rows are READ through
-`DiffLines` (`src/diff/lines.rs`: `line(i)` gives a `Copy` `LineRef` view that keeps
-`DiffLine`'s field names, plus `text(i)`, `kind(i)`, `linenos(i)`, `rendered_len(i)`,
-`tab_count(i)`, `iter()`/`range(r)`, and the SUMMARY — `max_linenos()` and
-`wrap_blocks()`, see the row representation), and `DiffLine` is only the INPUT row a build pushes, its fields
-private to `diff` so the compiler proves nothing outside it reads a stored row any other
-way — which is what lets the representation behind `DiffLines` change without a reader
-noticing. **The iteration contract**: `iter()`/`range()` return the named `Lines`, whose
-`nth`/`nth_back`/`count`/`size_hint` delegate to the slice iterator, so reaching row k
-is O(1); reach a start with `range(start..end)`, never `.skip(start)` over a mapped
-iterator (`Map` does not forward `nth`, which would make the per-file pending scan
-O(files × lines) on the UI thread); and a pass that needs no text reads
-`kind(i)`/`linenos(i)`/`lineno_on(i, side)`/`anchor_point(i)`/`rendered_len(i)`, never a
-`LineRef`, since a view touches the text through `str`'s boundary check.
-`diff::views()` — test-only, a thread-local count of the views a thread has
-materialized — is the guard: the suite pins the jump, the range and the pending scan by
-it rather than by a clock. `PerRow` and its two aliases
-`RowSpans`/`RowEmphasis` — what the DISPLAY derives per row, held BESIDE the rows
-rather than inside them, which is what lets the row array be shared with the highlight
-worker instead of copied for it, and CHUNKED (a chunk of slots is allocated on the
-first write into it, so what is allocated follows what was computed rather than how
-long the diff is — one slot per row is 1.84GB and a measured 1.17s on a 76.5M-line
-diff) — `CommitKind` + the sentinel oids,
-`DiffSource` + `RowScope` (what a row's diff is taken over, and the pathspec —
-the one value every diff entry point receives),
-`BuildEnv` (what a build MAY use, as opposed to what it is over: the textconv
-drivers, the progress sink, and leave to split the patch pass across threads —
-`may_split`, which only the foreground load's `BuildEnv::tracked` sets, and which is its
-own field rather than read off the sink, as it once was) and `DiffProgress`/`DiffPhase` (see **Diff-load
-progress**),
-`get_diff_data` and the commit/staged/worktree builders (all three run through
-one `build_diff_data` pipeline, whose diff-building prologue — scoped options,
-build, `detect_similar` — is `scoped_diff`, shared with `commit_stats` so the
-commit-list column cannot drift from the pane; and every "commit vs its first
-parent" diff — the pane, the path filter, the `--follow` tracer — goes through
-`commit_parent_diff`), the diff-shaping `DiffOptions` helpers, the content hash, the file-boundary lookups and `order_files` (the
-display-order re-lay the file-list sidebar drives — see **Bottom panel**),
-the row representation (a built diff's rows are 20 B `Copy` records — `arena::Row`:
-chunk, offset, length, kind, line numbers, and the row's TAB count (`tabs`, in what was
-the padding byte, saturating at `u8::MAX`; `DiffLines::tab_count` recounts the text of
-a saturated row) — pointing into ONE text arena per diff,
-`src/diff/arena.rs`, cut into chunks of at most `CHUNK_CAP` (64 MiB), and shared as
-`DiffLines { rows: Vec<Row>, text: Arc<TextArena>, summary }`. The tab count is taken
-in `ArenaWriter::write_row`, the one door every row with text passes through — a
-truncated row through it again, so it counts what was KEPT — and `append` carries it
-across the split-pass merge. The store's decoder alone hands the count IN
-(`push_counted`, its door): each row's share of one `memchr` pass over the entry's text
-block, since a `memchr` set-up per row took `bench_store_codec`'s decode from 64ms to
-87ms where the one pass costs ~4ms. The count is of the STORED text, so an Add/Del
-row's includes its marker — over `rendered()` it can only over-count, which is the
-direction `wrap` tolerates (see **Soft wrapping**). The **summary** is what two O(rows)
-scans on the frame loop read instead (`LineNoGutter::measure` and `WrapIndex::build`,
-189ms and 196ms over the 76.5M-row diff; now O(1) and 7.6ms): the largest old/new line
-number, and per `WRAP_BLOCK` (1024) rows one
-`u32`, the widest any of them can draw — `rendered_len + 3 × tabs`, or
-`stored_len × TAB_COLS` for a saturated count. **It is kept by the constructors**,
-`from_arena` and `gather`, both through the one `summarize`, so no `DiffLines` exists
-whose summary was not taken from its own rows; `gather` retakes it because a permutation
-moves rows between blocks. It costs a pass over the rows where they are handed over —
-on the build's worker, in the store's decode, and in `order_files`' re-lay. **Why**: one allocation per row
-was ~40 B of row and malloc overhead on top of its text — 3 GB on the 76.5M-line diff —
-and per-row frees went back to glibc's arenas and stayed there, ~4 GB resident after the
-diff was gone; 64 MiB chunks sit far above the mmap threshold and are unmapped when the
-diff is freed. A patch row (`push_patch_line`) and a decoded store row are copied
-straight into the arena's tail, so neither a build nor a decode allocates per row; only
-the input `DiffLine`s a builder assembles itself (the header, file-name rows — a handful
-per file) own a `String`, copied in when pushed. **The invariants**, each pinned in
-`arena`'s suite: the tail takes its chunk index when its first byte is written and is
-sealed into that same slot, and anything else that adds a chunk (an oversized row, an
-adopted part chunk) takes the next free index WITHOUT sealing the tail — sealing it there
-would, on a split merge whose ≥ `ADOPT_MIN` deltas alternate with small ones, seal a
-sliver of tail and reserve a fresh whole one per alternation, chunk and VMA counts
-growing with the alternations rather than the text; a tail past the
-first chunk is reserved whole at the cap, because a tail doubling up from small sizes
-reallocs by memcpy below the mmap threshold — and `write` asks that by CAPACITY, so a
-tail a rewind brought back from a sealed chunk (a `Box<str>`, capacity = length) is
-topped up like a fresh one rather than doubling again; a row over the cap gets its own
-exactly-sized chunk; `set` fills only a `reserve_blank` row (`debug_assert`), never one
-older than an outstanding mark; `rewind` drops the chunks indexed since the mark and
-takes a tail sealed since back out of the slot the mark recorded, leaving the chunks
-indexed after it before the mark where they are (and, rewound back into the first chunk, its growing as a
-`String` does); a split-pass part's chunks of at least `ADOPT_MIN` are ADOPTED by
-the merge while two indices of headroom remain, anything else copied into the tail the
-merge found; and a chunk index
-past `u16::MAX` FAILS the build rather than wrapping onto another file's text —
-`build_diff_data` returns `DiffData::empty()` with a `warn`, a split worker abandons the
-split for the sequential pass, the store's decode misses. `DiffLines::heap_bytes` is
-`rows.capacity() × 20 + Σ chunk bytes`, plus the summary's 4 B a block: exact (no per-row blocks for malloc to round up)
-and O(chunks), which is why `finish` shrinks the rows),
-`DiffRows` (the rows a build is accumulating, plus the widest one measured AS THEY ARE
-PUSHED — `DiffData::max_chars` sizes the pane's horizontal scroll range and used to be
-rescanned off the finished diff, a second traversal of rows that are cache-cold by
-then, at 16ms per 900k lines. A type rather than a counter carried beside the `Vec` for
-two reasons: every writer goes through `push_parts`/`push`/`extend`/`set`, so no row
-can be added without being measured — the commit-message header and the diffstat block
-are as able to hold the widest row as a patch line is, and a missed one UNDER-reports,
-which is the direction that truncates the scroll range — and the three signatures
-carrying the rows gain no argument for it, `append_diff_body` being at clippy's limit
-already. It writes through an `ArenaWriter`: a patch row is written from its PARTS
-(`push_parts(kind, linenos, &[prefix, piece])`), copied straight into the arena's tail
-and measured as stored there, and `set` takes the text it writes, so no caller assembles
-a row. `finish` hands back `DiffLines` with the rows shrunk to fit — or `ArenaFull`,
-which fails the build. A split-pass worker hands back a `RowsPart` (its rows, its own
-arena and what was measured over them, opaque outside `DiffRows`, from `finish_part`),
-and the merge appends it with `extend_measured`, which rebases each row through the
-adopted-or-copied chunk map. `mark`/`rewind` rather than `truncate`: the mark carries an
-ARENA position (rows, chunks, the tail's slot and length), so a rewind drops the text as well as the
-rows, and the widest row as it stood, because a running maximum cannot
-be un-maxed by dropping rows: `emit_converted` abandons a half-written converted patch,
-and its width would otherwise outlive the text. `DiffData::new`, which rescans, is now
-`#[cfg(test)]` — nothing in the app traverses a finished diff for this),
-`LineNoGutter` (the line-number column's widths and per-row text — pure, and here
-rather than in `main.rs` because it is a question about `DiffLines` data),
-the scroll anchor (its own child module,
-`src/diff/anchor.rs`: `DiffAnchor` / `capture_anchor` / `resolve_anchor` — pure,
-so all five resolution rungs are unit-testable), soft wrapping (likewise its own
-child module, `src/diff/wrap.rs`: `WrapIndex` / `RowSlice` — see **Soft wrapping**),
-the side filter and the ROW MAP the two of them meet in (`src/diff/side.rs`:
-`DiffSide` / `SideIndex` / `RowMap` — see **Reading one side**),
-and the pure line/file lookups — git2-facing and egui-free; cache keying
-and rendering stay in `main.rs`, highlight orchestration in
-`src/diff_highlight.rs`), `src/apply.rs` (the
-write layer: `ApplyAction`/`ApplyRequest`/`ApplyError`, the
-`CommitKind`-driven verb mapping, and the three write mechanisms — see below),
-`src/config_reload.rs` (what a config MEANS to the running app, and what changed
-between two: `ConfigSettings::of` reads a parsed `Config` into the values the app holds —
-the fonts, the span settings, the `DiffSettings` (the config's fields merged with the
-toolbar's, `config_diff_settings`), the commit-list column, the file layout and the store
-threshold, plus the values that did not take effect as written — and it is the ONE
-derivation, used by `GitkApp::new` and by every reload, so the two cannot read a key two
-ways. A reload is `plan(old, new, toolbar)`: that derivation applied to the config last
-applied (`GitkApp::applied_config`) and the one just saved, compared on what each MEANS,
-into a `Reload` that sets a field only for what moved. So a save to `[cache]` no longer
-rebuilds the fonts, and an unchanged or reformatted save plans nothing. A warning is
-raised by the save that changed its SOURCE key, not its resolved value: a misspelt theme
-typed over the default resolves to the default again, and that save is exactly the one
-that must say so — and the saves after it say nothing. Pure; carrying a plan out is
-`GitkApp::apply_reload`, which states its order and the two orderings that are
-load-bearing (spans assigned before the shown diff is re-keyed, the layout before the
-re-diff). `[cache] min_build_ms` reaches the store through a cell the app owns
-(`store_min_build`, the `diff_drivers` shape), because the store opens on the prune
-thread after a prune that can take seconds, and a change-only reload would otherwise
-lose a save made in that window for good),
-`src/config.rs`
-(`[fonts]`/`[text]`/`[diff]`/`[cache]` config: TOML parsing, `[diff.bands]` resolution
-(`resolve_diff_bg`), `[diff.languages]`, fontdb resolution + cache,
-role→FontId map), `src/highlight.rs` (syntect highlighter, theme/palette
-resolution, grammar selection, per-line tokenization — no diff knowledge; the
-diff-side orchestration is `src/diff_highlight.rs`), `src/diff_cache.rs` (weight-budget LRU cache; the app weighs a diff by `DiffData::heap_bytes`
-— the rows read off their arena in O(chunks) (`DiffLines::heap_bytes`, so no weight is
-carried beside them), spans kept by `PerRow` as they are
-written — under
-`diff_cache_byte_budget`, which is the line budget at `BYTES_PER_CACHED_LINE`, so the prefetch
-bounds and the cache still turn on one dial. **The UI thread never frees a diff**: freeing
-one was a pass over every row's allocation, measured at **3.24s** on the frame loop for a
-76.5M-line diff (with per-row `Arc<str>`s) and a dropped frame at a few hundred thousand
-lines. Since the rows moved into the text arena, freeing the rows is O(chunks) — a few
-`munmap`s — but the spans of a coloured diff are still a free per coloured row, and a send
-costs ~100ns, so the rule stays. The exit-time `forget` in `GitkApp`'s `Drop` stays for the
-same reason: what it still saves is the spans and the cache's entries with theirs, and the
-rows' `forget` is kept because it costs nothing and keeps the exit path one rule. So `insert` and
-`retain_keys` hand back what they evict, overwrite or purge instead of dropping it, and
-every place the app lets a diff go — those values, a dropped or refused arrival, the copy
-`show_installed` declines, the outgoing content `set_diff_content` replaces, the
-spans a re-key or theme change blanks (`PerRow::take_all`) — passes it to
-`reaper::dispose`, unconditionally rather than above a size: a send is ~100ns, and a
-threshold would be one more rule to keep right. What the cache hands back goes through
-`reaper::dispose_all`, which skips an empty list: that is most inserts, and the only
-case not worth a box and a send. `order_files` disposes the replaced
-`Arc<DiffLines>` (N × 20 B rows) the same way, with the emptied span chunks. The cost
-is a brief overshoot: a bulk purge (a driver change's `retain_keys`, or evicting one giant
-entry) empties the cache's books at once, so the band can re-warm while the old bytes are
-still being freed — bounded by about one cache budget, and the heavy lane's live reading
-sees it),
-`src/reaper.rs` (the `gitkay-drop` thread: `dispose` boxes any `Send` value onto an
-unbounded channel to one long-lived thread that drops it, spawned on first use and never
-joined — process exit frees everything, and waiting would slow shutdown; a failed spawn or
-a thread that is gone means dropping inline, never a panic),
-`src/stats_ledger.rs` (`StatsLedger`, the commit-list column's numbers: which commits are
-answered and which are owed, the submitted list, the epoch, the virtual rows' content
-hashes, and every rule about when an answer stands. Pure — no egui, no pool: events go in,
-a `Submission` or an `Invalidated` comes out; see **Commit-list stats column**),
-`src/diff_key.rs` (`DiffCacheKey` — what a built diff is keyed by in the LRU, the
-prefetch pool's claims and a worker's result — with `KeyBasis`, everything a row's key
-is made of apart from the row, as a value: `GitkApp::key_basis().key(oid)` is the one
-way a key is made before its diff exists. The re-keying rules live beside it: `respan`,
-`spans_alone_moved`, `spans_outlived`, `finalize_diff_key`),
-`src/claims.rs` (`ClaimMap`, the **claim map**: which diffs some worker is building right
-now, shared by the prefetch pool, the foreground workers and the pane loader. A build
-claims its key before it starts (`try_claim`, which never overwrites a holder) and the
-`InflightClaim` releases it on drop, a panicking holder's unwind included. Each claim
-is a `ClaimKind` — `Foreground`, or `Warm { adoptable, adopted }` — not just a key:
-`adopt` / `InflightClaim::adopted` are the UI's and the holder's two sides of the
-adoption flag, `unadopt` the UI's way back. The map is a newtype with private state, so
-nothing outside can hold its lock across other work, as the prefetch filter once did),
-`src/epoch.rs` (`Epoch`, the supersession token a dispatcher bumps and its workers
-only compare),
-`src/diffstat.rs` (the `--stat` block above a patch, formatted from the counts the
-build already has — a port of libgit2's own formatter, which exists so `Diff::stats`
-(a whole second pass over every blob, 38% of a build) never runs; see **Diffstat
-block**),
-`src/diff_provider.rs` (`DiffProvider`, the ONE way a row's diff is obtained: looked
-up in the persistent store, or built and — slow, and a faithful answer
-(`worth_persisting`) — written there. It holds the store slot and the textconv drivers,
-which every builder shares and none may own, and `build_or_load` takes the build's
-settings once and derives the drivers from them; the prefetch pool, the foreground
-workers and the frame loop's fallback all call it, and none assembles a store or a
-driver set of its own),
-`src/diff_store.rs` (the persistent layer below that cache: a hand-rolled binary
-codec for a diff's structure — store `VERSION` 8: header, file table, then fixed 13 B
-row records and the rows' text as one block in row order, which decode validates with
-a single UTF-8 pass, counts the tabs of in a single `memchr` pass, and copies into one
-arena chunk, treating the entry as untrusted
-(refusing too what would only panic later, on the frame loop: a row split inside a code
-point, an Add/Del row with no one-byte marker, a file pointing past the rows) —
-key derivation, atomic load/save under its own
-`MAX_ENTRY_BYTES` — an entry the budget could never keep is refused before it is
-even encoded — and the budget-and-temp-sweep pruner),
-`src/diff/arena.rs` (the chunked text arena a diff's rows point into —
-`ArenaWriter` writing into chunks of at most `CHUNK_CAP`, the sealed `TextArena`, and
-the 20 B `Row` holding chunk, offset, length and tab count; see the row representation
-above),
-`src/diff/cost.rs` (what a row's diff will cost to build: `RowCostProbe`, measured
-off the odb headers before a build (`probe_row_cost`, `probe_deltas`) and read back off
-the pass's own sizes after one (`from_built_sizes`), `measured_row_diff` for the stats
-job, `BLOB_HOLD_MULTIPLE` and `parallel_ceiling` — see **Startup & timing** for why cost
-tracks bytes),
-`src/diff/worktree.rs` (the two virtual rows' git diffs and builders: the working tree
-against the index — `worktree_git_diff`, the one definition the pane, the stats column
-and the cost probe share, the listing it is taken off and the untracked tally under its
-budget, `worktree_has_changes` for the row's existence, `worktree_tracked_diff` for the
-Stage write — and the index against HEAD, `staged_git_diff` / `staged_diff_against`;
-see **Write actions** for the untracked rules),
-`src/diff/emphasis.rs` (the word-diff DRIVER, `emphasize_rows`: which rows of a built
-diff get emphasis, when and at what cost — change blocks, the window the pane asks
-about, the pass budget `MAX_PASS_CELLS` — beside `word_diff`, which aligns text and
-knows nothing about a diff; see `word_diff.rs` above for the rules),
-`src/diff/patch.rs` (the patch pass: every delta's rows written into a build's
-`DiffRows` and its counts into its `FileEntry` — `append_diff_body`, streaming
-`Diff::print` with the textconv substitution and sweep, and the split pass beside it
-(`parallel_patch_workers`, `parallel_delta_patches`, `merge_delta_patches`); see
-**Startup & timing**),
-`src/diff/convert.rs` (turning a delta a driver applies to into a readable patch
-body: the substitution point, the synthesized header, the `ignore_ws` sweep, and the
-two mode sources — see **Textconv**),
-`src/textconv.rs` (`diff.<driver>.textconv`: driver resolution out of git config,
-the runner and its watchdog, and reading git's own `cachetextconv` notes cache — the
-one place gitkay runs an external program, and it writes nothing to the repo; see
-**Textconv**),
-`src/diff_highlight.rs` (applying a `Highlighter` to a built diff — which rows, in
-what order, on which thread, and how much of them one pass will colour before it
-stops (`HIGHLIGHT_LINE_BUDGET` bounds the memory it commits to, `HIGHLIGHT_TIME_BUDGET`
-its appetite for a core — a line costs 3µs or 70µs depending on the grammar, so neither
-bound stands in for the other. **EVERY colour pass needs both**, and the speculative one
-had only the line cap until a 5,310-line row under a 10,000-line cap coloured for
-**29.6 seconds** — 5.6ms a line, 43× the rate that cap's "~1.3s worst case" assumed. The
-rate is a property of the grammar, not of the repo, so no line count can stand in for a
-clock: see `Limits::highlight_budget`. The three bounds are one type, `HighlightBudget`
-— lines, deadline, `until_row` — tested at one place, `exhausted`, at every pass's chunk
-boundary, so a fourth pass answers for each of them instead of inventing its own
-arithmetic. **No unbounded budget exists outside the tests**: `HighlightBudget::UNBOUNDED`
-is `#[cfg(test)]` and the type has no `Default` (all-`None` would be one by omission) —
-its last production callers, the prefetch worker's whole-diff pass and the UI-thread
-fallback, both through a since-deleted `highlight_diff`, answer to a clock now. And a pass REPORTS what it did (`ColourPass`: how much it coloured and which
-bound stopped it) rather than leaving a caller to compare elapsed time against its own
-deadline or rescan the finished diff to count spans, which is what two of the three used
-to do. **A budget over LINES cannot bound one line
-either** — every pass checks its deadline between chunks of 16 or 256 lines, never
-inside one — so `highlight::MAX_TOKENIZE_CHARS` (20,000) bounds what syntect sees of a
-single line, which is what makes the clocks above mean anything: a repo of minified
-sources had a 1.5s budget overrun to 13.5s and a 20s one to 25.4s, ~750ms on ONE line.
-The tail past it takes a single flat span rather than none, because `append_body`'s span
-path emits only the spans and a body whose tail no span reaches is not drawn at all. The
-per-file parser state is SNAPSHOTTED across a truncated line, so what the bound costs is
-that line's colour and not the rest of the file's: advancing the state over a fragment
-leaves syntect wherever the cut landed — mid-string, mid-comment — and every later line
-of the file is then tokenized from there, which does not heal. It
-is deliberately NOT `MAX_ROW_RENDER_CHARS`, which bounds an UNWRAPPED row's VERTICES and
-is the cap soft wrapping removes — with wrapping on the whole long line does get drawn,
-a window at a time, so a tokenizing bound has to stand on its own cost argument). The worker SHARES the rows with the UI — two `Arc` clones
-and the pending-file list — where it used to be handed a copy of the whole diff, which
-measured 12.0s on the frame loop at 76.5M lines; and it REPORTS its own end
-(`HighlightMsg::Settled`, from a drop guard, so a superseded or panicking pass says so
-too), which is what the prefetch band waits on. Separate from `highlight.rs`, which knows syntect and
-nothing about diffs: this half knows `DiffLines`, `FileEntry` and the viewport, and
-is about ORDER rather than colour. **Tokenizing happens on a fixed set of long-lived threads**: `gitkay-highlight`
-(`HighlightService` — every visible pass, and the startup prewarm between passes) and the
-prefetch pool's `gitkay-colour-{k}` (see `prefetch.rs`). The reason is memory, not speed:
-fancy-regex's regex-automata caches are kept per THREAD-ID SLOT (`thread_id % 8`, plus an
-owner) for the life of the process, ~30 MiB per extra tokenizing thread on a
-multi-language mix — so a thread per pass, or every pool worker colouring its own warms,
-filled all eight slots (plus the owner). The foreground pre-highlight (≤`PREHIGHLIGHT_CEILING`) runs on every
-same-oid rebuild (`ScrollPlan::Anchor`) — toolbar toggles, config reloads, and the
-uncommitted/staged rows' refresh — and still tokenizes on `gitkay-fg-*`; over a session
-it can touch all four of those threads (bounded per pass by `PREHIGHLIGHT_CEILING` and
-the landing screenful). The UI thread tokenizes only as the last fallback — the
-highlight thread gone AND a thread of the pass's own refused — and answers to both bounds
-like any other pass: `highlight_on_frame_loop`, the line budget plus a frame loop's clock
-(`FRAME_LOOP_HIGHLIGHT_BUDGET`, 50ms), from the file in view. It was the one pass left
-unbounded, so a large diff froze the window for as long as the whole diff took to colour
-(12s for a 10k-line file in a debug build). What it does not reach is left PENDING, not
-sliced across later frames: a resumed file is re-tokenized from its first line, so one
-longer than a frame's budget would restart every frame and never finish. A later pass —
-the next install, a revisit, a span-settings reload — finds the rest through
-`pending_files` and asks for a thread again first. It reports settled itself, nothing
-else being left to.),
-`src/commit_list.rs` (`CommitList`, the **commit list**: the rows, everything derived
-from them — the graph rows, the oid → row and first-child maps, the layout's resume state
-(`derive`, run on the history worker for a rebuild) — the selection and its branch
-highlight, the search query, its matches and cursor, whether the list is the
-**provisional list**, and the app's own startup pick. Pure in `stats_ledger`'s way: the
-scope flags it needs (`--reflog`, `--combined`, whether the scope is resumable) are fixed
-for the process and given at construction; told `install_startup`, `rebuild`, `append`,
-`select`, `set_query`/`step_match`/`rewind_matches`, it answers the real-commit count the
-history loader budgets, whether a selection MOVED (what retires a write error — the app's,
-not the list's), the match to jump to, and the `Rows` snapshot the history loader reads.
-Which row stays selected across a whole-list replacement is ONE rule (`reselect_row`, plus
-the startup carry-over); a query is matched by ONE predicate (`commit_matches`) whether the
-list was rematched whole or extended),
-`src/shown_diff.rs` (`ShownDiff`, the **shown diff**: the `DiffData` the pane displays,
-held WHOLE rather than split into fields — so no field of it can be lost at the display
-boundary, which is what the retired `into_parts`/`from_parts` pair existed to police —
-plus the rows' word-diff emphasis and the file list laid out from it: the sidebar's rows,
-each file's line range, its test flag, and a layout generation. `replace` swaps a diff in
-and lays it out, `take` hands it back whole for the stash, `relay` re-lays it under a
-changed `[diff] file_list` and answers whether rows MOVED, and the span and emphasis
-writers go through it. ONE `lay_out` derives the whole layout and re-lays the pane's rows
-into the sidebar's order (`build_file_rows`, then `diff::order_files`), so no caller can
-replace the diff and forget the layout. It reports and calls nothing — the app tells
-`PaneColour` and `PanePosition` (a replace: `content_replaced` + `content_changed`; rows
-moved by a re-lay: `relaid` + `content_changed`, in `relay_shown`) — and frees nothing on
-the frame loop: whatever it replaces goes to `reaper::dispose`. `SidebarCache` keys its
-galleys on the layout generation instead of being reset by whoever rebuilt the rows),
-`src/pane_colour.rs` (`PaneColour`, the diff pane's **colour pass** and whether it has
-**settled**: the generation every pass and its results are checked against, the visible-file
-window the running pass reads, the highlighter's lifecycle (the startup prewarm, the
-synchronous fallback build, the rebuild a span-settings change takes), and the prefetch
-band's gate — the diff and view it was last aimed at. Pure in `pane_position`'s way: told
-`content_changed` (a replace, or a re-lay that moved rows), `installed`, `span_changed`,
-`pass_ended`, `ran_inline`, and asked `begin` (a `Pass` to run, `Poll` while the prewarm
-builds, or nothing) and `band` (dispatch now, with which highlighter). RUNNING a pass —
-the highlight thread, a thread of its own, the frame loop — stays in `main`. **One answer
-to "may this job tokenize"**: `job_highlighter`, `None` with syntax off whether or not a
-highlighter exists. The highlighter is KEPT across syntax off, so turning it back on is
-free, and that is exactly why the answer has to be one place: the band was once handed it
-unasked, and every warm went on tokenizing after syntax was turned off),
-`src/pane_loader.rs` (`PaneLoader`, the diff pane's **wait**: which diff the pane shows
-(`shown`, plus whether that content is still right for it — `mark_shown_stale`), which one
-it waits for (`Wait` — when the wait began, the progress handle the build reports into,
-whether it is a rebuild of the row on screen, its row, and whether it is an adopted warm),
-the foreground loads running per key, the adopted warm's key, and the epoch every dispatch
-and install bumps. Pure in `stats_ledger`'s way: events go in — `select`, `dispatch` and
-its acknowledgement `queued`, `arrive`, `install`, `fail`, `abandon`, the warm drain's
-`open_warm_drain`/`close_warm_drain`, `respan_shown` — and what the app carries out comes
-back as a value (`Select`, `Dispatch`/`Ticket`, `Arrival`, `Installed`). It names WHICH
-diff; the app moves the bytes (`DiffData`, the LRU, the stash), the scroll position and
-the highlighting. The one shared thing it touches is the claim map (`src/claims.rs`),
-through `ClaimMap`'s methods. Every rule below was once spread across `GitkApp`'s
-methods, each of which changed the wait, the content, the stats ledger and the scroll in
-one body.
-**The click adopts an adoptable warm instead of building the diff twice**: `dispatch`,
-right after its check for a foreground load of the key still running, calls `ClaimMap::adopt`
-for a real commit and, when it adopts, arms an adopted wait with a fresh progress handle
-(the placeholder says "already being built in the background" rather than a phase nothing
-reports), records the adopted key, and answers `Dispatch::Waiting` — no claim, no job.
-Limited to rows one blob dominates (parallel ceiling < `ADOPT_MAX_CEILING`) because that
-is where waiting costs nothing: elsewhere the foreground's split patch pass gains up to
-4.5x over the single-threaded warm (see **Startup & timing**), so a multi-delta or cheap
-row keeps the old behaviour — the foreground proceeds and the duplicate is accepted.
-**The fallback is structural**: `open_warm_drain` reads whether the adopted key is still
-claimed BEFORE the app drains `prefetch_rx`, and `close_warm_drain` decides AFTER, on the
-token only `open_warm_drain` makes; since every warm sends before it releases its claim, a
-claim seen gone means its result, if any, has been drained — and installed (or, a failed
-build, cleared), unless it was not this view's diff — so a reader still waiting means it
-ended undelivered and `load_selected_diff` dispatches the real foreground load
-(`ClaimMap::adopt` cannot adopt a released claim). Reading the claim after the drain would race
-a warm that sends and releases in between, and build the key twice; the token pair is the
-one place that order lives, and the suite drives it against a real claim map.
-**"Still waiting" is read off the wait, never off a key** (`waiting_on_adopted`: the wait
-is adopted, for that row, and the row is still selected). A span-settings reload — theme,
-syntax on/off, `[diff.languages]` — moves the current key under the wait without
-dispatching anything, so `awaiting`'s key equality would leave the placeholder up for
-good. The same reload is why `awaiting` (`awaits`) still accepts an adopted result whose
-key moved in span fields alone (`spans_alone_moved`), and `install` re-keys it — the same
-re-key every install takes (spans blanked when theme, syntax or the grammar map moved);
-there is no separate re-key ahead of the decision. A key moved in anything diff-shaping
-(settings, drivers) is not this view's diff, is dropped, and the claim-gone fallback
-builds the real one.
-**Every re-key of a built diff goes through `respan`** — `respan_shown` (the config
-reload's re-key of the displayed diff) and `install` alike: span fields follow the current
-state, and what the rows were BUILT under (settings, drivers, content hash) stays. The
-reload once re-keyed the displayed diff wholesale from `diff_cache_key`, which gave
-old-settings rows the settings of a still-pending toolbar rebuild; that rebuild then looked
-already shown and was dropped, leaving the old content up. `respan` destructures the key
-exhaustively, so a new `DiffCacheKey` field must be classified there to compile. The same
-holds for a FOREGROUND load the reader is waiting on: `awaiting` accepts a result whose key
-differs from the current one in span fields only, and `install` re-keys it. It does NOT ask
-whether the wait is for that row: during the search debounce row X's wait is still armed
-when a stale result for the newly selected row Y lands, and installing Y there is right —
-the install supersedes X's worker (the epoch bump), so X's result is cached rather than
-flashing in over Y, and the debounced dispatch of Y then finds Y on screen. Requiring the
-wait's own row was tried, and cached Y instead, letting X's current result install while
-Y was selected; with exact equality a bounced-back load hit by a theme or grammar reload
-was neither installed nor cached, and nothing re-dispatched it.
-**What happens to a finished diff is one decision**: `arrive` gathers the facts and
-answers from `arrival`, one table (`src/pane_loader.rs`) — read it there. Its doc gives
-each row's reason, among them why a superseded result is cached only for a real commit
-under an exactly current key (row 3: a virtual row's content-keyed result may already be
-stale, and a stale-keyed one could never be hit) and never as a second copy of the key on
-screen, and why a warm overwrites a cached entry where a superseded foreground result does
-not (row 14). A dropped result carries its `DropReason` out of the table, and the drains
-log from that rather than re-deriving it from the facts. A foreground result stops being
-tracked as it arrives, before anything its answer leads to can re-dispatch — or that
-dispatch would take over the dead worker.
-**Every install goes through `GitkApp::install`** — the foreground drain's, the prefetch
-drain's and `load_selected_diff`'s synchronous cache hit — and every finished FOREGROUND
-build reaches it through `arrive` first, the synchronous fallback (no foreground worker to
-take the job) included: it hands its result to the same handler a worker's goes to
-(`take_foreground`), under the epoch its own dispatch issued. Placed on screen directly,
-as it once was, a failed build became the key on screen and the row was never rebuilt,
-and a successful one left the band free to dispatch before the diff's colour pass
-started. `install`: `PaneLoader::install` re-keys,
-supersedes every other in-flight load and ends the wait, answering `Installed`;
-`show_installed` moves the content (an identical key on screen keeps that copy; otherwise
-an LRU copy of the key is preferred, the outgoing diff stashed and a pending anchor
-resolved); and colouring is marked unsettled while `ensure_diff_highlighted` has yet to
-look at the diff (`PaneColour::installed`; this also covers a pending highlight with an
-unchanged diff). That last step exists because an install can land after the frame's
-`ensure_diff_highlighted` — the prefetch drain runs after it — and the previous diff's
-settled state would otherwise let the band dispatch in that same frame, before the
-new diff's colour pass has started. It is conditional because an install that kept the
-identical on-screen copy leaves nothing for `ensure_diff_highlighted` to look at, so
-nothing would write `true` back and the band would stay shut.
-While the reader waits on an adopted warm the drain asks for a repaint every
-`LOADING_TICK`, because a claim released without a send wakes nothing. **Every end of a
-wait goes through the loader's `end_wait`**, the one place the wait is cleared: it ends the
-adoption too (`end_adoption`, which unadopts a warm adopted for any diff but the one
-installed — a key moved in span fields alone (`spans_alone_moved`) is the same diff). So an
-install, an identical-key install (`Installed::Kept`), a failure (`fail`), a selection
-finding the diff already on screen or nothing selected, and the dispatch fallback that
-finds no repository (`abandon`) all end it alike. The identical-key return once cleared the
-wait alone, so an install landing on the key on screen while a warm was adopted for
-another row (the search debounce moving the selection back) left that warm adopted for
-nobody — skipping colour and shipping oversized rows to the UI thread. The adopted key is
-otherwise cleared by `select` when the reader left it, by `dispatch` when it finds a
-foreground load of the key still running (the wait is on that worker instead), and by
-`close_warm_drain` when it falls back. When `select` finds the reader LEFT it — the
-selection moved, or its key moved in anything diff-shaping — it also `ClaimMap::unadopt`s the
-claim, so the warm goes back to colouring and to dropping an oversized row on the worker
-instead of shipping it to the UI thread to be freed; a return to the row adopts it again.
-**A key moved in span fields alone has not left it**, by the same predicate `awaits`
-installs the warm's result by (`spans_alone_moved` — one definition, not a second
-"span-only" rule): the adoption is kept, and `dispatch` asks `ClaimMap::adopt` for the ADOPTED
-key, the one the warm is claimed under, rather than the moved one. Every history drain
-calls `load_selected_diff`, so comparing exactly there meant a theme, syntax or grammar
-reload followed by a scroll page unadopted the warm, missed it under the new key and built
-the same diff in the foreground beside it — both holding the blob, one result thrown away.
-The kept warm's result installs re-keyed like any span-moved arrival),
-`src/history_loader.rs` (`HistoryLoader`, the commit list's background loads — the
-epoch, the in-flight flag, the cached walk, whether the list is complete — and the
-**reveal** riding on them. Pure; see **Top panel**),
-`src/pane_position.rs` (`PanePosition`, the diff pane's **reading position**: the
-pending scroll target, the anchor across a same-row rebuild, each commit's remembered
-position, the sidebar's restore / offset / followed file, the published
-`DiffViewport`, and the wrap and side indices behind the one `RowMap`. Pure — the
-diff's rows come in on the events that read them; see **Bottom panel**),
-`src/workers.rs` (the four persistent foreground workers and the three jobs they
-run — a clicked diff, a history extension, the reload's driver re-resolution. The
-distinction from `prefetch` is simply that someone is waiting; see **Startup &
-timing**),
-`src/prefetch.rs` (the speculative work pool: the `Coordinator` actor, its
-`Job`/`Outcome`/`CoordMsg` protocol, the workers, and the two things they do —
-`run_stats_job` and `warm_row`. `PoolHandle` is the only way in, which the module
-boundary now enforces rather than merely asserting; see **Startup & timing**. A warm's
-`InflightClaim` travels in its `Job::Warm` and is released when the warm ends, on whichever
-thread ends it — except that an outcome the coordinator must RECORD (`TooBig`, `Oversized`,
-`Unconverted`) carries the claim back, and `finish` drops it only after the record, so a
-band re-submitted while the report is queued can never find the row free and unrecorded and
-hand it out twice. The claim map itself is `src/claims.rs`; the pool's rule is that a
-warm is claimed adoptable when its measured `RowCost::parallel_ceiling` is under
-`ADOPT_MAX_CEILING` (one blob dominates, so the foreground's split patch pass cannot
-beat it). **A warm the reader adopted skips speculative colour and is delivered
-even when it cannot be cached**: the worker sends it at once, uncoloured (no hand-off, no
-inline pass — the highlight thread colours it on install), and an oversized or unconverted
-row it would otherwise drop is sent too, as `WarmResult { cacheable: false }`, BEFORE the
-outcome carrying its claim goes back — every warm path sends before its claim is released.
-The tokenizer honours adoption as well: a job adopted after the hand-off is delivered
-uncoloured as it is accepted or before the next pass, waiting behind at most the pass in
-progress. An uncacheable result is installed if still awaited and otherwise dropped
-(`arrival`, row 10), never cached by the drain; once installed it is the
-reader's diff, cached on stash like any diff they opened. An adopted `Unconverted` result is
-installed as the raw-content fallback (`BuildOutcome::Incomplete`), not retried — what a
-foreground build would have shown. A warm nobody adopted still drops its oversized and
-unconverted rows on the worker. The PANE's side of adoption — when a click adopts a warm, how a wait on one ends, and the fallback when it ends undelivered — is `pane_loader`'s; see that module. A warm's colour pass is handed to the tokenizer (`src/prefetch/tokenizer.rs`) together
-with the built diff and the row's in-flight claim, and the worker returns at once),
-`src/prefetch/tokenizer.rs` (the speculative tokenizer: the `gitkay-colour-{k}` threads
-(`SPECULATIVE_TOKENIZERS`) a warm's colour pass is handed to, its queue and every way it
-delivers a warm. The tokenizer keeps up to `TOKENIZER_QUEUE_CAP` warms ordered
-nearest to where the reader is NOW (`PrefetchTarget::row` against the anchor — `prefetch_anchor`,
-where the reader is now, published by the UI every frame with `PoolHandle::aim` through an
-atomic the tokenizer reads at each decision; arrow-keying inside a warm band submits
-nothing, so a value sent with a band would go stale), so a warm already
-queued stays near as the reader moves; ranked when queued instead, each arrow-key band's
-far-edge rows would outrank the previous band's near ones. It colours the nearest, and
-DELIVERS each warm itself — `WarmResult` first, claim released after — so a row waiting for
-colour is never built twice. Past the cap the warm farthest from the anchor is delivered
-uncoloured ('tokenizer queue full, distance N' in the log). A tokenizer thread that exits
-delivers what it still holds uncoloured too, but that drain is best-effort: a warm handed
-off in the instant before an abnormal exit (a panic outside a pass) can be dropped with its
-claim released and no result, and the next band re-offers the row. The pass's time budget
-starts when the tokenizer starts it. A tokenizer
-that is gone means colouring inline on the worker, as with none. See the tokenizing-threads
-note under `diff_highlight.rs` for why),
-`src/history.rs` (the commit list: walking a repo's history into the `CommitInfo`
-rows the app draws, plus the ref map that labels them — `history_revwalk` and the
-loaders, the provisional walk and its `topo_window`, the resumable tail extension,
-the local probes, `build_ref_map`, and `scope_notice` + `TipPaths` — why the list
-holds less than the scope asked for. git2-facing and egui-free, the same shape
-`diff.rs` has: everything here answers "which rows are there", never "how are they
-drawn". See **Startup & timing** for why the walk needs three strategies rather
-than one),
-`src/commitgraph.rs` (reading git's commit-graph file — the generation numbers
-libgit2 will not give us, the PARENTS it will only give us by parsing a commit object,
-and the changed-path Bloom filters a path filter asks:
-`OIDF`/`OIDL`/`CDAT` by `pread` for the first two, `BIDX`/`BDAT` through `ChangedPaths`
-(which loads the oid list and filter index into memory, because that question is
-asked once per commit examined rather than a few thousand times) for the third,
-refusing anything malformed rather than guessing. Parents are `CDAT`'s two columns plus
-`EDGE` for an octopus merge, and they are POSITIONS — **global across a split chain**,
-which is what `bases` exists for and what the old per-layer lookup did not need;
-verified against a two-layer chain git wrote),
-`src/topo.rs` (the lazy topological walk those numbers make possible — see
-**The commit order**),
-`src/graph.rs` (the commit graph's lane/pipe layout: `CommitInfo`s in, per-row
-node columns and line segments out — pure and egui-free, a row's colour being an
-INDEX the renderer resolves, which is what lets its suite run on fake oids with no
-repository; see **Graph Layout**),
-`src/mem.rs` (what the system will say about memory —
-`/proc/meminfo` plus the cgroup limit, Linux only, no dependency; advisory, `None` ⇒
-the caller uses its static default. One consumer: `diff_cache_line_budget`. Also
-`pin_mmap_threshold`, the crate's one `unsafe`, which `main` calls first; see the
-mmap-threshold pitfall under **Common Pitfalls**),
-`src/datefmt.rs` (a commit timestamp rendered absolutely or as an age — pure, and
-its own module rather than `diff.rs`'s, where it had ended up by accident: it is the
-commit LIST's concern, and the relative form is a port of git's `show_date_relative`
-whose rounding is the whole of it),
-`src/testcode.rs` (which files are test code, and the Maven `src/main/`/`src/test/`
-directories the grouped sidebar merges headers over — both from the path alone, pure;
-see **Bottom panel**),
-`src/cli.rs` (pure argv parser, rev-vs-path classification, pathspec
-resolution, window-title suffix, help/version text), and
-`src/word_diff.rs` (pure word diff: tokenizer + LCS alignment. A change block is
-aligned **whole** — both sides' rows concatenated, and every whitespace run collapsed
-to one separator token, the LINE BREAK between two rows included — so where the breaks
-fall never reaches the alignment. Rewrapped prose then emphasizes the words that
-changed rather than every row the rewrap touched, and a block whose `-` and `+` runs
-differ in length gets emphasis at all, which 1:1 pairing cannot give it. What that
-costs is only the whitespace a rewrap touches: a run INSIDE a row keeps its own text, so
-`a  b` against `a b` still marks the run that grew, but a run that merges with a break
-beside it (trailing spaces, the next row's indent) goes canonical, the two sides of a
-rewrap having to see the same separator there. **Emphasis has to be a minority of the
-block to mean anything** — where less than half the larger side aligned, it is dropped
-whole, because a `-` side of one blank line or a lone `}` against an insertion of hundreds
-of rows would otherwise draw every one of them as changed, which is the solid highlight a
-pure deletion is refused for. That guard is about AREA, so **a single row a side is
-exempt**: painting one row solid is what the pane draws for it without word diff anyway,
-and applied to a pair the rule silently stops emphasizing ordinary rewrites.
-**A refused block comes back as `None`, not as empty ranges**, because the whole-block
-path is an UPGRADE on pairing the block's rows 1:1 and must never draw LESS than pairing
-would: `emphasize_rows` falls back to the pair path on a `None`, where each row is judged
-on its own and the guard does not reach it. Collapsed into one value the refusal was
-written in as the block's decision, the pair fallback below became unreachable, and an
-ordinary two-row rewrite (`let a = 1;` / `let b = 2;` → `let x = compute(p, q);` /
-`let y = compute(r, s);`) drew nothing at all — emphasis the code had before there was a
-block path. The fallback then decides pair 0 whether or not the window reaches it, or the
-block stays undecided and every later frame re-tokenizes and re-aligns the whole of it to
-be told the same thing.
-**What word diff costs is bounded by ONE question, `word_diff::alignment_fits`, asked
-over a `SideWeight` per side** — and a `SideWeight` is gathered from the rows' LENGTHS in
-one short-circuiting pass, never from tokens, which is what lets a block of millions of
-rows be disqualified by its first few thousand without tokenizing any of it. Three
-numbers make up that answer because they bound three different costs, none implying
-another: `MAX_CELLS`, the table, a bound on TIME before it is one on memory (the fill is a
-dependent scan, so a 1M-cell table measures ~13ms, a whole frame); `MAX_SIDE_WEIGHT`, one
-side, since tokenizing it and writing its rows are O(that side) where the table is O(the
-product) — a blank line deleted above a huge insertion weighs 1 against a million and
-would clear a product budget alone; and `MAX_ROW_BYTES`, a READABILITY rule, the one thing
-that looks at a row on its own, since a side's weight says nothing about its widest row.
-**A PAIR — one row a side — takes a larger cell budget than a block** (`MAX_PAIR_CELLS`,
-sized from `MAX_ROW_BYTES` so the two cannot drift): a pair's two dimensions are each
-bounded by `MAX_ROW_BYTES` already, so its worst case is fixed and lands on the one row
-the reader is looking at, where a block's sides can each reach `MAX_SIDE_WEIGHT` and one
-window can hold several blocks. Under the block budget alone the widest symmetric pair
-that aligned was **1023** bytes a side, half what the pre-block code covered
-(`MAX_WORD_DIFF_LINE`, 2048) and a silent loss of emphasis on every long JSON row and
-wide SQL statement — and it left `MAX_ROW_BYTES` naming no limit a symmetric pair could
-reach, so raising it to widen coverage changed nothing. Which budget applies is decided
-inside `alignment_fits`, from the row counts `SideWeight` carries, so neither caller has
-to know there are two.
-They live together in `word_diff` with the `const _: () = assert!` block that keeps them
-consistent, and `emphasize_rows` asks all three through one `alignable` predicate — ONE
-call, the O(1) floor over the row counts included, so the block path and the pair path
-cannot answer differently about the same rows and a later caller cannot get the expensive
-form by forgetting the cheap one. It returns the COST rather than a bool, because
-affording ONE alignment and affording every alignment a window asks for are different
-questions: `word_diff`'s budgets bound one table, and a block only has to OVERLAP the
-window to be decided, so a rewritten region holding three or four near-maximal blocks paid
-three or four full tables on a single frame loop. `diff::emphasis::MAX_PASS_CELLS` bounds one
-`emphasize_rows` pass at about one maximal table; the first alignment of a pass is always
-allowed, so a block larger than the budget still makes progress. Nothing is refused for
-good — a block over the budget is left **entirely** undecided, its pairs included, and a
-later frame aligns it whole. Letting it fall through to the pair path instead would put a
-per-frame budget in charge of how a block is RENDERED, so the same diff would look
-different depending on how the reader scrolled into it.
-The question is asked about a BLOCK rather than a row because aligning a block whole is
-quadratic in the block where pairing its lines is linear in it (a 57-row block: ~1M cells
-whole, ~70k paired), so a block that cannot afford one table falls back to pairing its
-runs 1:1, which costs the sum of the pairs' tables. Pairing needs equal-length runs — an
-oversized UNEVEN block gets nothing, and is marked decided so it is not re-weighed every
-frame — and is computed only for the pairs the window reaches (derived arithmetically, not
-by testing every pair of the block; the whole-block path is window-gated too, since it
-writes a block at a time and a large rewritten region holds many blocks). Because the
-weight bounds the table exactly, an alignment never refuses a block for SIZE — a
-`debug_assert` in `block_emphasis` holds the caller to weighing it, rather than a `None`
-nobody could tell from "nothing changed". Within the table, the common prefix and suffix
-are matched off before it is built: they are what a rewrap leaves behind, so the quadratic
-fill runs over the part that actually differs. A pure deletion — a `-` run with no `+` run
-after it — is left alone on both paths; with nothing to align against every token comes
-out changed, which is a solid highlight rather than information. That is
-`alignment_fits`'s own answer, not the driver's: a side of NO ROWS weighs 0, and refusing
-it there is what makes the predicate's "the whole question" claim true — carried in
-`emphasize_rows` instead, only the one caller that remembered it was covered, and the
-block was never marked decided, so it was re-weighed on every frame it stayed on screen.
-The `DiffLines`-aware driver `emphasize_rows` lives in `src/diff/emphasis.rs`, and is
-**lazy per viewport**: each row's emphasis is a `RowEmphasis` slot (unset = not
-computed, as an unset `RowSpans` slot is), and `ensure_visible_word_emphasis` fills only the
-rows around the visible window — plus any pending scroll target — every frame.
-So the toggle-off path never pays the LCS, and no whole-diff LCS pass ever runs
-anywhere, no matter the diff size; installs and the toggle just nudge a repaint.
-**The LCS is what that bounds — with the block cap — and the block SCAN is a separate
-bound this file used to claim it covered.** A change block is `Del* Add*`, so an added
-file is ONE block spanning the whole file, and `emphasize_rows` must know both runs'
-true lengths to align or pair them — so a viewport parked inside such a block walks its
-full length in kind checks every frame. A window holding no `Del`/`Add` at all returns
-before the walk, which is the case that never needed it; bounding the rest means
-recording each block's boundaries once per diff, in the sparse shape `wrap::WrapIndex`
-uses, and that index does not exist).
+One egui/eframe immediate-mode app. All app state lives in the `GitkApp` struct in
+`src/main.rs`, with the frame loop and the rendering; every subsystem it drives is its
+own module beside it, so what remains in `main.rs` is the UI and the wiring.
 
-The big picture, ahead of the detail sections below:
-
-- **The commit-graph layout (`src/graph.rs`) is the subtle part** — lane/pipe
-  tracking with a load-bearing "first parent always continues straight"
-  invariant. Its test suite uses fake OIDs (`oid(n)`), so no real repo is
-  needed; change it only with those tests green. It is its own module because
-  that is exactly what it needs to be asked of it: nothing there touches
-  `GitkApp` or egui, so the boundary is the compiler's rather than a convention.
-- **Startup is latency-critical** (the window should be up before anything
-  expensive finishes; the old "sub-200ms" figure is no longer claimed anywhere
-  user-facing, but the budget it implied still governs this code): heavy/IO-bound
-  work is prefetched on threads or deferred — never run inline in
+- **The commit-graph layout (`src/graph.rs`) is the subtle part**: lane/pipe tracking
+  with a load-bearing "first parent always continues straight" invariant. Change it only
+  with its fake-oid suite green. See **Graph Layout**.
+- **Startup is latency-critical**: the window should be up before anything expensive
+  finishes, so heavy or IO-bound work runs on threads or is deferred, never inline in
   `GitkApp::new`. See **Startup & timing**.
-- **Immediate mode means explicit virtualization:** the commit list and diff
-  pane both virtualize with egui `show_rows`, and diffs compute +
-  syntax-highlight asynchronously off the UI thread.
+- **Immediate mode means explicit virtualization**: the commit list and the diff pane
+  both virtualize with egui `show_rows`, and diffs are built and coloured off the UI
+  thread.
+- **A bound lives in the module that enforces it**, with the compile-time consistency
+  block that checks it: `diff_highlight` the highlight budgets and prewarm caps,
+  `prefetch` the `PREFETCH_*` bounds, `workers` the pre-highlight ceiling, `diff_store`
+  the entry-cap divisor both caches share. The root keeps only the UI's own samples and
+  the diff-cache budget the pool's bounds are fractions of.
+- **Pure state modules.** Several modules hold one part of the app's state and are pure
+  — no `Ui`, no repository, no threads: events go in, and what the app must carry out
+  comes back as a value (`stats_ledger`, `commit_list`, `history_loader`, `pane_loader`,
+  `pane_position`, `pane_colour`, `shown_diff`, `config_reload`). Each owns its state
+  privately, so a rule cannot be bypassed by a writer that reaches the field, and each
+  suite drives it through its events alone.
+
+### Modules
+
+**The diff, as data** — git2-facing and egui-free.
+
+- **`src/diff.rs`** — the diff data layer: `DiffLine` (the INPUT row a build pushes, its
+  fields private to `diff`), `DiffData`, `FileEntry`, `DiffSettings`, `CommitKind` and
+  the sentinel oids, `DiffSource` + `RowScope` (what a row's diff is over, and the
+  pathspec — the one value every diff entry point receives), `BuildEnv` (what a build
+  MAY use: textconv drivers, the progress sink, and `may_split`, set only by the
+  foreground load's `BuildEnv::tracked`), `DiffProgress`/`DiffPhase` (see **Diff-load
+  progress**), `BuildOutcome` (see **Data Layer**), and `get_diff_data`. All builders run
+  through one `build_diff_data` pipeline whose prologue (options, build,
+  `detect_similar`) is `scoped_diff`, shared with `commit_stats` so the commit-list column
+  cannot drift from the pane; every "commit vs its first parent" diff goes through
+  `commit_parent_diff`. Also the content hash, the file-boundary lookups, `order_files`
+  (see **Bottom panel**), `DiffRows` (below), `LineNoGutter`, and `PerRow` with its
+  aliases `RowSpans`/`RowEmphasis`: what the DISPLAY derives per row, held beside the rows
+  so the row array can be shared with the highlight worker rather than copied, and
+  CHUNKED so what is allocated follows what was computed (one slot per row is 1.84GB on a
+  76.5M-line diff). Cache keying and rendering stay out of it.
+- **`src/diff/lines.rs`** — `DiffLines`, how a built diff's rows are READ: `line(i)` (a
+  `Copy` `LineRef` view keeping `DiffLine`'s field names), `text`, `kind`, `linenos`,
+  `rendered_len`, `tab_count`, `iter`/`range`, and the summary (`max_linenos`,
+  `wrap_blocks`). Nothing outside `diff` reads a stored row any other way, which is what
+  lets the representation change unnoticed. **The iteration contract**: `iter`/`range`
+  return `Lines`, whose `nth`/`count`/`size_hint` delegate to the slice iterator, so
+  reaching row k is O(1) — reach a start with `range(start..end)`, never `.skip(start)`
+  over a mapped iterator (`Map` does not forward `nth`; the per-file pending scan went
+  O(files × lines)). A pass that needs no text reads `kind`/`linenos`/`lineno_on`/
+  `anchor_point`/`rendered_len`, never a `LineRef`, which touches the text through
+  `str`'s boundary check. The test-only `diff::views()` counts views per thread, and the
+  suite pins the jump, the range and the pending scan by it rather than by a clock.
+- **`src/diff/arena.rs`** — the chunked text arena a diff's rows point into; see **The
+  row representation** below.
+- **`src/diff/patch.rs`** — the patch pass: every delta's rows into a build's `DiffRows`
+  and its counts into its `FileEntry` (`append_diff_body`, streaming `Diff::print` with
+  the textconv substitution and sweep), and the split pass (`parallel_patch_workers`,
+  `parallel_delta_patches`, `merge_delta_patches`; see **Startup & timing**).
+- **`src/diff/convert.rs`** — turning a driven delta into a readable patch body: the
+  substitution point, the synthesized header, the `ignore_ws` sweep, the two mode
+  sources. See **Textconv**.
+- **`src/diff/cost.rs`** — what a row's diff will cost: `RowCostProbe`, measured off odb
+  headers before a build (`probe_row_cost`, `probe_deltas`) and read off the pass's own
+  sizes after one (`from_built_sizes`); `measured_row_diff` for the stats job;
+  `BLOB_HOLD_MULTIPLE`; `parallel_ceiling`. See **Startup & timing** for why cost tracks
+  bytes.
+- **`src/diff/worktree.rs`** — the two virtual rows' diffs: working tree vs index
+  (`worktree_git_diff`, the one definition the pane, the stats column and the cost probe
+  share; its listing and the untracked tally; `worktree_has_changes` for the row's
+  existence; `worktree_tracked_diff` for the Stage write) and index vs HEAD
+  (`staged_git_diff`/`staged_diff_against`). See **Write actions** for the untracked
+  rules.
+- **`src/diff/emphasis.rs`** — the word-diff DRIVER, `emphasize_rows`: which rows get
+  emphasis, when, and at what cost (`MAX_PASS_CELLS`). See `word_diff.rs` below.
+- **`src/diff/anchor.rs`** — the scroll anchor (`DiffAnchor`, `capture_anchor`,
+  `resolve_anchor`), pure so all five rungs are unit-testable. See **Bottom panel**.
+- **`src/diff/wrap.rs`** — `WrapIndex`/`RowSlice`. See **Soft wrapping**.
+- **`src/diff/side.rs`** — `DiffSide`/`SideIndex`, and `RowMap`, where wrapping and the
+  side filter compose. See **Reading one side**.
+- **`src/diffstat.rs`** — the `--stat` block above a patch, a port of libgit2's
+  formatter over counts the build already has, so `Diff::stats` (a second pass over every
+  blob, 38% of a build) never runs. See **Diffstat block**.
+- **`src/textconv.rs`** — `diff.<driver>.textconv`: driver resolution, the runner and its
+  watchdog, reading git's `cachetextconv` notes. The one place gitkay runs an external
+  program; it writes nothing to the repo. See **Textconv**.
+- **`src/word_diff.rs`** — pure word diff, tokenizer and LCS alignment; the rules are
+  under **Word diff** below.
+
+**Getting a diff** — keys, caches, workers.
+
+- **`src/diff_key.rs`** — `DiffCacheKey`, what a built diff is keyed by in the LRU, the
+  claim map and a worker's result, and `KeyBasis`, everything a key is made of apart from
+  the row: `GitkApp::key_basis().key(oid)` is the one way a key is made before its diff
+  exists. The re-keying rules live beside it: `respan`, `spans_alone_moved`,
+  `spans_outlived`, `finalize_diff_key`.
+- **`src/diff_provider.rs`** — `DiffProvider`, the ONE way a row's diff is obtained:
+  loaded from the persistent store, or built and — when slow and faithful
+  (`worth_persisting`) — written there. It holds the store slot and the textconv drivers,
+  which every builder shares and none may own; `build_or_load` takes the settings once and
+  derives the drivers from them. The pool, the foreground workers and the frame loop's
+  fallback all call it.
+- **`src/diff_store.rs`** — the persistent layer: a hand-rolled codec (store `VERSION` 8:
+  header, file table, 13 B row records, the rows' text as one block — validated by one
+  UTF-8 pass, tab-counted by one `memchr` pass, copied into one arena chunk). An entry is
+  untrusted: decode also refuses what would only panic later on the frame loop (a row
+  split inside a code point, an Add/Del row with no one-byte marker, a file pointing past
+  the rows). Also key derivation (see **Startup & timing** — a commit oid does not
+  determine its diff), atomic load/save under `MAX_ENTRY_BYTES` (an entry the budget
+  could never keep is refused before it is encoded), and the budget-and-temp-sweep
+  pruner.
+- **`src/diff_cache.rs`** — the weight-budget LRU. A diff weighs `DiffData::heap_bytes`
+  (rows read off their arena in O(chunks), spans as `PerRow` writes them) under
+  `diff_cache_byte_budget`, the line budget at `BYTES_PER_CACHED_LINE`, so the prefetch
+  bounds and the cache turn on one dial. **The UI thread never frees a diff**: a free was
+  3.24s on the frame loop for a 76.5M-line diff, and though the rows are now a few
+  `munmap`s, a coloured diff's spans are still a free per row. So `insert` and
+  `retain_keys` hand back what they evict, overwrite or purge, and every place the app
+  lets a diff go (those values, a dropped arrival, a declined copy, replaced content,
+  blanked spans, `order_files`' replaced rows) passes it to `reaper::dispose`,
+  unconditionally — a send is ~100ns and a size threshold would be one more rule.
+  `dispose_all` skips an empty list. The exit-time `forget` in `GitkApp`'s `Drop` is the
+  same rule. The cost is a brief overshoot after a bulk purge, bounded by about one cache
+  budget.
+- **`src/reaper.rs`** — the `gitkay-drop` thread: `dispose` boxes any `Send` value onto
+  one long-lived thread that drops it, spawned on first use and never joined. A failed
+  spawn or a dead thread means dropping inline, never a panic.
+- **`src/claims.rs`** — `ClaimMap`, the claim map: which diffs a worker is building right
+  now, shared by the pool, the foreground workers and the pane loader. A build claims its
+  key first (`try_claim`, which never overwrites a holder) and the `InflightClaim`
+  releases it on drop, a panicking holder included. A claim is a `ClaimKind`
+  (`Foreground`, or `Warm { adoptable, adopted }`): `adopt`/`InflightClaim::adopted` are
+  the UI's and the holder's sides of the adoption flag, `unadopt` the way back. The state
+  is private, so nothing outside can hold the lock across other work.
+- **`src/epoch.rs`** — `Epoch`, the supersession token a dispatcher bumps and its workers
+  only compare.
+- **`src/workers.rs`** — the four persistent foreground workers and their three jobs: a
+  clicked diff, a history extension, the reload's driver re-resolution. What separates it
+  from `prefetch` is that someone is waiting. See **Startup & timing**.
+- **`src/prefetch.rs`** — the speculative pool: the `Coordinator` actor and its
+  `Job`/`Outcome`/`CoordMsg` protocol, the workers, `run_stats_job` and `warm_row`.
+  `PoolHandle` is the only way in. See **Startup & timing**. Its claim rules:
+  - A warm's `InflightClaim` travels in its `Job::Warm` and is released when the warm
+    ends, on whichever thread ends it — except that an outcome the coordinator must
+    RECORD (`TooBig`, `Oversized`, `Unconverted`) carries the claim back, and `finish`
+    drops it only after the record, so a re-submitted band can never find the row free
+    and unrecorded.
+  - **Every warm path sends its result before its claim is released.** `pane_loader`'s
+    fallback rests on it.
+  - A warm is claimed adoptable when its `RowCost::parallel_ceiling` is under
+    `ADOPT_MAX_CEILING`: one blob dominates, so the foreground's split pass cannot beat
+    it.
+  - **A warm the reader adopted skips speculative colour and is delivered even when it
+    cannot be cached**: sent at once, uncoloured (the highlight thread colours it on
+    install), and an oversized or unconverted row is sent too as
+    `WarmResult { cacheable: false }`. An uncacheable result is installed if still
+    awaited and otherwise dropped, never cached by the drain (`arrival`, row 10); an
+    adopted `Unconverted` result is installed as the raw-content fallback
+    (`BuildOutcome::Incomplete`), not retried. A warm nobody adopted still drops those
+    rows on the worker.
+  - A warm's colour pass is handed to the tokenizer with the built diff and its claim,
+    and the worker returns at once.
+- **`src/prefetch/tokenizer.rs`** — the `gitkay-colour-{k}` threads
+  (`SPECULATIVE_TOKENIZERS`) a warm's colour pass is handed to:
+  - It keeps up to `TOKENIZER_QUEUE_CAP` warms ranked nearest to where the reader is NOW
+    — `prefetch_anchor`, published every frame by `PoolHandle::aim` through an atomic read
+    at each decision. Ranked at queueing instead, each arrow-key band's far-edge rows
+    would outrank the previous band's near ones (and arrow-keying inside a band submits
+    nothing, so a value sent with the band goes stale).
+  - It colours the nearest and DELIVERS each warm itself — result first, claim after —
+    so a row waiting for colour is never built twice. Past the cap the farthest is
+    delivered uncoloured; an exiting thread delivers what it holds uncoloured
+    (best-effort: a warm handed off in the instant before a panic outside a pass can be
+    lost, and the next band re-offers the row).
+  - It honours adoption: a job adopted after hand-off is delivered uncoloured on accept
+    or before the next pass.
+  - The pass's time budget starts when the tokenizer starts it. A tokenizer that is gone
+    means colouring inline on the worker. Why a fixed set of threads: the tokenizing-threads
+    rule under `diff_highlight.rs`.
+- **`src/mem.rs`** — what the system says about memory (`/proc/meminfo` plus the cgroup
+  limit, Linux only, advisory: `None` ⇒ the caller's static default; one consumer,
+  `diff_cache_line_budget`), and `pin_mmap_threshold`, the crate's one `unsafe`, called
+  first in `main` — see **Common Pitfalls**.
+
+**Colour.**
+
+- **`src/highlight.rs`** — the syntect highlighter: theme/palette resolution, grammar
+  selection, per-line tokenization. No diff knowledge.
+- **`src/diff_highlight.rs`** — applying a `Highlighter` to a built diff: which rows, in
+  what order, on which thread, and how much one pass colours before it stops. It knows
+  `DiffLines`, `FileEntry` and the viewport, and is about ORDER rather than colour.
+  - **Every colour pass answers to two bounds**, lines (`HIGHLIGHT_LINE_BUDGET`, memory)
+    and a clock (`HIGHLIGHT_TIME_BUDGET`, a core): a line costs 3µs or 5.6ms depending
+    on the grammar, so no line count stands in for a clock (a speculative pass under a
+    line cap alone once ran 29.6s). Both, plus `until_row`, are one `HighlightBudget`,
+    checked at one place (`exhausted`) at every chunk boundary. No unbounded budget
+    exists outside the tests: `HighlightBudget::UNBOUNDED` is `#[cfg(test)]` and the type
+    has no `Default`.
+  - A pass REPORTS what it did (`ColourPass`: how much, which bound stopped it); no
+    caller compares clocks or rescans spans.
+  - **A line budget cannot bound one line**, so `highlight::MAX_TOKENIZE_CHARS` (20,000)
+    caps what syntect sees of a line (one minified line took ~750ms). The tail past it
+    takes one flat span — `append_body` draws only spanned text — and the parser state is
+    SNAPSHOTTED across the truncated line, so the cut costs that line's colour and not
+    the rest of the file's. It is deliberately not `MAX_ROW_RENDER_CHARS`, which bounds
+    an unwrapped row's vertices and which soft wrapping removes.
+  - The worker SHARES the rows with the UI (two `Arc` clones and the pending list; a
+    copy measured 12.0s on the frame loop) and REPORTS its own end
+    (`HighlightMsg::Settled`, from a drop guard, so a superseded or panicking pass says
+    so too). The prefetch band waits on that.
+  - **Tokenizing happens on a fixed set of long-lived threads** — `gitkay-highlight`
+    (`HighlightService`: every visible pass, and the startup prewarm) and the pool's
+    `gitkay-colour-{k}` — because fancy-regex keeps its caches per thread-id slot for
+    the life of the process, ~30 MiB per extra tokenizing thread. The foreground
+    pre-highlight (≤ `PREHIGHLIGHT_CEILING`, on every same-oid rebuild) still tokenizes
+    on `gitkay-fg-*`.
+  - The UI thread tokenizes only as the last fallback (the highlight thread gone and a
+    thread of its own refused), under the line budget and a frame loop's clock
+    (`FRAME_LOOP_HIGHLIGHT_BUDGET`, 50ms) from the file in view. What it does not reach is
+    left PENDING, not sliced across frames — a resumed file restarts from its first line,
+    so one longer than a frame would never finish — and a later pass finds it through
+    `pending_files`.
+- **`src/pane_colour.rs`** — `PaneColour`, the pane's colour pass and whether it has
+  settled: the generation passes are checked against, the visible-file window the
+  running pass reads, the highlighter's lifecycle (prewarm, synchronous fallback,
+  rebuild on a span-settings change), and the prefetch band's gate. Pure: told
+  `content_changed`, `installed`, `span_changed`, `pass_ended`, `ran_inline`; asked
+  `begin` and `band`. RUNNING a pass stays in `main`. **One answer to "may this job
+  tokenize"**: `job_highlighter`, `None` with syntax off. The highlighter is KEPT across
+  syntax off, which is exactly why the answer has to be one place (the band was once
+  handed it unasked and went on tokenizing).
+
+**The diff pane's state** — pure; the app carries out what they answer.
+
+- **`src/shown_diff.rs`** — `ShownDiff`, the shown diff: the `DiffData` on screen, held
+  WHOLE so no field can be lost at the display boundary, plus its word-diff emphasis and
+  the file list laid out from it (sidebar rows, each file's line range, its test flag, a
+  layout generation). `replace` swaps a diff in and lays it out, `take` hands it back
+  whole, `relay` re-lays under a changed `[diff] file_list` and answers whether rows
+  MOVED. One `lay_out` derives the whole layout and re-lays the rows into the sidebar's
+  order (`build_file_rows`, then `diff::order_files`), so no caller can replace the diff
+  and forget the layout. It calls nothing — the app tells `PaneColour` and
+  `PanePosition` — and frees nothing on the frame loop. `SidebarCache` keys on the layout
+  generation.
+- **`src/pane_loader.rs`** — `PaneLoader`, the pane's wait: which diff is shown (and
+  whether it is still right — `mark_shown_stale`), which one it waits for (`Wait`: start
+  instant, progress handle, rebuild flag, row, adopted), the foreground loads running per
+  key, the adopted warm's key, and the epoch. Events in (`select`, `dispatch`/`queued`,
+  `arrive`, `install`, `fail`, `abandon`, `open_warm_drain`/`close_warm_drain`,
+  `respan_shown`); values out (`Select`, `Dispatch`/`Ticket`, `Arrival`, `Installed`). It
+  names WHICH diff; the app moves the bytes, the scroll and the colour. The rules:
+  - **A click adopts an adoptable warm instead of building the diff twice**: `dispatch`,
+    after checking for a foreground load of the key still running, calls `ClaimMap::adopt`
+    for a real commit and, if it adopts, arms an adopted wait with a fresh progress
+    handle and answers `Dispatch::Waiting`. Only rows one blob dominates are adoptable;
+    elsewhere the foreground's split pass gains up to 4.5x and the duplicate is
+    accepted.
+  - **The fallback is structural**: `open_warm_drain` reads whether the adopted key is
+    still claimed BEFORE the app drains `prefetch_rx`, and `close_warm_drain` decides
+    AFTER, on a token only `open_warm_drain` makes. Since every warm sends before it
+    releases, a claim seen gone means its result has been drained; a reader still
+    waiting means it ended undelivered, and the real foreground load is dispatched.
+    Reading the claim after the drain races a warm that sends and releases in between.
+  - **"Still waiting" is read off the wait, never off a key** (`waiting_on_adopted`): a
+    span-settings reload moves the current key without dispatching anything.
+  - **A key moved in span fields alone is the same diff** — one predicate,
+    `spans_alone_moved`, used everywhere: `awaiting`/`awaits` accept such a result and
+    `install` re-keys it; the adoption is kept, and `dispatch` asks `adopt` for the
+    ADOPTED key. A key moved in anything diff-shaping is another diff. `awaiting` does
+    NOT ask whether the wait is for that row: during the search debounce a stale result
+    for the newly selected row must install (it supersedes the old row's worker).
+  - **Every re-key of a built diff goes through `respan`**: span fields follow the
+    current state, and what the rows were BUILT under (settings, drivers, content hash)
+    stays. `respan` destructures the key exhaustively, so a new field must be classified
+    there to compile.
+  - **What happens to a finished diff is one decision**: `arrive` answers from
+    `arrival`, one table — read it in `src/pane_loader.rs`, where each row gives its
+    reason. A dropped result carries its `DropReason` out, and the drains log from that.
+    A foreground result stops being tracked as it arrives, before anything its answer
+    leads to can re-dispatch.
+  - **Every install goes through `GitkApp::install`**, and every finished foreground
+    build reaches it through `arrive` first, the synchronous fallback included
+    (`take_foreground`, under its own dispatch's epoch) — placed on screen directly, a
+    failed build became the key on screen and was never rebuilt. `install`: `PaneLoader::install`
+    re-keys, supersedes every other load and ends the wait; `show_installed` moves the
+    content (an identical key on screen keeps that copy; else an LRU copy is preferred,
+    the outgoing diff stashed and a pending anchor resolved); and colour is marked
+    unsettled while `ensure_diff_highlighted` has yet to look (`PaneColour::installed`) —
+    because the prefetch drain runs after it, and the old diff's settled state would let
+    the band dispatch that frame. Conditional, since a kept identical copy gives
+    `ensure_diff_highlighted` nothing to write `true` back for.
+  - **Every end of a wait goes through `end_wait`**, which ends the adoption too
+    (`end_adoption` unadopts a warm adopted for any diff but the one installed): install,
+    `Installed::Kept`, `fail`, a selection finding its diff on screen or nothing
+    selected, `abandon`. When `select` finds the reader LEFT an adopted warm, it
+    `unadopt`s it, so the warm goes back to colouring and to dropping oversized rows on
+    the worker (a return re-adopts it). The adopted key is otherwise cleared by
+    `dispatch` finding a foreground load of the key still running, and by
+    `close_warm_drain` falling back. While waiting on an adopted warm the drain repaints every `LOADING_TICK`,
+    since a claim released without a send wakes nothing.
+- **`src/pane_position.rs`** — `PanePosition`, the pane's reading position: the pending
+  scroll target, the anchor across a same-row rebuild, each commit's remembered
+  position, the sidebar's restore/offset/followed file, the published `DiffViewport`,
+  and the wrap and side indices behind the one `RowMap`. The rows come in on the events
+  that read them. See **Bottom panel**.
+
+**History.**
+
+- **`src/history.rs`** — walking history into the `CommitInfo` rows the app draws, and
+  the ref map that labels them: `history_revwalk` and the loaders, the provisional walk
+  and `topo_window`, the resumable tail extension, the local probes, `build_ref_map`, and
+  `scope_notice` + `TipPaths` (why the list holds less than the scope asked for). It
+  answers "which rows are there", never how they are drawn. See **Data Layer** and
+  **Startup & timing**.
+- **`src/commitgraph.rs`** — reading git's commit-graph file: generation numbers and
+  PARENTS (`OIDF`/`OIDL`/`CDAT` by `pread`, plus `EDGE` for an octopus) and the
+  changed-path Bloom filters (`BIDX`/`BDAT` through `ChangedPaths`, loaded into memory
+  since it is asked once per commit examined). Malformed input is refused, not guessed
+  at. Parent positions are **global across a split chain** (`bases`); verified against a
+  two-layer chain git wrote.
+- **`src/topo.rs`** — the lazy topological walk those numbers allow. See **The commit
+  order**.
+- **`src/graph.rs`** — the lane/pipe layout: `CommitInfo`s in, per-row node columns and
+  segments out, pure and egui-free (a colour is an INDEX the renderer resolves), so its
+  suite runs on fake oids. See **Graph Layout**.
+- **`src/commit_list.rs`** — `CommitList`: the rows and everything derived from them
+  (graph rows, oid → row and first-child maps, the layout's resume state — `derive`, run
+  on the history worker), the selection and its branch highlight, the search query and
+  its matches, whether the list is provisional, and the startup pick. Scope flags are
+  fixed at construction. It answers the real-commit count the history loader budgets,
+  whether a selection MOVED, the match to jump to, and the `Rows` snapshot the history
+  loader reads. Which row stays selected across a whole-list replacement is ONE rule
+  (`reselect_row`, plus the startup carry-over); a query is matched by ONE predicate
+  (`commit_matches`).
+- **`src/history_loader.rs`** — `HistoryLoader`, the list's background loads (epoch,
+  in-flight flag, cached walk, whether the list is complete) and the reveal riding on
+  them. See **Top panel**.
+- **`src/stats_ledger.rs`** — `StatsLedger`, the commit-list column's numbers and every
+  rule about when an answer stands. See **Commit-list stats column**.
+- **`src/datefmt.rs`** — a commit timestamp, absolute or as an age; the relative form is
+  a port of git's `show_date_relative`, whose rounding is the whole of it.
+
+**Config, command line, writes.**
+
+- **`src/config.rs`** — `[fonts]`/`[text]`/`[diff]`/`[cache]`: TOML parsing, `[diff.bands]`
+  (`resolve_diff_bg`), `[diff.languages]`, fontdb resolution, the role → FontId map.
+- **`src/config_reload.rs`** — what a config MEANS to the running app:
+  `ConfigSettings::of` is the ONE derivation (fonts, span settings, the `DiffSettings`
+  merged with the toolbar's, the commit-list column, the file layout, the store
+  threshold, and what did not take effect as written), used by `GitkApp::new` and every
+  reload. A reload is `plan(old, new, toolbar)`: both configs derived and compared on
+  what each means, into a `Reload` that sets a field only for what moved — so an
+  unrelated or reformatted save plans nothing. A warning is raised by the save that
+  changed its SOURCE key, not its resolved value (a misspelt theme typed over the default
+  resolves to the default, and that save must say so). `GitkApp::apply_reload` carries a
+  plan out in a stated order; two orderings are load-bearing: spans before the shown
+  diff is re-keyed, the layout before the re-diff. `[cache] min_build_ms` reaches the
+  store through a cell the app owns (`store_min_build`), because the store opens on the
+  prune thread after a prune that can take seconds, and a save in that window would
+  otherwise be lost.
+- **`src/cli.rs`** — the argv parser, rev-vs-path classification, pathspec resolution,
+  the window-title suffix, help and version text. See **Build / Test / Run**.
+- **`src/testcode.rs`** — which files are test code, and the Maven `src/main/` /
+  `src/test/` directories, from the path alone. See **Bottom panel**.
+- **`src/apply.rs`** — the write layer. See **Write actions**.
+
+### The row representation (`src/diff/arena.rs`, `src/diff/lines.rs`)
+
+A built diff's rows are 20 B `Copy` records (`arena::Row`: chunk, offset, length, kind,
+line numbers, and the row's TAB count, saturating at `u8::MAX`) pointing into ONE text
+arena per diff, cut into chunks of at most `CHUNK_CAP` (64 MiB), shared as
+`DiffLines { rows: Vec<Row>, text: Arc<TextArena>, summary }`. **Why**: one allocation
+per row was 3 GB of overhead on the 76.5M-line diff, and per-row frees stayed in glibc's
+arenas (~4 GB resident after the diff was gone); 64 MiB chunks sit above the mmap
+threshold and are unmapped when freed. A patch row and a decoded store row are copied
+straight into the arena's tail, so neither a build nor a decode allocates per row; only
+the handful of `DiffLine`s a builder assembles itself (header, file-name rows) own a
+`String`.
+
+- **The tab count** is taken in `ArenaWriter::write_row`, the one door every row with
+  text passes (a truncated row too, so it counts what was KEPT), and `append` carries it
+  across the split merge. Only the store's decoder hands the count in (`push_counted`),
+  from one `memchr` pass over the entry's text block. It counts the STORED text, so an
+  Add/Del row's includes its marker: it can over-count `rendered()`, the direction `wrap`
+  tolerates. `DiffLines::tab_count` recounts a saturated row.
+- **The summary** replaces two O(rows) frame-loop scans (`LineNoGutter::measure`,
+  `WrapIndex::build`): the largest old/new line number, and per `WRAP_BLOCK` (1024) rows
+  the widest any can draw (`rendered_len + 3 × tabs`, or `stored_len × TAB_COLS` for a
+  saturated count). It is kept by the constructors, `from_arena` and `gather`, through
+  one `summarize`, so no `DiffLines` exists whose summary was not taken from its own
+  rows; `gather` retakes it because a permutation moves rows between blocks. Its cost
+  is a pass over the rows where they are handed over — the build's worker, the store's
+  decode, `order_files`' re-lay.
+- **The arena's invariants**, each pinned in `arena`'s suite:
+  - The tail takes its chunk index when its first byte is written and is sealed into
+    that same slot; anything else that adds a chunk (an oversized row, an adopted part
+    chunk) takes the next free index WITHOUT sealing the tail — sealing there grows
+    chunk and VMA counts with the alternations of a split merge rather than the text.
+  - A tail past the first chunk is reserved whole at the cap (doubling up reallocs by
+    memcpy below the mmap threshold), asked by CAPACITY so a tail a rewind brought back
+    from a sealed chunk is topped up the same way.
+  - A row over the cap gets its own exactly-sized chunk.
+  - `set` fills only a `reserve_blank` row, never one older than an outstanding mark.
+  - `rewind` drops the chunks indexed since the mark and takes a tail sealed since back
+    out of the slot the mark recorded, leaving chunks indexed before the mark where they
+    are (rewound into the first chunk, the tail grows as a `String` does).
+  - A split part's chunks of at least `ADOPT_MIN` are ADOPTED by the merge while two
+    indices of headroom remain; anything else is copied into the merge's tail.
+  - A chunk index past `u16::MAX` FAILS the build rather than wrapping onto another
+    file's text: `build_diff_data` returns `DiffData::empty()` with a `warn`, a split
+    worker abandons the split, the store's decode misses.
+- `DiffLines::heap_bytes` is `rows.capacity() × 20 + Σ chunk bytes` plus 4 B a summary
+  block — exact and O(chunks), which is why `finish` shrinks the rows.
+- **`DiffRows`** (`diff.rs`) is the rows a build is accumulating plus the widest row,
+  measured AS PUSHED for `DiffData::max_chars` (the pane's horizontal scroll range). A
+  type rather than a counter beside a `Vec`, so no row can be added unmeasured — every
+  writer goes through `push_parts`/`push`/`extend`/`set`, and a missed row
+  under-reports, truncating the scroll range. A patch row is written from its PARTS
+  (`push_parts(kind, linenos, &[prefix, piece])`), so no caller assembles a row.
+  `finish` hands back `DiffLines` or `ArenaFull`. A split worker hands back an opaque
+  `RowsPart` (`finish_part`), merged by `extend_measured`. `mark`/`rewind` rather than
+  `truncate`: the mark carries an arena position and the widest row as it stood, since
+  a running maximum cannot be un-maxed — `emit_converted` abandons a half-written
+  converted patch. `DiffData::new`, which rescans, is `#[cfg(test)]`.
+
+### Word diff (`src/word_diff.rs`, `src/diff/emphasis.rs`)
+
+- **A change block is aligned WHOLE**: both sides' rows concatenated, every whitespace
+  run collapsed to one separator token (the line break included), so where the breaks
+  fall never reaches the alignment — rewrapped prose emphasizes the words that changed,
+  and runs of unequal length get emphasis at all. The cost: a whitespace run that merges
+  with a break (trailing spaces, the next row's indent) goes canonical; a run inside a
+  row keeps its text.
+- **Emphasis must be a minority of the block**: where less than half the larger side
+  aligned it is dropped whole, or a lone `}` against hundreds of inserted rows draws them
+  all as changed. That guard is about AREA, so **a single row a side is exempt**.
+- **A refused block comes back as `None`, not as empty ranges**, because the
+  whole-block path is an upgrade on pairing rows 1:1 and must never draw LESS: on `None`
+  `emphasize_rows` falls back to the pair path, where each row is judged alone.
+  (Collapsed into one value, an ordinary two-row rewrite drew nothing.) The fallback
+  decides pair 0 whether or not the window reaches it, or the block stays undecided and
+  is re-aligned every frame.
+- **Cost is bounded by ONE question, `word_diff::alignment_fits`, over a `SideWeight`
+  per side**, gathered from row LENGTHS in one short-circuiting pass, never from tokens.
+  Three numbers, three costs: `MAX_CELLS` (the table — time first, a 1M-cell fill is a
+  frame), `MAX_SIDE_WEIGHT` (one side, since tokenizing is O(side) — a blank line deleted
+  above a huge insertion would clear a product budget), and `MAX_ROW_BYTES` (readability,
+  the one per-row rule). **A PAIR takes a larger budget** (`MAX_PAIR_CELLS`, sized from
+  `MAX_ROW_BYTES`): its worst case is fixed and lands on the row being read; under the
+  block budget the widest pair that aligned was 1023 bytes a side. Which budget applies
+  is decided inside `alignment_fits`. A side of NO ROWS (a pure deletion) is refused
+  there too, so the predicate really is the whole question. The constants live together
+  with the `const _: () = assert!` block that keeps them consistent.
+- **The driver asks through one `alignable` predicate** (the O(1) floor over row counts
+  included), so the block and pair paths cannot disagree. It returns the COST:
+  affording one alignment is not affording every one a window asks for, so
+  `MAX_PASS_CELLS` bounds one `emphasize_rows` pass at about one maximal table. The
+  first alignment of a pass is always allowed. A block over the pass budget is left
+  ENTIRELY undecided for a later frame — falling through to pairs would let a per-frame
+  budget decide how a block is rendered.
+- A block that cannot afford one table falls back to pairing equal-length runs (an
+  uneven oversized block gets nothing and is marked decided), computed only for the
+  pairs the window reaches, derived arithmetically. Because the weight bounds the table
+  exactly, an alignment never refuses for size (a `debug_assert` in `block_emphasis`).
+  The common prefix and suffix are matched off before the table is built.
+- **Lazy per viewport**: each row's emphasis is a `RowEmphasis` slot (unset = not
+  computed), and `ensure_visible_word_emphasis` fills only the rows around the window
+  and any pending target, every frame. No whole-diff pass ever runs. **The block SCAN is
+  not bounded by that**: an added file is one block, and a viewport inside it walks the
+  block's full length in kind checks every frame (a window with no `Del`/`Add` returns
+  first). Bounding it needs a per-diff block-boundary index, in `WrapIndex`'s sparse
+  shape, which does not exist.
 
 ### Data Layer (`src/history.rs` + `src/diff.rs`)
 - `load_commits()` — **two walks, one order**. The plain scope and `--all` go through
