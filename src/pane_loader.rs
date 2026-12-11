@@ -18,14 +18,12 @@ use std::time::Instant;
 
 use git2::Oid;
 
+use crate::claims::{ClaimKind, InflightClaim, InflightKeys, adopt_warm, is_claimed, unadopt_warm};
 use crate::diff::{CommitKind, DiffData, DiffProgress, is_real_commit};
 use crate::diff_key::{
     DiffCacheKey, KeyBasis, finalize_diff_key, respan, spans_alone_moved, spans_outlived,
 };
 use crate::epoch::Epoch;
-use crate::prefetch::{
-    ClaimKind, InflightClaim, InflightKeys, adopt_warm, is_claimed, unadopt_warm,
-};
 use crate::reaper;
 
 /// The pane's wait: when the reader started waiting, what the build is reporting, and

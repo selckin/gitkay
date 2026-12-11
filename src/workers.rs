@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex, mpsc};
 
 use git2::Repository;
 
+use crate::claims::InflightClaim;
 use crate::cli;
 use crate::commit_list::{DerivedHistory, derive};
 use crate::diff::{DiffAnchor, DiffData, DiffProgress, RowScope, anchor_hint};
@@ -31,7 +32,6 @@ use crate::history::{
     CommitInfo, HISTORY_OID_CAP, HistoryWalk, Seek, SeekMiss, SeekQuery, TipPaths,
     build_commits_from_walk, build_ref_map, load_commits_tail, load_history, seek_commits_tail,
 };
-use crate::prefetch::InflightClaim;
 use crate::textconv::Textconv;
 use crate::{LOAD_BATCH, finalize_diff_key};
 

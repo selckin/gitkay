@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 
 mod apply;
+mod claims;
 mod cli;
 mod commit_list;
 mod commitgraph;
@@ -50,6 +51,7 @@ mod textconv;
 mod topo;
 mod word_diff;
 mod workers;
+use claims::{InflightKeys, lock_inflight};
 use commit_list::CommitList;
 use config::{FileListLayout, Fonts, Role};
 use config_reload::{ConfigSettings, Reload};
@@ -78,8 +80,8 @@ use pane_loader::{
 };
 use pane_position::{DiffScrollTo, PanePosition, SidebarPosition, VisibleDiff};
 use prefetch::{
-    InflightKeys, PoolHandle, PrefetchBudget, PrefetchTarget, StatsJob, StatsResult, WarmResult,
-    lock_inflight, prefetch_anchor, prefetch_targets, spawn_prefetch_pool, warm_band,
+    PoolHandle, PrefetchBudget, PrefetchTarget, StatsJob, StatsResult, WarmResult, prefetch_anchor,
+    prefetch_targets, spawn_prefetch_pool, warm_band,
 };
 use shown_diff::{FileListRow, ShownDiff};
 use stats_ledger::{StatsLedger, Submission};
