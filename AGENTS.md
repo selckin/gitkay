@@ -1969,112 +1969,190 @@ env XDG_CACHE_HOME=(mktemp -d) XDG_DATA_HOME=(mktemp -d) BENCH_REPO=… BENCH_RE
 
 ## Common Pitfalls
 
-- **glibc's mmap threshold is pinned at 4 MiB** (`mem::pin_mmap_threshold`, the first
-  line of `main`). Left alone, glibc raises it to the size of every mapped block that is
-  freed, up to 32 MiB. libgit2's blob and patch buffers trip that on the first large
-  diff, and from then on they are carved from the per-thread arenas and never returned.
-  - **Measured** on a 76.5M-line commit and the heavy lane's 541 MB neighbours: 0.84–1.26 GB
-    freed but kept, and 1.10–1.48 GB resident once idle. Pinned: 17 MB and 0.27 GB, with
-    build, decode and frame times unchanged and the 8-worker build's peak 0.3 GB lower.
-  - **mimalloc does not fix it.** libgit2 allocates through glibc's `malloc` whatever
-    Rust's global allocator is, so the arenas filled just the same, and it built that
-    commit 58% slower with 4.4 GB still resident after the drop. Nor does a periodic
-    `malloc_trim`, which returned only about half of it.
-  - **A headless `GitkApp` test does not go through `main`**, so it runs with glibc's
-    default unless it calls `mem::pin_mmap_threshold` itself. A memory measurement taken
-    that way describes the unpinned app.
+### Memory
 
-- Both scrolled lists (commit list + diff pane) virtualize with egui `show_rows`. An early-egui bottom-gap bug once forced manual pre/post spacers on the commit list; that's fixed as of 0.34 (verified — no gap at end-of-list / few commits / on resize), so `show_rows` is used throughout. Don't reintroduce manual spacers. **`show_rows`' row
-  pitch is `row_height` PLUS the item spacing**, and both lists paint at `row_height`,
-  so both zero `item_spacing.y` before calling it. The commit list didn't. Its rows then
-  sat 3pt apart from `show_rows`' pitch, and every scroll to a row landed short by 3/23
-  of its distance from the top. That was invisible near the top, a screen off at row 150,
-  and hundreds of rows off for a revealed hash. `a_search_jump_centres_its_row_on_screen`
-  pins it.
-- **Every `ScrollArea` passes `SCROLL_SOURCE`, and none takes the default.** egui
-  0.36 changed `ScrollSource::default()`'s `drag` from `true` to
-  `DragScroll::OnTouch`, which asks `InputState::has_touch_screen` and answers
-  false on an ordinary desktop — so all three lists silently stopped scrolling on
-  a press-and-drag. Nothing catches that class of change: no deprecation, no
-  compile error, and no test either, since it is decided from live input state at
-  paint time. `SCROLL_SOURCE` is `ScrollSource::ALL`, which is exactly 0.34's
-  default, so it restores prior behaviour rather than choosing new behaviour —
-  upstream's `OnTouch` is aimed at apps where a drag competes with selecting text
-  or dragging an item, and nothing here binds a primary drag. The lesson beyond
-  this one field: an egui upgrade's real cost is in defaults that moved, not in
-  the renames the compiler points at.
-  **0.37 moved two more.** A `Panel`'s id is now its parent `Ui`'s `scope_id()`
-  salted with the name, not the global `Id::new(name)` — so the hand-built
-  resize-handle id `persist_on_resize_drag` reads stopped naming anything, and the
-  commit-list height and sidebar width would silently never save again. It is
-  `panel_resize_id` now, restating egui's private derivation, and
-  `the_panel_resize_id_is_the_handle_egui_registers` runs a real panel to prove it
-  names the handle (with the old derivation as a control). And drag scrolling —
-  which `SCROLL_SOURCE` turns on — now coasts after release and rubber-bands past
-  the ends (`KineticScrollStyle`, on by default; the wheel is unaffected). Both are
-  OFF (`gitkay_style`): every jump gitkay makes writes the offset through
-  `vertical_scroll_offset`, which leaves the coast's velocity in place, so a jump
-  made mid-coast kept sliding off its target. The sidebar's remembered offset is
-  read through `clamped_offset()` all the same. A third, outside gitkay's code: 0.37 nests the saved window geometry
-  under `normal_geometry` and does not read the 0.36 entry (`MissingStructField`), so
-  the first launch after the upgrade opens at the 1200×800 fallback; the next save
-  writes the new shape and restoring works from then on.
-  **eframe's restore-time size clamp is OFF under Wayland** (`with_clamp_size_to_monitor_size`
-  in `main`, keyed on `wayland_session` — winit's own backend rule; X11 keeps it, its
-  scale factor being the real one). It caps a saved size at the largest monitor divided by
-  `MonitorHandle::scale_factor()`, and on Wayland that is the integer `wl_output`
-  scale: a 3840×2160 output at fractional 1.5 advertises 2, so the cap was 1920×1080
-  points against a real 2560×1440, and every larger window came back shrunk. The
-  saved size is one a gitkay window already had; what the clamp would still catch is
-  a monitor set that shrank since, which the same arithmetic gets wrong. The flag
-  also switched off eframe's 64pt floor, which `floor_window_size` restates as the
-  `window_builder` hook (it runs after eframe has put the restored size on the
-  builder); the cap on the first-run 1200×800 is NOT restated — nothing before the
-  window exists can see a monitor.
-- `layout_no_wrap` + `with_clip_rect` for text truncation (egui `layout()` wraps)
-- **A clip rect does NOT reduce what is tessellated, so a frame's vertex buffer grows
-  with the longest LINE rather than with the viewport.** `layout_no_wrap` makes a line
-  one galley row, and epaint culls by row, so every character becomes four vertices
-  whether it is on screen or a mile off it. One 8.3M-character line (a minified bundle)
-  asked wgpu for a **666MB** buffer against its 256MB limit and panicked the process
-  from inside `paint_and_update_textures` — a hard crash no amount of row
-  virtualization prevents, because the row was visible. `MAX_ROW_RENDER_CHARS` (10,000)
-  caps what `diff_row_job` lays out, and `window_spans`/`window_ranges` cut the spans and
-  emphasis with it, since both index into the body. A straddling span is TRUNCATED, not
-  dropped: `append_body`'s span path emits only the spans, so dropping one takes visible
-  text with it. **Render-only** — the row's text is untouched, so word diff, the
-  anchor, the store and the write layer still see the whole line (nothing searches diff
-  text: `commit_matches` is over `CommitInfo`) — and never silent
-  (`append_clip_marker`). `content_chars` is capped to match, or the horizontal scroll
-  runs tens of millions of pixels into blank. This is the backstop for the toolbar's
-  soft wrap being OFF; with it on the row never gets long enough to reach the cap (see
-  **Soft wrapping**), and the two mechanisms COMPOSE rather than alternating — the clip is
-  applied to whatever the wrap slice left, which is why there is one windowing path
-  and not two.
-- egui tooltips (`show_tooltip_text` / `on_hover_*`) live on an **interactable** layer: if one lands over the pointer (likely at the right window edge, where a wide tooltip flips across the cursor), it wins the hit-test and the ScrollArea underneath silently drops wheel input until the mouse moves. The file-list path tooltip is therefore a hand-rolled `Area` with `.interactable(false)` (plus an `is_scrolling` guard so it doesn't churn mid-wheel) — don't swap it back to the convenience API
-- A bare `Area` reports a tiny `available_width`, so a default-wrapped label inside one shreds into a one-word-per-line column. Use `Label::new(..).extend()` — the file-list path tooltip and the apply status line both do
-- `Response::context_menu` commits to opening on secondary-click, and `Frame::popup` paints its fill/stroke/shadow even when the content closure draws nothing — so a menu that decides it has no items still shows an empty box. Gate the **attachment** (`row_menu_target` returning `None`), not what the closure draws
-- `Response::context_menu` is not a cheap no-op when the menu is closed: it allocates a style modifier and takes several `Context` locks *before* it checks whether anything is open. Both row lists call it per row per frame, so attachment is additionally gated on `resp.hovered() || any_menu_open` (probed once per frame). A menu can only *open* on a hovered row, and while one IS open every row must keep attaching — egui closes a popup whose owner stops calling in — so the fallback restores the old unconditional behaviour exactly when it matters
-- Rows that are inert (diff padding, directory headers) use `ui.allocate_space`, not `allocate_exact_size`: the latter also registers a widget and builds a `Response`, and the sidebar is not row-virtualized
-- egui's auto-generated widget ids are positional, so a menu opened on a row migrates to a different row as soon as the list under it changes — the diff pane when it scrolls (virtualized `show_rows`), the sidebar when a re-lay produces a different list. Neither may keep the auto id: interact with a stable one built from the row's identity AND `diff_menu_salt` — `ui.id().with(("diff_row", menu_salt, line, sub))`. The line stops the row moving under the popup; the salt stops the whole *diff* changing under it (see **Write actions**). **The LINE, not the visual row**: under soft wrapping the visual row names a different line after every re-wrap, so an open menu keyed on it would silently re-point at whatever landed there when the window was resized. Keyed on the line, the row either survives the re-wrap or stops being drawn, and egui closes a popup whose owner stops calling in. `sub` is in the id only so two rows of one wrapped line are two widgets; unwrapped, `line == i` and `sub == 0`
-- Lane colors: track per-pipe, not per-column, or colors change on shifts
-- Two branches → same parent: both keep lanes, convergence at parent row
-- New merge lanes: skip vertical (diagonal already connects, no source above)
-- `collect_refs` per commit is O(commits × refs) → precompute ref map once
-- Working-tree edits do not touch `.git`; refresh commits/diff on selection changes to keep virtual staged/uncommitted entries current without a recursive worktree watcher
-- Branch highlighting walks first-parent children upward, but all parents downward, so merge commits keep merged history highlighted
-- File-list sidebar is not row-virtualized — every row draws each frame, so per-row file text goes through `SidebarCache`: elided labels (laid out in `Color32::PLACEHOLDER` so normal/hover color applies at paint time) and `+n`/`-n` stat galleys are built once per (diff, width, scale, font) — a font reload resets the cache, and `ensure` re-keys it on the shown diff's layout generation (`ShownDiff::layout_gen`, moved by every rebuild of the rows), the row width and `pixels_per_point`, which is what covers a zoom step and a monitor-DPI change (see **UI zoom**). Both stat galleys always exist, a zero count included (`+0`/`-0`, as in the commit list), so `StatGalleys` holds no `Option` and the row's stats block is a fixed distance from its right edge instead of sliding when one side is empty. `shown_diff::build_file_rows` (pure) turns `(new_path, Option<old_path>)` pairs into header/file rows per `[diff] file_list` (`grouped` = one header per directory, files sorted by label, root-level files last; renames/copies group under their `rename_brace` common directory; a Maven `src/test/` directory shares its `src/main/` mirror's header, labelled `module · package/` — `dir_header`) — and it is the single decision of what order files are read in, the **diff pane** included (see **Bottom panel**); `left_elide` left-truncates labels, measuring the full string once and binary-searching only when it overflows (directory headers still elide per frame — they're the minority of rows). `grouped` directory headers are drawn breadcrumb-style (`draw_dir_header` + `diff::common_dir_prefix_len` — shared with the diffstat block's `dir/{old => new}` factoring, which is libgit2's own rule and was a second copy of it): the ancestor path a header shares with the header drawn just above it — measured over the LABELS, so a merged Maven header dims the package it repeats — is dimmed (`SUBTEXT_DIM`) and the distinguishing tail is `SUBTEXT`, so deep trees don't repeat the same long prefix on every header
-- Any new diff-*data*-affecting setting goes in `DiffSettings` only. `GitkApp` holds one `DiffSettings` field (the diff-shaping state — `context`/`ignore_ws`/`ignore_blank_lines`/`detect_renames`/`detect_copies`/`hide_deleted` are toolbar-owned + persisted, grouped as `ToolbarDiffSettings`; `show_stats`/`textconv` come from `[diff]` config), and `DiffCacheKey` *embeds* a `DiffSettings`. (It also carries a `drivers` fingerprint, which is NOT a setting — it is the repo's own `diff.<name>.textconv` config, and it is in the key for the same reason: an edited driver changes a driven file's whole body without moving the oid. See **Textconv**.) So a field added to `DiffSettings` is automatically (a) part of the cache key — cached diffs invalidate when it changes, no second edit site — and (b) covered by the reload plan's whole-struct comparison (`config_reload::plan`), which triggers the re-diff. The prefetch mapping reads it back as `key.settings`. Settings that only change *spans* (theme, syntax on/off, `diff_bg`, `[diff.languages]`) or *render* (`file_list`) are handled by their own fields of the reload plan (`config_reload::Reload`), not `DiffSettings`. The four render-only settings the TOOLBAR owns — `word_diff`, `line_numbers`, `wrap` and `side` — have no reload branch at all, because they have no config key to reload from; a render-only setting added later has to choose which of those two shapes it is. `file_list` decides the order the pane's patch bodies are laid out in as well as the sidebar's rows, which is a re-lay of built data and not a re-diff — it stays out here because `diff::order_files` is idempotent, so a cached or stored diff is re-laid on install rather than rebuilt (see **Bottom panel**). `wrap` is the third shape and not a config setting at all: it is toolbar-owned like `word_diff` and `line_numbers`, so it has no reload branch to forget, and it needs no re-lay either — the wrap index is measured by the render on the first frame that wants one and `resync_wrap_index`'s own `!wrap` arm drops it, reporting that drop as a move so the reader's line is pinned (see **Soft wrapping**). `side` is that same third shape, and its index composes with `wrap`'s rather than replacing it — the composition living in `diff::RowMap`, which is what the pane addresses rows through (see **Reading one side**).
-  The span half is **one struct too** (`SpanSettings`, held as `GitkApp::span_settings`), compared and assigned whole for the same reason `DiffSettings` is: as four loose fields the reload's test was a four-term `||` chain that a fifth setting could silently miss, and missing it is not a lost frame — every cached diff keeps yesterday's colours, sticky via `diff_cache.contains`, for the session with nothing logged. Which of the four are in `DiffCacheKey` is unchanged and is the next paragraph's subject.
-  **Three of those four span settings are in `DiffCacheKey`, and the fourth shapes no span** — so a stale entry simply misses, and the reload neither clears the cache nor carries an epoch. `theme` and `enabled` are their own key fields; `[diff.languages]` is a `u64` from `highlight::languages_fingerprint`, cached on `GitkApp` because `diff_cache_key` runs ~54 times per dispatch and the map is a `BTreeMap`. `diff_bg` is **not** in the key and must not be: it decides `DiffPalette::added_bg`/`deleted_bg`, which `diff_row_job` reads live from `self.diff_palette` at render time, and the one palette-derived span (`tokenize`'s grammar-hiccup fallback) takes `foreground`, which is theme-derived. Nothing bakes it into a `Span`. `set_span_settings` is the sole later writer of the map and the fingerprint both, so the cached value cannot describe a map that is gone — which would be silent and permanent, every key hitting entries tokenized with the wrong grammar while `diff_cache.contains` kept any dispatch from rebuilding them.
-  **This replaced a cache clear plus a `span_gen` epoch, and the epoch is the part worth understanding.** The clear could not reach warms already queued or running: they were dispatched under the OLD span settings, and with `diff_bg`/`languages` absent from the key `key_is_current` waved their results through, so they landed back in the just-cleared cache carrying the old colours — after which every dispatch skipped them via `contains` and those rows stayed flat for the session. The fix at the time was to stamp a generation on every warm job (on the job, like `hl`, so a reload could not race a worker mid-row) and check it on return, which cost a `u64` threaded through seven layers: `GitkApp` → `PoolHandle::submit` → `CoordMsg::Submit` → `Coordinator` → `Job::Warm` → `warm_row` → `WarmResult` → `WarmFacts::spans_current` → `WarmDisposition::DropStaleSpans` (both since retired with `warm_disposition`, which `arrival` replaced). Putting `languages` in the key retires all of it: such a warm now fails `key_is_current` and is dropped as **stale-KEYED**, by the mechanism that already existed for every other setting. It is also strictly better than the clear, which threw away the whole warm band for a `diff_bg` tweak that invalidated nothing. `DiffCacheKey.drivers` had already solved the identical problem — a config-shaped input that changes a diff without moving the oid — the same way; this is that lesson applied to the last input that had not learned it. **A span setting added later joins the KEY**, unless it can be shown to reach no span.
-- **A missing grammar is invisible unless something reports it.** `Highlighter::new_file_state` resolves a syntax from the path's extension and falls back to syntect's **plain text** — which still sets a span on every line. So `pending_files` comes back empty, `ensure_diff_highlighted` skips the diff on selection, and it renders in one flat colour for the session with every log line calling it highlighted. `highlight::DEFAULT_LANGUAGES` maps the few suffixes syntect has a grammar for but does
-  not claim (`.mjs`/`.cjs` → JavaScript), config entries overriding it; an extension where
-  plain text is the CORRECT rendering (`.pem`) is deliberately absent, since mapping it to
-  plain text would make `has_grammar` answer true for plain text and defeat the very
-  reporting below. `[diff.languages]` (`highlight::LanguageMap`) is the fix for a repo's own suffix — `oml = "xml"`, `tfvars = "hcl"` — consulted BEFORE the built-in lookup so it can also override one, and matched lower-cased and dot-insensitive; the built-in lookup still gets the extension as written, because syntect distinguishes `.C` from `.c`. First-line sniffing is not an alternative even when the content would give it away: a diff holds hunks, and the `<?xml` line of a large file is not in them. `has_grammar` is what makes the state reportable, and `warm_row` logs three outcomes rather than two — `Highlighted` / `PlainText` / `DiffOnly` — reporting a **count** where they are mixed (`Highlighted 1/501, rest PlainText`). Binary files are excluded from that denominator, since the highlighter skips them: counting them would report a commit touching only a `.png` as `PlainText`, a coverage gap that is not one. A count and not `any`: one grammar-backed file among 500 `.oml` ones otherwise logged a flat `Highlighted`, which is the exact "looks like a success" reading this label exists to remove, and an empty diff logged `PlainText` though nothing had been left uncoloured. Measured on a repo of `.oml` ontologies: a whole band logged `Highlighted` at ~3µs/line against ~60µs/line for rows that really tokenized, and that ratio was the only clue.
-  The gap itself is announced at **`info`**, from `new_file_state` — the one place the fallback actually happens — **once per extension per session** (`note_missing_grammar`). `info` is below `env_logger`'s default filter here, so a plain run stays quiet and the line appears under `RUST_LOG=gitkay=info` when someone wonders why a file renders flat. It was `warn` and that was wrong: most repos hold a few suffixes syntect has no grammar for, nothing is broken when they fall back to plain text, and there is no obligation to act — so it read as a defect report for normal operation. Not the same as `resolve_font_path`'s warning, which reports a setting the reader wrote that did not take effect. **A file git calls binary never reports at all**: `FileEntry::is_binary` (set from libgit2's `'B'` patch origin during printing, since `DiffDelta::flags()` is not settled when the delta loop builds the entries) drops the file from `highlight_ranges`, so `.png`/`.jar` cannot be announced as a config gap that no `[diff.languages]` entry could close. **`highlight_ranges` — `file_line_ranges` minus the binary files — is where that exclusion lives, and EVERY highlight-side consumer derives from it**: the tokenizing passes and, critically, `pending_files`. Skipping the file only in the passes that write spans is a live bug, not a tidiness question: that `'B'` marker is a `LineKind::Context` row, so `is_code()` is true for it, and the file has a patch body so it IS in `file_line_ranges` — the pending list would then keep offering a file every writer skips, so every commit touching a binary blob spawns a pass on each install to colour a "Binary files … differ" line as though it were code. (Before the pass reported its own end, the same disagreement was worse: `diff_fully_highlighted` answered false forever, which pinned the band's gate shut and turned the prefetch band off entirely.) `a_binary_file_is_never_reported_as_a_missing_grammar` asserts both the skip and that consequence, and fails on the latter without this. The dedup still matters: a diff holds hundreds of files and the band warms dozens of rows across threads, so a per-file line would bury every other log. Its `HashSet` is shared by `Arc` and passed *through* `reconfigured`, because the prefetch pool holds `Arc` clones of one highlighter whose workers must dedupe against each other, and a theme change would otherwise re-announce everything. A path with **no extension** (`Makefile`) is deliberately silent: `[diff.languages]` is keyed by extension, so there is nothing the reader could add. Split from the logging so the dedup is testable without capturing output; a poisoned lock drops the report rather than panicking on the highlight path.
-- The uncommitted/staged/combined-range rows are "virtual": each has a fixed sentinel oid (`oid_uncommitted`/`oid_staged`/`oid_range`) — which the graph layout needs as a node id — but is classified by `CommitKind::of(oid)`, the single place that maps oid → `Real`/`Uncommitted`/`Staged`/`Range`. `get_diff_data` classifies from the oid it was already given and dispatches on the `CommitKind` (exhaustive — a new kind can't fall through to the commit path), and the "virtual ⇒ content-keyed cache entry" rule lives only in `finalize_diff_key`. Don't re-derive virtual-ness by comparing sentinel oids at call sites; ask `CommitKind::of` (or `is_real_commit`, which delegates to it).
-  The **range** row is virtual for the same reason the other two are: its sentinel is fixed while its endpoints move with `HEAD`, so content keying and every existing eviction path cover it without a second rule. Its endpoints ride on its own `CommitInfo::source` (a `DiffSource::Range`, resolved by `range_ends`), the way `--follow`'s per-commit path rides on `follow_path` — per-row scope data recomputed on every rebuild, never held beside the list it describes.
-  **The endpoints live inside the variant, not beside the kind.** `DiffSource` is `Commit(oid) | Uncommitted | Staged | Range(RangeEnds)`, and it is what `get_diff_data`, `commit_stats` and `ApplyRequest` all receive. They used to receive an oid plus a loose `Option<RangeEnds>`, which made `Range` with no endpoints representable at three layer boundaries — and each invented its own answer for a state none of them could produce: an empty diff, a synthetic `git2::Error`, and an `Unsupported` refusal, none compiler-checked. `CommitInfo` stores a source and derives its `oid` field from it (`DiffSource::oid`, cached because the row render, the graph layout and the per-keystroke search all read it), so the two cannot disagree and nothing downstream has anything left to check. `CommitKind` remains the *payload-free* question — classify from an oid alone, no row lookup — which is what the row tint, `ApplyAction::of` and the cache-key rules want; `DiffSource::kind` bridges the two.
-  **Which** value gets keyed in is a separate question from virtual-ness, and `CommitKind::content_hashed_after_diff` is where it lives. `DiffCacheKey::content` exists to pin what a row shows; a real commit's oid pins it (so `content` stays 0), the range row's ENDPOINTS pin it (two fixed oids naming two immutable trees — `hash_range_ends`, mixed in by `KeyBasis::key` *before* the diff exists), and only the uncommitted/staged rows have nothing but their diff text to pin them, so `finalize_diff_key` hashes theirs afterwards. That split is what lets the range row take the synchronous cache hit: revisiting it would otherwise regenerate a patch for every file the range touched, every time. Virtual-ness is still the eviction question and still answers "yes" for all three — `StatsLedger::pane_installed` and `stash_current_diff`'s `retain_keys` read `content` moving, which under endpoint keying happens exactly when the endpoints do. (Adoption of an in-flight worker and caching a superseded result stay gated on `is_real_commit`; the range row could join both now, but they are optimisations for the common navigation case, not correctness.) It carries **no parents**: it contains the head commit rather than descending from it, so a lane down to it would draw the opposite. It cannot co-occur with the uncommitted/staged rows, because `show_local` needs `scope.all || scope.revs.is_empty()` and a range scope has revs — which is what makes its index-0 position unambiguous
+- **glibc's mmap threshold is pinned at 4 MiB** (`mem::pin_mmap_threshold`, the first
+  line of `main`). Left alone, glibc raises it to the size of every mapped block freed,
+  up to 32 MiB; libgit2's blob and patch buffers trip that on the first large diff and are
+  then carved from per-thread arenas and never returned (1.10–1.48 GB resident once idle
+  after a 76.5M-line commit; pinned, 0.27 GB, with build, decode and frame times
+  unchanged).
+  - **mimalloc does not fix it**: libgit2 allocates through glibc's `malloc` whatever
+    Rust's allocator is (and it built 58% slower). Nor does a periodic `malloc_trim`
+    (about half returned).
+  - **A headless `GitkApp` test does not go through `main`**, so a memory measurement
+    taken there describes the unpinned app unless it calls `pin_mmap_threshold` itself.
+
+### egui
+
+- **An egui upgrade's real cost is in defaults that moved**, not the renames the compiler
+  points at. Known ones:
+  - **Every `ScrollArea` passes `SCROLL_SOURCE` (`ScrollSource::ALL`), none the
+    default**: 0.36 made `drag` `DragScroll::OnTouch`, false on a desktop, so every list
+    silently stopped drag-scrolling — decided from live input, so nothing catches it.
+  - **0.37 salts a `Panel`'s id with its parent's `scope_id()`**, so the hand-built
+    resize-handle id `persist_on_resize_drag` reads named nothing and the panel sizes
+    never saved. `panel_resize_id` restates egui's private derivation, proved by
+    `the_panel_resize_id_is_the_handle_egui_registers` (old derivation as control).
+  - **0.37's kinetic drag scrolling is OFF** (`KineticScrollStyle`, in `gitkay_style`):
+    every jump writes `vertical_scroll_offset`, which keeps the coast's velocity, so a
+    jump mid-coast slid off its target. The sidebar's remembered offset is read through
+    `clamped_offset()` all the same.
+  - 0.37 nests saved window geometry under `normal_geometry` and ignores the 0.36 entry,
+    so the first launch after that upgrade opened at the 1200×800 fallback.
+- **eframe's restore-time size clamp is OFF under Wayland**
+  (`with_clamp_size_to_monitor_size`, keyed on `wayland_session`, winit's own backend
+  rule; X11 keeps it). It divides the largest monitor by `scale_factor()`, which on
+  Wayland is the integer `wl_output` scale — a 1.5 output advertises 2 — so every larger
+  window came back shrunk. The flag also dropped eframe's 64pt floor, restated by
+  `floor_window_size` as the `window_builder` hook; the first-run 1200×800 is not capped
+  (nothing before the window sees a monitor).
+- **`show_rows` is used for both lists, with no manual spacers** (the early-egui
+  bottom-gap bug is fixed as of 0.34). **Its row pitch is `row_height` PLUS the item
+  spacing**, so both lists zero `item_spacing.y`: the commit list did not, and every
+  scroll to a row landed 3/23 of its distance short —
+  `a_search_jump_centres_its_row_on_screen`.
+- `layout_no_wrap` + `with_clip_rect` for text truncation (egui's `layout()` wraps).
+- **A clip rect does NOT reduce what is tessellated**: `layout_no_wrap` makes a line one
+  galley row and epaint culls by row, so a frame's vertex buffer grows with the longest
+  LINE. One 8.3M-character line asked wgpu for 666MB against its 256MB limit and
+  panicked inside `paint_and_update_textures`. `MAX_ROW_RENDER_CHARS` (10,000) caps what
+  `diff_row_job` lays out, and `window_spans`/`window_ranges` cut the spans and emphasis
+  with it — a straddling span TRUNCATED, not dropped, since `append_body` draws only
+  spanned text. **Render-only** (word diff, the anchor, the store and the write layer see
+  the whole line), never silent (`append_clip_marker`), and `content_chars` is capped to
+  match. It composes with soft wrapping — the clip applies to whatever a slice left — so
+  there is one windowing path.
+- **Tooltips (`show_tooltip_text`/`on_hover_*`) live on an interactable layer**: one
+  landing under the pointer wins the hit-test and the `ScrollArea` beneath drops the
+  wheel until the mouse moves. The file-list path tooltip is a hand-rolled `Area` with
+  `.interactable(false)` (and an `is_scrolling` guard); the context-width group carries
+  no tooltip at all.
+- **A bare `Area` reports a tiny `available_width`**, shredding a wrapped label into one
+  word per line. Use `Label::new(..).extend()`, or state the width.
+- **`Response::context_menu` commits on secondary-click, and `Frame::popup` paints even
+  when the closure draws nothing** — gate the ATTACHMENT (`row_menu_target` returning
+  `None`), not the contents. It is also **not cheap when closed** (a style modifier and
+  several `Context` locks before it checks), so both row lists attach only on
+  `resp.hovered() || any_menu_open` (probed once a frame): a menu opens only on a hovered
+  row, and while one is open every row must keep attaching or egui closes it.
+- Inert rows (diff padding, directory headers) use `ui.allocate_space`, not
+  `allocate_exact_size`, which registers a widget.
+- **egui's auto ids are positional**, so an open menu migrates when the list under it
+  changes. Rows interact with `ui.id().with(("diff_row", menu_salt, line, sub))`: the
+  LINE (not the visual row, which re-points after a re-wrap) stops the row moving, and
+  `diff_menu_salt` stops the diff changing (see **Write actions**). `sub` only separates
+  two rows of one wrapped line.
+
+### The commit list and graph
+
+- Lane colours are tracked per pipe, not per column, or they change on shifts.
+- Two branches → same parent: both keep lanes, converging at the parent's row.
+- New merge lanes skip the vertical (the diagonal connects; nothing is above).
+- `collect_refs` per commit is O(commits × refs): precompute the ref map once.
+- Branch highlighting walks first-parent children upward but all parents downward, so a
+  merge keeps its merged history highlighted.
+- Working-tree edits do not touch `.git`: refresh on selection changes to keep the
+  virtual rows current without a recursive worktree watcher.
+
+### The file-list sidebar
+
+- **Not row-virtualized**, so per-row text goes through `SidebarCache`: elided labels
+  (laid out in `Color32::PLACEHOLDER`, coloured at paint time) and `+n`/`-n` stat galleys
+  built once per (diff, width, scale, font). A font reload resets it; `ensure` re-keys on
+  `ShownDiff::layout_gen`, the row width and `pixels_per_point` (see **UI zoom**). Both
+  stat galleys always exist, zero included, so the stats block sits a fixed distance from
+  the edge.
+- `shown_diff::build_file_rows` (pure) is the one decision of reading order, the pane
+  included (see **Bottom panel**): `grouped` is one header per directory, files sorted by
+  label, root-level files last, renames under their `rename_brace` common directory, a
+  Maven `src/test/` under its `src/main/` mirror (`dir_header`). `left_elide` measures
+  once and binary-searches only on overflow.
+- `grouped` headers are breadcrumbs (`draw_dir_header` + `diff::common_dir_prefix_len`,
+  shared with the diffstat's `dir/{old => new}`): the prefix shared with the header above
+  — over the LABELS — is `SUBTEXT_DIM`, the tail `SUBTEXT`.
+
+### Settings, keys and the caches
+
+- **A diff-DATA-affecting setting goes in `DiffSettings` only.** `GitkApp` holds one;
+  `DiffCacheKey` embeds it; so a new field is automatically part of the key and of the
+  reload plan's whole-struct comparison (`config_reload::plan`), and the pool reads it
+  back as `key.settings`. Six of its fields are toolbar-owned (see **Diff toolbar**);
+  `show_stats`/`textconv` come from `[diff]`. The key's `drivers` fingerprint is NOT a
+  setting but sits there for the same reason (see **Textconv**).
+- **Every other setting has one of three shapes, and a new one must choose**:
+  - *Span* settings (`theme`, syntax on/off, `diff_bg`, `[diff.languages]`) are one
+    struct, `SpanSettings` (`GitkApp::span_settings`), compared and assigned whole — a
+    missed field would keep yesterday's colours for the session.
+  - *Config render* settings (`file_list`) have their own field of `config_reload::Reload`;
+    `file_list` is a re-lay, not a re-diff, because `order_files` is idempotent.
+  - *Toolbar render* settings (`word_diff`, `line_numbers`, `wrap`, `side`) have no reload
+    branch, having no config key; `wrap` and `side` resync their own indices (see **Soft
+    wrapping**, **Reading one side**).
+- **Three of the four span settings are in `DiffCacheKey`, and the fourth shapes no
+  span** — so a stale entry misses, and a reload neither clears the cache nor carries an
+  epoch. `theme` and `enabled` are fields; `[diff.languages]` is a `u64` from
+  `highlight::languages_fingerprint`, cached on `GitkApp` (`diff_cache_key` runs ~54 times
+  a dispatch) and written only by `set_span_settings`, beside the map, so it cannot
+  describe a map that is gone. `diff_bg` must NOT be keyed: `diff_row_job` reads
+  `DiffPalette::added_bg`/`deleted_bg` live, and the one palette-derived span takes the
+  theme's `foreground`.
+  - This replaced a cache clear plus a `span_gen` epoch threaded through seven layers:
+    the clear could not reach warms already queued under the old settings, which landed
+    back and stood for the session. Keyed, such a warm fails `key_is_current` like any
+    other. **A span setting added later joins the KEY**, unless it provably reaches no
+    span.
+
+### Highlighting
+
+- **A missing grammar is invisible unless something reports it.**
+  `Highlighter::new_file_state` falls back to syntect's plain text, which still spans
+  every line, so the diff counts as highlighted and renders flat for the session.
+  - `highlight::DEFAULT_LANGUAGES` maps suffixes syntect has a grammar for but does not
+    claim (`.mjs`/`.cjs`); an extension where plain text is CORRECT (`.pem`) is absent,
+    or `has_grammar` would answer true for plain text. `[diff.languages]`
+    (`highlight::LanguageMap`, `oml = "xml"`) is consulted first, lower-cased and
+    dot-insensitive; the built-in lookup gets the extension as written (`.C` ≠ `.c`).
+    First-line sniffing cannot work: a diff holds hunks.
+  - `warm_row` logs `Highlighted` / `PlainText` / `DiffOnly` with a **count** where mixed
+    (`Highlighted 1/501, rest PlainText`), binary files excluded from the denominator.
+  - The gap is announced at **`info`** (below the default filter: normal operation, not a
+    defect), from `new_file_state`, **once per extension per session**
+    (`note_missing_grammar`). The dedup set is shared by `Arc` and passed through
+    `reconfigured`, so pool workers dedupe against each other and a theme change
+    re-announces nothing. A path with no extension is silent (nothing to configure). A
+    poisoned lock drops the report.
+  - **A file git calls binary never reports**: `FileEntry::is_binary` (from libgit2's
+    `'B'` origin at print time — `DiffDelta::flags()` is not settled earlier) drops it
+    from `highlight_ranges`. **Every highlight-side consumer derives from
+    `highlight_ranges`**, `pending_files` included: the `'B'` row is a `Context` row, so a
+    pending list built off `file_line_ranges` keeps offering a file every pass skips, and
+    each install spawns a pass for it —
+    `a_binary_file_is_never_reported_as_a_missing_grammar` fails on that.
+
+### Virtual rows
+
+- **The uncommitted, staged and combined-range rows are virtual**: each has a fixed
+  sentinel oid (`oid_uncommitted`/`oid_staged`/`oid_range`) the graph needs as a node id,
+  and is classified by `CommitKind::of(oid)`, the one oid → kind map. `get_diff_data`
+  dispatches on the kind exhaustively, and "virtual ⇒ content-keyed" lives only in
+  `finalize_diff_key`. Ask `CommitKind::of` or `is_real_commit`; never compare sentinels
+  at a call site.
+- **The endpoints live inside the variant**: `DiffSource` is
+  `Commit(oid) | Uncommitted | Staged | Range(RangeEnds)`, what `get_diff_data`,
+  `commit_stats` and `ApplyRequest` receive, so a range with no endpoints is
+  unrepresentable (an oid plus a loose `Option` gave three layers three invented
+  answers). `CommitInfo` stores a source and derives its cached `oid` from it;
+  `CommitKind` stays the payload-free question, bridged by `DiffSource::kind`. The range
+  row's endpoints are resolved by `range_ends` and recomputed every rebuild, like
+  `follow_path`.
+- **What pins a row's content is `CommitKind::content_hashed_after_diff`'s question**: a
+  real commit's oid pins it (`content` 0); the range row's ENDPOINTS do
+  (`hash_range_ends`, mixed in by `KeyBasis::key` before the diff exists, which is what
+  lets it take the synchronous cache hit); only uncommitted/staged are hashed after the
+  diff. All three are still virtual for eviction — `StatsLedger::pane_installed` and
+  `stash_current_diff`'s `retain_keys` read `content` moving. Adoption and caching a
+  superseded result stay gated on `is_real_commit` (optimisations, not correctness).
+- **The range row carries no parents** (it contains the head rather than descending
+  from it) and cannot co-occur with the other two (`show_local` needs
+  `scope.all || scope.revs.is_empty()`), which makes its index-0 position unambiguous.
