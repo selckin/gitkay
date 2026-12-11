@@ -32,6 +32,11 @@ A **warm** of the selected row that the **diff pane** waits on instead of starti
 **foreground load** of its own.
 _Avoid_: reused warm, shared build
 
+**Reveal**:
+Loading the commit list down to a commit whose hash the reader typed into the search
+box, when it lies past the rows loaded so far, so the search can select it.
+_Avoid_: deep search, hash seek (that is one of its two routes)
+
 **Reading position**:
 Where in the **diff pane** the reader is: a line of the diff, and how far its file list
 is scrolled.
