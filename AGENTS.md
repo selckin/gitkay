@@ -1172,7 +1172,7 @@ The invariants:
   first.
 - **Speculative work stands down until the first diff is on screen**
   (`awaiting_first_diff`) — and that predicate must ask `StartupDiff` too, not just
-  `diff_load_started_at`: the first frame paints the list before dispatching any diff.
+  the pane loader's wait: the first frame paints the list before dispatching any diff.
 - **The work pool is an actor.** One `Coordinator` thread owns every scheduling
   decision and its fields are private; `PoolHandle` is the only way in. No mutexes, no
   lock ordering. Do not spawn a pool per dispatch — concurrency was unbounded that way.
@@ -1212,10 +1212,7 @@ The invariants:
   and attribute one file's rows to another; and the rebuild re-runs `detect_similar`,
   which is ~300ns on a commit of modifications and **6.29s** on one made of add/delete
   pairs of large blobs, so the pass that just ran hands its measured cost forward
-  (`DETECT_SIMILAR_COST`) and a build that paid it does not split. The size gate is
-  **bounded** (`PARALLEL_PATCH_PROBE_DELTAS`): an odb header read per side of every
-  delta measured 26ms on a 1000-file commit whose whole build was 66ms, which is a tax
-  on the shape with nothing to gain, and stopping after 64 deltas takes it to 1.4ms.
+  (`DETECT_SIMILAR_COST`) and a build that paid it does not split.
   A worker that cannot reproduce the delta list abandons the attempt and the sequential
   pass runs — the only answer that cannot render the wrong file's rows.
   **The split doubles peak memory, and `workers_within_memory` is what scales that
@@ -2465,8 +2462,8 @@ The invariants:
 - **An edited driver takes effect without a restart.** `Textconv::invalidate` re-resolves;
   the fingerprint (config keys **and** `.gitattributes`) is part of `DiffCacheKey` and the
   store key, and the commit-list stats map is dropped with them. There is exactly ONE
-  copy of that fingerprint (`GitkApp::store_drivers`, an `Arc<AtomicU64>` handed to
-  `DiffStore::open`) — a mirror is the bug this replaced.
+  copy of that fingerprint (`GitkApp::diff_drivers`, an `Arc<AtomicU64>` handed to
+  `DiffStore::open` and the stats ledger) — a mirror is the bug this replaced.
 - **A hidden driven deletion (`hide_deleted`) still runs its driver.** Its counts are
   the converted patch's, which the diffstat and the sidebar promise, so the conversion is
   bracketed by `DiffRows::mark`/`rewind` instead of skipped — in the print pass and the
