@@ -119,7 +119,7 @@ pub(super) enum Substitution {
 /// not installed — but only one of them may be written to disk. A delta libgit2 simply
 /// does not describe is a permanent, reproducible fact about that diff; a pass that
 /// FAILED is transient, and persisting its raw fallback is the "served for weeks after
-/// the driver is installed" outcome `BuildOutcome::FellBack` exists to prevent.
+/// the driver is installed" outcome `BuildOutcome::Incomplete` exists to prevent.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum DeltaModes {
     /// `(old, new)`, as libgit2 printed them. `0` is a side that does not exist.
@@ -160,7 +160,7 @@ pub(super) fn side_absent(delta: &git2::DiffDelta<'_>, new: bool) -> bool {
 /// `diff_delta__from_two` skips the old-file block for a conflict entry — so a
 /// `Conflicted` delta has a zero old oid while its status is neither `Added` nor
 /// `Untracked`, and this used to hand the converter `Side::Blob { oid: 0000…0 }`.
-/// `find_blob` then failed, the whole diff was marked `FellBack`, and it was
+/// `find_blob` then failed, the whole diff was marked `Incomplete`, and it was
 /// refused by both caches and rebuilt from scratch on every selection and every
 /// watcher reload until the conflict was resolved.
 ///
@@ -1414,7 +1414,7 @@ pub(super) mod tests {
     /// converts only the side whose own path names one and leaves the other's bytes
     /// alone. One driver per delta, taken from the new path, ran the archive driver
     /// over the OLD side too — which exits non-zero, marking the whole diff
-    /// `FellBack`, so it was refused by both caches and its failing driver
+    /// `Incomplete`, so it was refused by both caches and its failing driver
     /// re-forked on every later click, scroll-back and prefetch of that row.
     #[test]
     fn a_rename_into_a_driven_path_converts_only_the_side_that_names_the_driver() {
@@ -1456,7 +1456,7 @@ pub(super) mod tests {
     /// passes `GIT_ITERATOR_INCLUDE_CONFLICTS` and `diff_delta__from_two` skips the
     /// old-file block for it — while its status is neither `Added` nor `Untracked`. So
     /// the converter was handed `Side::Blob { oid: 0000…0 }`, `find_blob` failed, and
-    /// the whole diff was marked `FellBack`: refused by both caches and rebuilt
+    /// the whole diff was marked `Incomplete`: refused by both caches and rebuilt
     /// from scratch on every selection and every watcher reload until the conflict was
     /// resolved.
     #[test]
@@ -1592,7 +1592,7 @@ pub(super) mod tests {
         assert!(!data.files[0].is_converted);
         assert_eq!(
             data.outcome(),
-            BuildOutcome::FellBack,
+            BuildOutcome::Incomplete,
             "the failure must be recorded, or it gets persisted and served for weeks"
         );
     }

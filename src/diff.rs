@@ -745,7 +745,7 @@ pub struct DiffData {
     /// written.
     ///
     /// Private: read through `outcome`, the one question asked of a built diff.
-    fell_back: bool,
+    incomplete: bool,
 }
 
 /// What a finished build is worth: the one question every consumer of a built diff
@@ -762,14 +762,14 @@ pub enum BuildOutcome {
     /// always has at least its header. Transient errors (EMFILE, a pack replaced under
     /// `git gc`) are exactly what this covers, so it is kept out of every cache and every
     /// stats route: served from either, a blank pane or "0 files" would outlive the
-    /// error. Wins over `FellBack` when both hold.
+    /// error. Wins over `Incomplete` when both hold.
     Failed,
     /// Rows, but not all of them faithful: a textconv driver could not be run or
     /// looked up, so driven files show their raw bodies, or an unreadable blob cut the
     /// patch pass short. Every route is transient, so it is shown and counted as the
     /// sidebar shows it but never kept: a driver missing today would otherwise be served
     /// for weeks after it is installed.
-    FellBack,
+    Incomplete,
 }
 
 impl BuildOutcome {
@@ -779,7 +779,7 @@ impl BuildOutcome {
         match self {
             Self::Faithful => None,
             Self::Failed => Some("the build failed"),
-            Self::FellBack => Some(
+            Self::Incomplete => Some(
                 "part of it could not be produced faithfully (a textconv driver failed, or a blob could not be read)",
             ),
         }
@@ -827,7 +827,7 @@ impl DiffData {
     /// diff — the UI fills one window at a time (`emphasize_rows`), so no builder or
     /// worker ever pays the LCS for lines nobody looks at.
     ///
-    /// `fell_back` is stated `false` — true by construction for the decoder (a
+    /// `incomplete` is stated `false` — true by construction for the decoder (a
     /// failed diff is never written), and overwritten straight afterwards by
     /// `build_diff_data`, which is holding the flag its own pass just returned. NOT for
     /// the display round-trip, which carries the whole `DiffData` (`ShownDiff`) and so
@@ -843,7 +843,7 @@ impl DiffData {
             lines: Arc::new(lines),
             files: Arc::new(files),
             max_chars,
-            fell_back: false,
+            incomplete: false,
         }
     }
 
@@ -858,8 +858,8 @@ impl DiffData {
     pub fn outcome(&self) -> BuildOutcome {
         if self.lines.is_empty() {
             BuildOutcome::Failed
-        } else if self.fell_back {
-            BuildOutcome::FellBack
+        } else if self.incomplete {
+            BuildOutcome::Incomplete
         } else {
             BuildOutcome::Faithful
         }
@@ -867,8 +867,8 @@ impl DiffData {
 
     /// This diff, as a build whose driver failed would have left it.
     #[cfg(test)]
-    pub const fn fell_back(mut self) -> Self {
-        self.fell_back = true;
+    pub const fn incomplete(mut self) -> Self {
+        self.incomplete = true;
         self
     }
 }
@@ -1727,7 +1727,7 @@ pub fn build_diff_data<'r>(
         return DiffData::empty();
     };
     DiffData {
-        fell_back: failed,
+        incomplete: failed,
         ..DiffData::with_max_chars(lines, files, max_chars)
     }
 }
@@ -1984,10 +1984,10 @@ pub fn source_diff<'r>(
 /// here.
 pub fn built_stats(data: &DiffData) -> Option<CommitStats> {
     match data.outcome() {
-        // `FellBack` is counted, deliberately: the sidebar beside the cell shows this
+        // `Incomplete` is counted, deliberately: the sidebar beside the cell shows this
         // same fallback, and a driven row's stats job sent a file count and stopped on
         // the promise that the row's own diff supplies the line counts.
-        BuildOutcome::Faithful | BuildOutcome::FellBack => Some(stats_from_data(data)),
+        BuildOutcome::Faithful | BuildOutcome::Incomplete => Some(stats_from_data(data)),
         BuildOutcome::Failed => None,
     }
 }
@@ -2860,7 +2860,7 @@ pub mod tests {
     }
 
     /// The three outcomes, and the precedence: a build with no rows failed, whatever
-    /// else it recorded. A fallen-back diff still gives its counts — the sidebar shows
+    /// else it recorded. An incomplete diff still gives its counts — the sidebar shows
     /// the same fallback — and each refusal has a reason to log.
     #[test]
     fn a_built_diff_answers_one_question() {
@@ -2871,17 +2871,17 @@ pub mod tests {
             )
         };
         assert_eq!(rows().outcome(), BuildOutcome::Faithful);
-        assert_eq!(rows().fell_back().outcome(), BuildOutcome::FellBack);
+        assert_eq!(rows().incomplete().outcome(), BuildOutcome::Incomplete);
         assert_eq!(DiffData::empty().outcome(), BuildOutcome::Failed);
         assert_eq!(
-            DiffData::empty().fell_back().outcome(),
+            DiffData::empty().incomplete().outcome(),
             BuildOutcome::Failed,
             "no rows is a failed build"
         );
-        assert_eq!(built_stats(&rows().fell_back()).map(|s| s.files), Some(1));
+        assert_eq!(built_stats(&rows().incomplete()).map(|s| s.files), Some(1));
         assert_eq!(BuildOutcome::Faithful.reason(), None);
         assert!(BuildOutcome::Failed.reason().is_some());
-        assert!(BuildOutcome::FellBack.reason().is_some());
+        assert!(BuildOutcome::Incomplete.reason().is_some());
     }
 
     /// Baseline `DiffSettings` for every fixture in this module: git's default

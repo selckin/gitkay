@@ -657,7 +657,7 @@ mod tests {
                 lines.push(DiffLine::new(*row, kind));
             }
         }
-        DiffData::with_max_chars(DiffLines::from(lines), files, 40).fell_back()
+        DiffData::with_max_chars(DiffLines::from(lines), files, 40).incomplete()
     }
 
     fn paths(shown: &ShownDiff) -> Vec<&str> {
@@ -723,7 +723,7 @@ mod tests {
         assert!(back.spans.is_set(1), "a revisit keeps its colour");
         assert_eq!(
             back.outcome(),
-            crate::diff::BuildOutcome::FellBack,
+            crate::diff::BuildOutcome::Incomplete,
             "the fallback stays out of the cache"
         );
         assert_eq!(back.max_chars, 40);

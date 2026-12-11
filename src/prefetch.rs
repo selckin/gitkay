@@ -1983,11 +1983,11 @@ fn warm_row(
     //
     // A FAILED build is not remembered: nothing about it says the next try fails too,
     // and `arrival` drops its result on the UI side (`Drop(BuildFailed)`).
-    let fell_back = match data.outcome() {
-        BuildOutcome::FellBack => true,
+    let incomplete = match data.outcome() {
+        BuildOutcome::Incomplete => true,
         BuildOutcome::Faithful | BuildOutcome::Failed => false,
     };
-    if fell_back {
+    if incomplete {
         log::debug!(
             "prefetch: drop {oid} ({lines} lines) — a textconv driver failed, so this \
              diff fell back to raw content; built in {built:?}"
@@ -2210,7 +2210,7 @@ pub mod tests {
     }
 
     /// A commit whose one delta is driven by a textconv command that fails, so its
-    /// diff falls back to raw content (`BuildOutcome::FellBack`).
+    /// diff falls back to raw content (`BuildOutcome::Incomplete`).
     fn failing_driver_fixture() -> WarmFixture {
         use crate::test_repo::{commit_bytes, write_driver};
         let (dir, repo) = temp_repo();
@@ -2444,7 +2444,7 @@ pub mod tests {
             .expect("sent by the worker, before warm_row returned");
         assert_eq!(
             got.data.outcome(),
-            BuildOutcome::FellBack,
+            BuildOutcome::Incomplete,
             "control: the driver really failed"
         );
         assert!(!got.cacheable, "the cache must never hold it");
@@ -2475,7 +2475,7 @@ pub mod tests {
     #[test]
     fn a_failed_build_is_not_remembered_as_unconverted() {
         // The commit's TREE is what goes: a blob that cannot be read only cuts the
-        // patch pass short, which is a diff that fell back, not one that failed.
+        // patch pass short, which is an incomplete diff, not one that failed.
         let fx = WarmFixture {
             probed: Some(cost(1)),
             ..rust_fixture()

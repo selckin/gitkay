@@ -245,7 +245,7 @@ impl DeltaEmit {
 /// diff and a working-tree/index diff.
 ///
 /// Returns whether part of the diff could not be produced faithfully — a driver that
-/// failed, a lookup that failed, or a pass cut short; see `BuildOutcome::FellBack`.
+/// failed, a lookup that failed, or a pass cut short; see `BuildOutcome::Incomplete`.
 pub(super) fn append_diff_body(
     lines: &mut DiffRows,
     files: &mut Vec<FileEntry>,

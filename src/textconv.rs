@@ -585,7 +585,7 @@ impl Textconv {
     ///
     /// Three answers, not two: over the ceiling is a permanent, reproducible property
     /// of the delta, while an unreadable side is transient. Collapsing them made the
-    /// former mark the whole diff `FellBack`, so both caches refused it and every
+    /// former mark the whole diff `Incomplete`, so both caches refused it and every
     /// visit re-paid the build — forever, since the blob never shrinks.
     pub fn side_bytes(repo: &Repository, side: Side<'_>) -> RawSide {
         match side {
@@ -628,7 +628,7 @@ impl Textconv {
     /// half and was missing. An empty map drives no delta, so the diff comes out
     /// all-raw with nothing marking it — `worth_persisting` accepts it and it is
     /// written to `~/.cache/gitkay/diffs` under a key that does not move, i.e. exactly
-    /// the "served for weeks after the driver works" outcome `BuildOutcome::FellBack`
+    /// the "served for weeks after the driver works" outcome `BuildOutcome::Incomplete`
     /// exists to prevent, reached by the one route that sets nothing.
     fn drivers(&self, repo: &Repository) -> (Arc<Drivers>, bool) {
         // A poisoned lock re-resolves rather than killing the diff, exactly as a
@@ -760,7 +760,7 @@ impl Textconv {
 
     /// The config read that resolves the map failed. See `Warning::Resolution`: no
     /// driver ran, so `warn_driver`'s line — which names one — cannot report it, and the
-    /// degradation is repo-wide (every diff marked `FellBack`, the band rebuilt
+    /// degradation is repo-wide (every diff marked `Incomplete`, the band rebuilt
     /// on each dispatch, the `+`/`-` column blank, nothing written to
     /// `~/.cache/gitkay/diffs`) on a repo that may configure no driver at all.
     fn warn_resolve_failed(&self) {
@@ -864,7 +864,7 @@ impl Textconv {
 ///
 /// Three answers, not two, and every caller needs the split: over the ceiling is a
 /// permanent, reproducible property of the object, while unreadable is transient.
-/// Collapsing them made the former mark a whole diff `FellBack`, so both caches
+/// Collapsing them made the former mark a whole diff `Incomplete`, so both caches
 /// refused it and every visit re-paid the build — forever, since the blob never shrinks.
 /// The callers map these onto their own three-state answers, which is why this returns
 /// its own enum rather than a `Result`.

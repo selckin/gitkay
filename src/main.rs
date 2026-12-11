@@ -3229,7 +3229,7 @@ impl GitkApp {
         // fallback.
         match data.outcome() {
             BuildOutcome::Faithful => {}
-            refused @ (BuildOutcome::Failed | BuildOutcome::FellBack) => {
+            refused @ (BuildOutcome::Failed | BuildOutcome::Incomplete) => {
                 log_not_cached(key.oid, refused);
                 reaper::dispose(data);
                 return;
@@ -3265,7 +3265,7 @@ impl GitkApp {
     /// speak for its row is `StatsLedger::diff_built`'s rule; this only reads off the
     /// key what the diff was built under.
     ///
-    /// Deliberately does NOT refuse a `FellBack` diff, and both callers rely on
+    /// Deliberately does NOT refuse a `Incomplete` diff, and both callers rely on
     /// running it before their own refusal: `run_stats_job` sends a driven row's file
     /// count and stops on the promise that the row's own diff supplies the line counts,
     /// and a driven row is exactly the one whose driver can fail. Sound because the pane
@@ -5878,7 +5878,7 @@ impl GitkApp {
             // content on screen is not a valid answer for it — which is what
             // `apply_driver_change` gets for free from the fingerprint moving.
             let stale = match self.shown.outcome() {
-                BuildOutcome::FellBack => true,
+                BuildOutcome::Incomplete => true,
                 // A failed build is never shown (`arrival` clears the pane instead).
                 BuildOutcome::Faithful | BuildOutcome::Failed => false,
             };
@@ -9063,7 +9063,7 @@ mod tests {
     }
 
     /// `oid`'s diff as a build under the app's current settings produces it.
-    /// The LRU keeps only a faithful build. A failed one is no answer, and a fallen-back
+    /// The LRU keeps only a faithful build. A failed one is no answer, and an incomplete
     /// one would serve the raw body on every revisit for the session after a transient
     /// driver failure; both are dropped, so the next visit builds again.
     #[test]
@@ -9075,7 +9075,7 @@ mod tests {
         let key = app.key_basis().key(tip);
         for (what, data) in [
             ("failed", DiffData::empty()),
-            ("fell back", built_diff(&repo, app, tip).fell_back()),
+            ("incomplete", built_diff(&repo, app, tip).incomplete()),
         ] {
             app.cache_diff(key.clone(), data);
             assert!(!app.diff_cache.contains(&key), "{what}");
@@ -9114,10 +9114,10 @@ mod tests {
         assert!(!h.app.diff_cache.contains(&key), "nor cached");
     }
 
-    /// A `.git` reload rebuilds a diff on screen that fell back: the driver may work now,
+    /// A `.git` reload rebuilds an incomplete diff on screen: the driver may work now,
     /// and the identical key on screen would otherwise refuse every rebuild of the row.
     #[test]
-    fn a_git_reload_rebuilds_a_shown_diff_that_fell_back() {
+    fn a_git_reload_rebuilds_a_shown_diff_that_is_incomplete() {
         let (dir, repo) = temp_repo();
         commit_file(&repo, "a.txt", "1\n", "base");
         let tip = commit_file(&repo, "a.txt", "1\n2\n", "grow");
@@ -9127,8 +9127,8 @@ mod tests {
         let row = app.commit_list.index_of(tip).expect("the tip is listed");
         app.set_selected(row);
         let key = app.key_basis().key(tip);
-        app.install(&key, built_diff(&repo, app, tip).fell_back());
-        assert_eq!(app.shown.outcome(), BuildOutcome::FellBack, "control");
+        app.install(&key, built_diff(&repo, app, tip).incomplete());
+        assert_eq!(app.shown.outcome(), BuildOutcome::Incomplete, "control");
         app.reload_armed_at = std::time::Instant::now().checked_sub(RELOAD_DEBOUNCE * 2);
         app.handle_git_reload(&egui::Context::default());
         assert!(app.pane.shown() == Some(&key));

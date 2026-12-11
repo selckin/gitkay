@@ -166,12 +166,12 @@ fn build_or_load(
 /// Asked only on the write path, which a slow build has already gated, so the
 /// extra `find_commit`/`parent` costs nothing measurable.
 fn worth_persisting(repo: &Repository, scope: &RowScope, data: &DiffData) -> bool {
-    // A failed build is not an answer, and a fallen-back one is the transient failure
+    // A failed build is not an answer, and an incomplete one is the transient failure
     // that most looks like one: the delta simply shows its raw body. Writing that to
     // disk would serve "Binary files … differ" for weeks after the driver is installed.
     match data.outcome() {
         BuildOutcome::Faithful => {}
-        refused @ (BuildOutcome::Failed | BuildOutcome::FellBack) => {
+        refused @ (BuildOutcome::Failed | BuildOutcome::Incomplete) => {
             log::debug!(
                 "diff store: not storing {} — {}",
                 scope.source.oid(),
@@ -287,7 +287,7 @@ mod tests {
         );
         assert!(
             !worth_persisting(&repo, &scope, &data),
-            "a fallen-back diff is not a faithful answer"
+            "an incomplete diff is not a faithful answer"
         );
 
         let store_dir = tempfile::tempdir().unwrap();
