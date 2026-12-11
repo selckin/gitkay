@@ -75,19 +75,58 @@ impl DiffProvider {
 
     /// Build a row's diff under `settings`, or load it from the store — see the free
     /// `build_or_load`, which this hands the store and the drivers `settings` asks for.
-    /// `progress` is the foreground load's sink, the only build anyone waits on (and
-    /// the only one that may split its patch pass — `BuildEnv::tracked`).
+    /// `purpose` says who the build is for, which decides its sink, its split and its
+    /// store cap.
     pub fn build_or_load(
         &self,
         repo: &Repository,
         scope: &RowScope,
         settings: DiffSettings,
-        progress: Option<&DiffProgress>,
-        store_cap: Option<usize>,
+        purpose: BuildFor<'_>,
     ) -> DiffData {
-        let tc = self.textconv(settings);
-        let env = progress.map_or_else(|| BuildEnv::of(tc), |p| BuildEnv::tracked(tc, p));
-        build_or_load(self.store(), repo, scope, settings, env, store_cap)
+        let env = purpose.env(self.textconv(settings));
+        build_or_load(
+            self.store(),
+            repo,
+            scope,
+            settings,
+            env,
+            purpose.store_cap(),
+        )
+    }
+}
+
+/// Who a build is for, which decides its sink, its split and its store cap.
+#[derive(Clone, Copy)]
+pub enum BuildFor<'a> {
+    /// The foreground load a reader waits on: progress, may split, stored uncapped.
+    /// It is the only build with a placeholder to fill in, and the one path a driver
+    /// is deliberately unguarded on: a row the reader opened is theirs to pay for.
+    Reader(&'a DiffProgress),
+    /// A speculative warm: no sink (nobody is waiting, so no placeholder to fill in),
+    /// no split, stored only under `store_cap` lines, because the drop after a warm
+    /// that is too big would throw the entry away.
+    Speculative { store_cap: usize },
+    /// The synchronous fallback, on the frame loop: no sink (nothing could paint a
+    /// placeholder while it runs), no split, uncapped.
+    FrameLoop,
+}
+
+impl<'a> BuildFor<'a> {
+    /// What the build may use: the sink and the split exist only for a reader.
+    pub const fn env(self, tc: Option<&'a Textconv>) -> BuildEnv<'a> {
+        match self {
+            Self::Reader(progress) => BuildEnv::tracked(tc, progress),
+            Self::Speculative { .. } | Self::FrameLoop => BuildEnv::of(tc),
+        }
+    }
+
+    /// The most lines a built diff may have and still be written to the store.
+    pub const fn store_cap(self) -> Option<usize> {
+        match self {
+            Self::Speculative { store_cap } => Some(store_cap),
+            Self::Reader(_) | Self::FrameLoop => None,
+        }
     }
 }
 
@@ -523,7 +562,7 @@ mod tests {
             textconv: false,
             ..on
         };
-        let data = provider.build_or_load(&repo, &scope, on, None, None);
+        let data = provider.build_or_load(&repo, &scope, on, BuildFor::FrameLoop);
         assert_eq!(
             data.outcome(),
             BuildOutcome::Faithful,
@@ -533,7 +572,7 @@ mod tests {
             converted(&data),
             "textconv on: the driver's output is the body"
         );
-        let data = provider.build_or_load(&repo, &scope, off, None, None);
+        let data = provider.build_or_load(&repo, &scope, off, BuildFor::FrameLoop);
         assert!(!converted(&data), "textconv off: the raw body");
         assert_ne!(
             data.outcome(),
@@ -543,8 +582,22 @@ mod tests {
 
         let (store_dir, store) = crate::diff_store::tests::temp_store(&repo);
         assert!(provider.store.set(store).is_ok());
-        let _ = provider.build_or_load(&repo, &scope, on, None, None);
+        let _ = provider.build_or_load(&repo, &scope, on, BuildFor::FrameLoop);
         assert_eq!(std::fs::read_dir(store_dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn each_build_purpose_names_its_sink_split_and_cap() {
+        let p = DiffProgress::default();
+        let r = BuildFor::Reader(&p).env(None);
+        assert!(r.progress.is_some() && r.may_split);
+        assert_eq!(BuildFor::Reader(&p).store_cap(), None);
+        let s = BuildFor::Speculative { store_cap: 7 };
+        assert!(s.env(None).progress.is_none() && !s.env(None).may_split);
+        assert_eq!(s.store_cap(), Some(7));
+        let f = BuildFor::FrameLoop;
+        assert!(f.env(None).progress.is_none() && !f.env(None).may_split);
+        assert_eq!(f.store_cap(), None);
     }
 
     /// No store (no cache directory) is a no-op, not a failure.

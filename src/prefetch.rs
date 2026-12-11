@@ -32,7 +32,7 @@ use crate::diff::{
 };
 use crate::diff_highlight::{HighlightBudget, highlight_diff_within};
 use crate::diff_key::DiffCacheKey;
-use crate::diff_provider::DiffProvider;
+use crate::diff_provider::{BuildFor, DiffProvider};
 use crate::diff_store::MAX_ENTRY_DIVISOR;
 use crate::highlight::Highlighter;
 use crate::history::CommitInfo;
@@ -1941,11 +1941,9 @@ fn warm_row(
         repo,
         &target.scope,
         target.key.settings,
-        // No progress sink: nobody is waiting on a speculative warm, so there is no
-        // placeholder for it to fill in.
-        None,
-        // Speculative: capped, because the drop below would throw this away.
-        Some(ctx.limits.max_entry_lines),
+        BuildFor::Speculative {
+            store_cap: ctx.limits.max_entry_lines,
+        },
     );
     let built = t.elapsed();
     let (oid, lines) = (target.key.oid, data.lines.len());

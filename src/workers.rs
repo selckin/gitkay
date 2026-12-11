@@ -25,7 +25,7 @@ use crate::commit_list::{DerivedHistory, derive};
 use crate::diff::{DiffAnchor, DiffData, DiffProgress, RowScope, anchor_hint};
 use crate::diff_highlight::{HighlightBudget, highlight_diff_within};
 use crate::diff_key::DiffCacheKey;
-use crate::diff_provider::DiffProvider;
+use crate::diff_provider::{BuildFor, DiffProvider};
 use crate::epoch::Epoch;
 use crate::highlight::Highlighter;
 use crate::history::{
@@ -169,7 +169,7 @@ pub fn diff_load_job(repo: &Repository, job: DiffLoadJob) {
     // The user is waiting on this one, so it is stored uncapped — and it is the one
     // path a driver is deliberately unguarded on: a row the reader opened is theirs
     // to pay for, bounded by `TEXTCONV_TIMEOUT` and cheap on the second visit.
-    let mut data = deps.build_or_load(repo, &scope, key.settings, Some(&progress), None);
+    let mut data = deps.build_or_load(repo, &scope, key.settings, BuildFor::Reader(&progress));
     // Content-key a working-tree row off-thread here so an unchanged working tree hits
     // the cache and reuses its highlighting.
     let key = finalize_diff_key(key, scope.source.kind(), &data);

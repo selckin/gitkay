@@ -66,7 +66,7 @@ use diff_highlight::{
     highlight_worker, spawn_prewarm,
 };
 use diff_key::{DiffCacheKey, KeyBasis, built_under, finalize_diff_key};
-use diff_provider::{DiffProvider, StoreSlot};
+use diff_provider::{BuildFor, DiffProvider, StoreSlot};
 use diff_store::DiffStore;
 use highlight::{DiffBg, Highlighter};
 use history::{
@@ -3617,10 +3617,7 @@ impl GitkApp {
                         &repo,
                         &scope,
                         self.diff_settings,
-                        // No progress sink: this path runs ON the frame loop, so
-                        // nothing could paint a placeholder while it does.
-                        None,
-                        None,
+                        BuildFor::FrameLoop,
                     );
                     let key =
                         finalize_diff_key(self.key_basis().key(oid), scope.source.kind(), &data);
