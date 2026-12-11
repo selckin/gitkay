@@ -19,12 +19,13 @@
 //! (`highlight_ranges`) rather than merely skipped by the pass that writes spans. See
 //! **Diff prefetch** and the missing-grammar note in AGENTS.md.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 
-use crate::diff::{DiffLines, FileEntry, RowSpans, file_line_ranges};
+use crate::diff::{DiffLines, FileEntry, RowSpans, file_index_at_line, file_line_ranges};
 use crate::epoch::Epoch;
 use crate::highlight::{self, DiffBg, FileState, Highlighter};
-use crate::{FileWindow, VisibleRange, config, spawn_guarded};
+use crate::{config, spawn_guarded};
 
 /// Prewarm: most files scanned in the HEAD tree to rank languages by frequency.
 /// Frequencies converge long before this, so the top languages are the same on a
@@ -413,6 +414,101 @@ pub fn highlight_on_frame_loop(
         },
         first_file,
     )
+}
+
+/// The visible diff-file range the UI publishes (lock-free) for the background
+/// worker to prioritise. `lo..=hi` are the on-screen files; `page_lo..=page_hi`
+/// extend that by one viewport's worth of *lines* in each direction (computed
+/// from row positions, so it's line-accurate regardless of file sizes).
+pub struct VisibleRange {
+    pub lo: AtomicUsize,
+    pub hi: AtomicUsize,
+    pub page_lo: AtomicUsize,
+    pub page_hi: AtomicUsize,
+}
+
+/// One observation of `VisibleRange` — where the reader is, in file indices.
+///
+/// A named struct rather than the `(usize, usize, usize, usize)` this used to be passed
+/// around as: all four fields are the same type, so `store` destructured them
+/// positionally and `pick_file` took them as four positional parameters, where swapping
+/// `page_lo` and `page_hi` compiles cleanly and reads on screen as the worker colouring
+/// the wrong end of the diff.
+///
+/// It also gives `visible` one definition. The picker and the worker's preempt check
+/// both need it, and each spelled `(lo..=hi).contains(&fi)` out — against *different*
+/// observations of the same four atomics, so the decision to ABANDON a file was taken
+/// against a window the picker never saw. Should the band ever gain a term (the
+/// word-diff window's equivalent already adds "plus any pending scroll target"), those
+/// two would disagree and the worker would thrash between files with nothing logged.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FileWindow {
+    /// First and last file on screen.
+    pub lo: usize,
+    hi: usize,
+    /// Extended by one viewport's worth of lines either side, for read-ahead.
+    page_lo: usize,
+    page_hi: usize,
+}
+
+impl FileWindow {
+    /// Is this file on screen right now?
+    pub const fn visible(&self, fi: usize) -> bool {
+        self.lo <= fi && fi <= self.hi
+    }
+}
+
+impl VisibleRange {
+    /// The file-index window for a viewport covering `rows`: the files on screen,
+    /// plus one viewport's worth either side for read-ahead.
+    ///
+    /// Shared by the render's `on_visible` closure and by
+    /// `ensure_diff_highlighted`'s seeding of a fresh window, so the two cannot
+    /// drift — and the seeding is the point. Left at zeros, a fresh window makes
+    /// `pick_file` choose file 0 whatever the reader is looking at, and the worker
+    /// only switches after finishing a whole `HIGHLIGHT_CHUNK` and noticing the
+    /// render has corrected it. At the ~0.5ms/line syntect costs on a loaded
+    /// machine that is ~128ms spent colouring the wrong end of the diff, which is
+    /// exactly the unstyled flash a cache hit of a part-highlighted diff shows.
+    pub fn window(starts: &[(usize, usize)], rows: std::ops::Range<usize>) -> FileWindow {
+        if rows.start >= rows.end {
+            return FileWindow {
+                lo: 0,
+                hi: 0,
+                page_lo: 0,
+                page_hi: 0,
+            };
+        }
+        let vh = rows.end - rows.start;
+        FileWindow {
+            lo: file_index_at_line(starts, rows.start),
+            hi: file_index_at_line(starts, rows.end - 1),
+            page_lo: file_index_at_line(starts, rows.start.saturating_sub(vh)),
+            page_hi: file_index_at_line(starts, rows.end - 1 + vh),
+        }
+    }
+
+    /// Publish a window for the worker to read on its next chunk boundary.
+    pub fn store(&self, w: FileWindow) {
+        self.lo.store(w.lo, Ordering::Relaxed);
+        self.hi.store(w.hi, Ordering::Relaxed);
+        self.page_lo.store(w.page_lo, Ordering::Relaxed);
+        self.page_hi.store(w.page_hi, Ordering::Relaxed);
+    }
+
+    /// Read the published window back — ONE observation, so everything decided from it
+    /// is decided against the same window. The four loads are `Relaxed` and can each
+    /// see a different `store`; that was already true and costs at most a chunk of
+    /// colour in the wrong place, where two separate reads cost a disagreement between
+    /// the picker and the preempt.
+    pub fn snapshot(&self) -> FileWindow {
+        FileWindow {
+            lo: self.lo.load(Ordering::Relaxed),
+            hi: self.hi.load(Ordering::Relaxed),
+            page_lo: self.page_lo.load(Ordering::Relaxed),
+            page_hi: self.page_hi.load(Ordering::Relaxed),
+        }
+    }
 }
 
 /// Index into `pending` of the file to tokenize next, given the visible file
@@ -983,6 +1079,105 @@ mod tests {
     use crate::test_repo::file_entry as fe;
     use crate::test_repo::temp_repo;
     use crate::tests::probe_settings;
+
+    /// A `FileWindow` from its four bounds, in `VisibleRange::window`'s own order.
+    const fn fw(lo: usize, hi: usize, page_lo: usize, page_hi: usize) -> FileWindow {
+        FileWindow {
+            lo,
+            hi,
+            page_lo,
+            page_hi,
+        }
+    }
+
+    /// The window the highlight worker prioritises by. The load-bearing case is
+    /// the last one: a viewport deep in the diff must NOT produce file 0, because
+    /// a zeroed window is what made the worker colour the wrong end first and
+    /// leave the visible rows plain for a chunk.
+    #[test]
+    fn visible_range_window_tracks_the_viewport_not_the_start() {
+        // Four files of 100 rows each, as file_line_starts yields: (start, index).
+        let starts = &[(0usize, 0usize), (100, 1), (200, 2), (300, 3)];
+
+        // Viewport over file 2, 50 rows tall: on-screen is file 2, read-ahead
+        // reaches file 1 above and file 3 below.
+        assert_eq!(
+            VisibleRange::window(starts, 210..260),
+            fw(2, 2, 1, 3),
+            "deep viewport must prioritise its own file, never file 0"
+        );
+        // Straddling a boundary reports both files as on-screen.
+        assert_eq!(VisibleRange::window(starts, 90..110).lo, 0);
+        assert_eq!(VisibleRange::window(starts, 90..110).hi, 1);
+        // At the top, the read-ahead below still reaches forward.
+        assert_eq!(VisibleRange::window(starts, 0..50), fw(0, 0, 0, 0));
+        assert_eq!(VisibleRange::window(starts, 0..150), fw(0, 1, 0, 2));
+        // An empty range has no window to report and must not panic.
+        assert_eq!(VisibleRange::window(starts, 10..10), fw(0, 0, 0, 0));
+        assert_eq!(VisibleRange::window(&[], 0..50), fw(0, 0, 0, 0));
+    }
+
+    #[test]
+    fn pick_file_visible_page_below_page_above_rest() {
+        // `pending` in file order: (file index, start, end).
+        let p = |fis: &[usize]| -> Vec<(usize, usize, usize)> {
+            fis.iter().map(|&fi| (fi, fi, fi + 1)).collect()
+        };
+        // Files 0..=9, viewport shows 3..=4, page bounds 1..=6: page below = 5,6;
+        // page above = 1,2; rest below = 7,8,9; rest above = 0.
+        // The file index that gets picked next, for the given remaining set:
+        let picked = |fis: &[usize]| -> usize {
+            let pend = p(fis);
+            pend[pick_file(&pend, &fw(3, 4, 1, 6))].0
+        };
+        assert_eq!(picked(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]), 3); // visible top
+        assert_eq!(picked(&[0, 1, 2, 4, 5, 6, 7, 8, 9]), 4); // visible
+        assert_eq!(picked(&[0, 1, 2, 5, 6, 7, 8, 9]), 5); // page below, nearest
+        assert_eq!(picked(&[0, 1, 2, 6, 7, 8, 9]), 6); // page below
+        assert_eq!(picked(&[0, 1, 2, 7, 8, 9]), 2); // page above, nearest
+        assert_eq!(picked(&[0, 1, 7, 8, 9]), 1); // page above
+        assert_eq!(picked(&[0, 7, 8, 9]), 7); // rest below, downward
+        assert_eq!(picked(&[0, 8, 9]), 8);
+        assert_eq!(picked(&[0]), 0); // rest above
+        // Stale range past all files: no panic, picks something.
+        assert_eq!(pick_file(&p(&[3, 4]), &fw(9, 9, 9, 9)), 1);
+    }
+
+    /// `pick_file` reads `pending` as sorted, so the preempt path has to put a file
+    /// back where it belongs rather than at the tail. The two `rposition` bands are
+    /// where a `push` shows: they take the LAST match, so the appended file answers as
+    /// the nearest one above the viewport however far away it is.
+    #[test]
+    fn a_preempted_file_is_requeued_in_file_order() {
+        let p = |fis: &[usize]| -> Vec<(usize, usize, usize)> {
+            fis.iter().map(|&fi| (fi, fi, fi + 1)).collect()
+        };
+        // File 5 was being tokenized, scrolled out of view, and is handed back.
+        let mut pending = p(&[2, 8]);
+        requeue_file(&mut pending, (5, 5, 6));
+        assert_eq!(
+            pending.iter().map(|&(fi, _, _)| fi).collect::<Vec<_>>(),
+            [2, 5, 8],
+            "a requeued file belongs at its index, not at the end"
+        );
+        // Viewport at 10..=12 with everything below it: the "page above" band must
+        // answer with 8, the file the reader is scrolling back towards. Appended, 5
+        // would sit last and win the `rposition` instead.
+        assert_eq!(pending[pick_file(&pending, &fw(10, 12, 0, 20))].0, 8);
+
+        // Both ends: a file that belongs first, and one that belongs last.
+        let mut pending = p(&[4, 6]);
+        requeue_file(&mut pending, (1, 1, 2));
+        requeue_file(&mut pending, (9, 9, 10));
+        assert_eq!(
+            pending.iter().map(|&(fi, _, _)| fi).collect::<Vec<_>>(),
+            [1, 4, 6, 9]
+        );
+        // And an empty list is just the one file.
+        let mut pending = Vec::new();
+        requeue_file(&mut pending, (3, 3, 4));
+        assert_eq!(pending, [(3, 3, 4)]);
+    }
 
     fn job(
         lines: DiffLines,
