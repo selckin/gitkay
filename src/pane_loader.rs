@@ -480,7 +480,8 @@ impl PaneLoader {
     }
 
     /// A worker took the `Ticket` for `key`: track it, so a bounce-back takes it over.
-    /// A ticket no worker took is simply not reported — its key is not running.
+    /// A ticket no worker took is not tracked: the synchronous fallback runs it to its
+    /// report before the dispatch returns, so its key is never left running.
     pub fn queued(&mut self, key: &DiffCacheKey) {
         if is_real_commit(key.oid)
             && let Some(wait) = &self.wait

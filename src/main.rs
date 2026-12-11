@@ -66,7 +66,7 @@ use diff_highlight::{
     highlight_worker, spawn_prewarm,
 };
 use diff_key::{DiffCacheKey, KeyBasis, finalize_diff_key};
-use diff_provider::{BuildFor, DiffProvider, StoreSlot};
+use diff_provider::{DiffProvider, StoreSlot};
 use diff_store::DiffStore;
 use highlight::{DiffBg, Highlighter};
 use history::{
@@ -3506,7 +3506,6 @@ impl GitkApp {
         else {
             return;
         };
-        let oid = key.oid;
         // What `queued` reports — `key` itself moves into the worker.
         let queued_key = key.clone();
         // Colour the new content before installing it, so a same-oid rebuild
@@ -3530,65 +3529,63 @@ impl GitkApp {
                 visible_rows: self.position.viewport().lines(),
             });
         // The job owns its inputs: paths and key are moved in (not cloned) — on the
-        // common queued path the originals would otherwise be dropped unused. The
-        // rare no-worker fallback re-resolves them instead. The repo handle is not
-        // among them: the worker already owns one (see `ForegroundJob`).
-        let job = DiffLoadJob {
-            key,
-            scope,
-            epoch,
-            current_epoch: current,
-            tx: self.diff_load_tx.clone(),
-            ctx: self.egui_ctx.clone(),
-            prehighlight,
-            deps: self.diff_deps.clone(),
-            progress,
-        };
+        // common queued path the originals would otherwise be dropped unused. A send
+        // that fails hands the job back, so the rare no-worker fallback runs the very
+        // job it could not send. The repo handle is not among them: the worker already
+        // owns one (see `ForegroundJob`).
+        let job = ForegroundJob::Diff(
+            DiffLoadJob {
+                key,
+                scope,
+                epoch,
+                current_epoch: current,
+                tx: self.diff_load_tx.clone(),
+                ctx: self.egui_ctx.clone(),
+                prehighlight,
+                deps: self.diff_deps.clone(),
+                progress,
+            },
+            claim,
+        );
         // Hand it to a worker that already owns a repo handle. The claim rides
-        // along and is released when the job ends, panic included.
-        // A failed send reports nothing: the synchronous fallback below either installs
-        // the diff or ends the wait itself. Reporting `None` under the current epoch
-        // as well made the next drain's `None if current` arm stash and blank the pane
-        // the fallback had just filled.
-        let queued = self
-            .foreground
-            .as_ref()
-            .is_some_and(|tx| tx.send(ForegroundJob::Diff(job, claim)).is_ok());
-        if queued {
+        // along and is released when the job ends, panic included. `None` is the job
+        // no worker took: there is no pool, or the send handed it back.
+        let unsent = match &self.foreground {
+            Some(tx) => tx.send(job).err().map(|mpsc::SendError(job)| job),
+            None => Some(job),
+        };
+        let Some(unsent) = unsent else {
             // Tracked, so a bounce-back to this commit takes the worker over instead of
             // stacking a duplicate; its (always delivered) result untracks it.
             self.pane.queued(&queued_key);
-        } else {
-            log::warn!("no foreground worker took the diff load; loading synchronously");
-            // scope/key moved into the `DiffLoadJob`, which was dropped unrun; re-resolve them for the
-            // synchronous fallback. Only this rare path needs a repo handle, so discover
-            // it here rather than on every navigation.
-            match Repository::discover(&self.repo_path) {
-                Ok(repo) => {
-                    let scope = self.row_scope(oid);
-                    let data = self.diff_deps.build_or_load(
-                        &repo,
-                        &scope,
-                        self.diff_settings,
-                        BuildFor::FrameLoop,
-                    );
-                    let key =
-                        finalize_diff_key(self.key_basis().key(oid), scope.source.kind(), &data);
-                    // Decided and installed like a worker's result, under the epoch
-                    // this dispatch issued: a failed build clears the pane rather than
-                    // becoming the key on screen, and an install unsettles colouring.
-                    self.take_foreground(DiffLoadResult {
-                        epoch,
-                        key,
-                        data: Some(data),
-                    });
-                }
-                // No repo and no worker — end the just-armed wait so the pane doesn't
-                // stick on the placeholder; the previous diff stays on screen.
-                Err(e) => {
-                    log::warn!("diff-load fallback: repo discover failed: {e}");
-                    self.pane.abandon();
-                }
+            return;
+        };
+        let ForegroundJob::Diff(job, claim) = unsent else {
+            unreachable!("the job handed to the foreground pool above is a diff load")
+        };
+        log::warn!("no foreground worker took the diff load; loading synchronously");
+        // Only this rare path needs a repo handle, so discover it here rather than on
+        // every navigation.
+        match Repository::discover(&self.repo_path) {
+            Ok(repo) => {
+                // The worker's own job, run inline: it reports exactly once, through
+                // `diff_load_tx`, under the epoch this dispatch issued and still
+                // current (nothing can supersede a synchronous call), so it carries the
+                // data and the drain below decides and installs it like any worker's
+                // result — a failed build clears the pane rather than becoming the key
+                // on screen, and an install unsettles colouring. One report is what
+                // makes that safe: nothing else answers for this ticket, so no second
+                // `None` under the same epoch can stash and blank what it installs. The
+                // claim is released after the result is sent, as a worker releases it.
+                workers::diff_load_job(&repo, job);
+                drop(claim);
+                self.drain_diff_loads();
+            }
+            // No repo and no worker — end the just-armed wait so the pane doesn't
+            // stick on the placeholder; the previous diff stays on screen.
+            Err(e) => {
+                log::warn!("diff-load fallback: repo discover failed: {e}");
+                self.pane.abandon();
             }
         }
     }
@@ -6009,6 +6006,14 @@ impl GitkApp {
         self.config_error_toast = warned.then(std::time::Instant::now);
     }
 
+    /// Feed every finished foreground load waiting on `diff_load_rx` to
+    /// `take_foreground` — a worker's, or the synchronous fallback's.
+    fn drain_diff_loads(&mut self) {
+        while let Ok(result) = self.diff_load_rx.try_recv() {
+            self.take_foreground(result);
+        }
+    }
+
     /// Drain the three worker channels: install a finished async diff load, apply
     /// finished highlight batches, and cache prefetched neighbour diffs — then,
     /// once the current diff is fully coloured, warm the visible commit window.
@@ -6017,9 +6022,7 @@ impl GitkApp {
         // the UI thread). Only the latest dispatch's result is displayed; an older one
         // (the user moved on) fails the epoch check — but if it computed successfully we
         // still cache it, so returning to that commit is instant instead of recomputing.
-        while let Ok(result) = self.diff_load_rx.try_recv() {
-            self.take_foreground(result);
-        }
+        self.drain_diff_loads();
 
         // Apply finished background-highlight results (one batch per file) for
         // the current diff; drop stale ones (the diff or theme changed since the
@@ -9105,6 +9108,30 @@ mod tests {
         assert!(
             !app.colour.settled(),
             "the band waits for the new diff's colour pass"
+        );
+    }
+
+    /// A worker pool that is GONE (a sender whose receiver was dropped, not `None`)
+    /// takes the same fallback, and installs under the key the dispatch issued — the
+    /// job the send handed back, not inputs re-derived after it.
+    #[test]
+    fn a_dead_worker_pool_falls_back_with_the_dispatched_key() {
+        let (dir, repo) = temp_repo();
+        commit_file(&repo, "a.txt", "1\n", "base");
+        let tip = commit_file(&repo, "a.txt", "1\n2\n", "grow");
+        let mut h = idle_app(&dir);
+        let app = &mut h.app;
+        let (tx, rx) = mpsc::channel();
+        drop(rx);
+        app.foreground = Some(tx);
+        let row = app.commit_list.index_of(tip).expect("the tip is listed");
+        let _ = app.commit_list.select(row);
+        app.load_selected_diff();
+        assert!(app.pane.shown().is_some_and(|k| k.oid == tip), "installed");
+        assert!(app.pane.wait().is_none(), "the wait is over");
+        assert!(
+            app.pane.shown() == Some(&app.key_basis().key(tip)),
+            "the dispatched key"
         );
     }
 

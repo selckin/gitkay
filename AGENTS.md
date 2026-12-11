@@ -315,8 +315,9 @@ own module beside it, so what remains in `main.rs` is the UI and the wiring.
   loaded from the persistent store, or built and — when slow and faithful
   (`worth_persisting`) — written there. It holds the store slot and the textconv drivers,
   which every builder shares and none may own; `build_or_load` takes the settings once and
-  derives the drivers from them. The pool, the foreground workers and the frame loop's
-  fallback all call it.
+  derives the drivers from them. The pool and the foreground workers call it, each
+  naming who the build is for (`BuildFor::Speculative`/`Reader`); the frame loop's
+  no-worker fallback runs the foreground's own job, so it builds as a `Reader` too.
 - **`src/diff_store.rs`** — the persistent layer: a hand-rolled codec (store `VERSION` 8:
   header, file table, 13 B row records, the rows' text as one block — validated by one
   UTF-8 pass, tab-counted by one `memchr` pass, copied into one arena chunk). An entry is
@@ -486,7 +487,7 @@ own module beside it, so what remains in `main.rs` is the UI and the wiring.
   - **"Still waiting" is read off the wait, never off a key** (`waiting_on_adopted`): a
     span-settings reload moves the current key without dispatching anything.
   - **A key moved in span fields alone is the same diff** — one predicate,
-    `spans_alone_moved`, used everywhere: `awaiting`/`awaits` accept such a result and
+    `spans_alone_moved`, used everywhere: `awaiting` accepts such a result and
     `install` re-keys it; the adoption is kept, and `dispatch` asks `adopt` for the
     ADOPTED key. A key moved in anything diff-shaping is another diff. `awaiting` does
     NOT ask whether the wait is for that row: during the search debounce a stale result
@@ -504,9 +505,14 @@ own module beside it, so what remains in `main.rs` is the UI and the wiring.
     (`DropReason::why`). A foreground result stops being tracked as it arrives, before
     anything its answer leads to can re-dispatch.
   - **Every install goes through `GitkApp::install`**, and every finished foreground
-    build reaches it through `arrive` first, the synchronous fallback included
-    (`take_foreground`, under its own dispatch's epoch) — placed on screen directly, a
-    failed build became the key on screen and was never rebuilt. `install`: `PaneLoader::install`
+    build reaches it through `arrive` first, the synchronous fallback included — placed
+    on screen directly, a failed build became the key on screen and was never rebuilt.
+    **The fallback runs the job it could not send**: a failed send hands the
+    `DiffLoadJob` back (as does no pool at all), and `dispatch_diff_load` runs it inline
+    (`workers::diff_load_job`), so its key and settings are the dispatched ones, never
+    re-derived. It reports through `diff_load_tx` like a worker, exactly once, under its
+    own dispatch's epoch, and `drain_diff_loads` hands that to `take_foreground` in the
+    same call. `install`: `PaneLoader::install`
     re-keys, supersedes every other load and ends the wait; `show_installed` moves the
     content (an identical key on screen keeps that copy; else an LRU copy is preferred,
     the outgoing diff stashed and a pending anchor resolved); and colour is marked

@@ -107,9 +107,6 @@ pub enum BuildFor<'a> {
     /// no split, stored only under `store_cap` lines, because the drop after a warm
     /// that is too big would throw the entry away.
     Speculative { store_cap: usize },
-    /// The synchronous fallback, on the frame loop: no sink (nothing could paint a
-    /// placeholder while it runs), no split, uncapped.
-    FrameLoop,
 }
 
 impl<'a> BuildFor<'a> {
@@ -117,7 +114,7 @@ impl<'a> BuildFor<'a> {
     pub const fn env(self, tc: Option<&'a Textconv>) -> BuildEnv<'a> {
         match self {
             Self::Reader(progress) => BuildEnv::tracked(tc, progress),
-            Self::Speculative { .. } | Self::FrameLoop => BuildEnv::of(tc),
+            Self::Speculative { .. } => BuildEnv::of(tc),
         }
     }
 
@@ -125,7 +122,7 @@ impl<'a> BuildFor<'a> {
     pub const fn store_cap(self) -> Option<usize> {
         match self {
             Self::Speculative { store_cap } => Some(store_cap),
-            Self::Reader(_) | Self::FrameLoop => None,
+            Self::Reader(_) => None,
         }
     }
 }
@@ -554,6 +551,7 @@ mod tests {
         let converted = |data: &DiffData| data.lines.iter().any(|l| l.text.contains("CONVERTED-"));
 
         let provider = DiffProvider::default();
+        let progress = DiffProgress::default();
         let on = DiffSettings {
             textconv: true,
             ..probe_settings()
@@ -562,7 +560,7 @@ mod tests {
             textconv: false,
             ..on
         };
-        let data = provider.build_or_load(&repo, &scope, on, BuildFor::FrameLoop);
+        let data = provider.build_or_load(&repo, &scope, on, BuildFor::Reader(&progress));
         assert_eq!(
             data.outcome(),
             BuildOutcome::Faithful,
@@ -572,7 +570,7 @@ mod tests {
             converted(&data),
             "textconv on: the driver's output is the body"
         );
-        let data = provider.build_or_load(&repo, &scope, off, BuildFor::FrameLoop);
+        let data = provider.build_or_load(&repo, &scope, off, BuildFor::Reader(&progress));
         assert!(!converted(&data), "textconv off: the raw body");
         assert_ne!(
             data.outcome(),
@@ -582,7 +580,7 @@ mod tests {
 
         let (store_dir, store) = crate::diff_store::tests::temp_store(&repo);
         assert!(provider.store.set(store).is_ok());
-        let _ = provider.build_or_load(&repo, &scope, on, BuildFor::FrameLoop);
+        let _ = provider.build_or_load(&repo, &scope, on, BuildFor::Reader(&progress));
         assert_eq!(std::fs::read_dir(store_dir.path()).unwrap().count(), 1);
     }
 
@@ -595,9 +593,6 @@ mod tests {
         let s = BuildFor::Speculative { store_cap: 7 };
         assert!(s.env(None).progress.is_none() && !s.env(None).may_split);
         assert_eq!(s.store_cap(), Some(7));
-        let f = BuildFor::FrameLoop;
-        assert!(f.env(None).progress.is_none() && !f.env(None).may_split);
-        assert_eq!(f.store_cap(), None);
     }
 
     /// No store (no cache directory) is a no-op, not a failure.
