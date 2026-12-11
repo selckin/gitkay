@@ -54,10 +54,16 @@ pub struct Wait {
     /// (`supplied_by_pane`). Carried rather than read off the selection, which is a
     /// different fact that merely coincides with it.
     pub oid: Oid,
-    /// The wait is on an adopted warm, not on a foreground build: `progress` is a fresh
-    /// handle nothing writes into, so the placeholder says the diff is being built in
-    /// the background instead of naming a phase.
-    pub adopted: bool,
+    /// The key whose warm the reader's click adopted instead of building it again, when
+    /// the wait is on that warm rather than on a foreground build: `progress` is then a
+    /// fresh handle nothing writes into, so the placeholder says the diff is being built
+    /// in the background instead of naming a phase.
+    ///
+    /// The key the warm was CLAIMED under, which a span-settings reload may since have
+    /// moved the current key away from. Held on the wait, so no adoption outlives the
+    /// wait on it. If the warm's claim goes without its result being installed,
+    /// `close_warm_drain` falls back to a foreground load.
+    pub adopted: Option<DiffCacheKey>,
 }
 
 /// What a (re)load owes the diff pane's scroll state, decided from the key of the
@@ -328,11 +334,6 @@ pub struct PaneLoader {
     /// bail, panic), and `arrive` clears the entry. Real commits only; a virtual row's
     /// key moves under it.
     inflight: HashMap<DiffCacheKey, Arc<DiffProgress>>,
-    /// The key whose warm the reader's click adopted instead of building it again. It
-    /// keeps the key the warm was CLAIMED under, which a span-settings reload may since
-    /// have moved the current key away from. If the warm's claim goes without its result
-    /// being installed, `close_warm_drain` falls back to a foreground load.
-    adopted: Option<DiffCacheKey>,
     /// Bumped by every dispatch and install; supersedes the foreground loads and
     /// results issued before it.
     epoch: Epoch,
@@ -348,7 +349,6 @@ impl PaneLoader {
             shown_incomplete: false,
             wait: None,
             inflight: HashMap::new(),
-            adopted: None,
             epoch: Epoch::default(),
             claims,
         }
@@ -386,10 +386,10 @@ impl PaneLoader {
     /// shown key carries a content hash where `KeyBasis::key` leaves it 0, so it never
     /// matches and always refreshes.
     pub fn select(&mut self, selected: Option<Oid>, basis: &KeyBasis) -> Select {
-        let left = self.adopted.as_ref().is_some_and(|adopted| {
+        let left = self.adopted().is_some_and(|adopted| {
             !selected.is_some_and(|oid| spans_alone_moved(adopted, &basis.key(oid)))
         });
-        if left && let Some(adopted) = self.adopted.take() {
+        if left && let Some(adopted) = self.take_adopted() {
             self.claims.unadopt(&adopted);
         }
         let Some(oid) = selected else {
@@ -445,25 +445,30 @@ impl PaneLoader {
             && let Some(running) = self.inflight.get(&key).map(Arc::clone)
         {
             log::debug!("diff-load: adopt in-flight worker for {}", key.oid);
-            self.arm(key.oid, running, rebuild, false);
             // The wait is on that worker now, not on a warm.
-            self.end_adoption(None);
+            let adopted = self.take_adopted();
+            self.end_adoption(adopted, None);
+            self.arm(key.oid, running, rebuild, None);
             return Dispatch::Waiting;
         }
         // Under the key the warm was CLAIMED with, when one is adopted: a span-settings
         // reload may have moved the current key since (see `select`).
-        let warm = self.adopted.take().unwrap_or_else(|| key.clone());
+        let warm = self.take_adopted().unwrap_or_else(|| key.clone());
         if is_real_commit(key.oid) && self.claims.adopt(&warm) {
             log::debug!(
                 "diff-load: {} is already being built by a warm; waiting for it",
                 key.oid
             );
-            self.arm(key.oid, Arc::new(DiffProgress::default()), rebuild, true);
-            self.adopted = Some(warm);
+            self.arm(
+                key.oid,
+                Arc::new(DiffProgress::default()),
+                rebuild,
+                Some(warm),
+            );
             return Dispatch::Waiting;
         }
         let progress = Arc::new(DiffProgress::default());
-        self.arm(key.oid, Arc::clone(&progress), rebuild, false);
+        self.arm(key.oid, Arc::clone(&progress), rebuild, None);
         let claim = self.claims.try_claim(key.clone(), ClaimKind::Foreground);
         Dispatch::Build(Ticket {
             key,
@@ -619,8 +624,7 @@ impl PaneLoader {
     pub fn open_warm_drain(&self) -> WarmDrainToken {
         WarmDrainToken {
             claim_gone: self
-                .adopted
-                .as_ref()
+                .adopted()
                 .is_some_and(|key| !self.claims.is_claimed(key)),
         }
     }
@@ -637,7 +641,7 @@ impl PaneLoader {
         if !(drain.claim_gone && self.waiting_on_adopted(selected)) {
             return false;
         }
-        if let Some(key) = self.adopted.take() {
+        if let Some(key) = self.take_adopted() {
             log::debug!(
                 "diff-load: the warm for {} ended undelivered; building it",
                 key.oid
@@ -654,11 +658,9 @@ impl PaneLoader {
     /// so the adopted wait carries on under a key `awaiting` no longer matches — and
     /// the fallback, asking `awaiting`, would leave the placeholder up for good.
     pub fn waiting_on_adopted(&self, selected: Option<Oid>) -> bool {
-        self.adopted.as_ref().is_some_and(|key| {
-            self.wait
-                .as_ref()
-                .is_some_and(|wait| wait.adopted && wait.oid == key.oid)
-                && selected == Some(key.oid)
+        self.wait.as_ref().is_some_and(|wait| {
+            wait.adopted.as_ref().is_some_and(|key| key.oid == wait.oid)
+                && selected == Some(wait.oid)
         })
     }
 
@@ -718,7 +720,13 @@ impl PaneLoader {
 
     /// Arm the wait for `oid`, or re-aim the one armed: a new wait starts the clock, a
     /// re-dispatch keeps it, so a burst of navigation is one wait.
-    fn arm(&mut self, oid: Oid, progress: Arc<DiffProgress>, is_rebuild: bool, adopted: bool) {
+    fn arm(
+        &mut self,
+        oid: Oid,
+        progress: Arc<DiffProgress>,
+        is_rebuild: bool,
+        adopted: Option<DiffCacheKey>,
+    ) {
         let started = self.wait.as_ref().map_or_else(Instant::now, |w| w.started);
         self.wait = Some(Wait {
             started,
@@ -727,6 +735,23 @@ impl PaneLoader {
             oid,
             adopted,
         });
+    }
+
+    /// The adopted warm's key, for the suite's invariant check.
+    #[cfg(test)]
+    fn adopted_for_test(&self) -> Option<&DiffCacheKey> {
+        self.adopted()
+    }
+
+    /// The key of the warm the wait is on, if it is on an adopted one.
+    fn adopted(&self) -> Option<&DiffCacheKey> {
+        self.wait.as_ref()?.adopted.as_ref()
+    }
+
+    /// The adopted warm's key, taken off the wait: the wait carries on, no longer on a
+    /// warm. The caller decides what becomes of the warm's adoption.
+    fn take_adopted(&mut self) -> Option<DiffCacheKey> {
+        self.wait.as_mut()?.adopted.take()
     }
 
     /// The reader's wait is over: no wait is armed any more, and so no warm is adopted
@@ -738,16 +763,19 @@ impl PaneLoader {
     /// on the key on screen while a warm was adopted for another row left that warm
     /// adopted for nobody, skipping colour and shipping oversized rows to the UI thread.
     fn end_wait(&mut self, installed: Option<&DiffCacheKey>) -> bool {
-        let armed = self.wait.take().is_some();
-        self.end_adoption(installed);
-        armed
+        let Some(wait) = self.wait.take() else {
+            return false;
+        };
+        self.end_adoption(wait.adopted, installed);
+        true
     }
 
-    /// No warm is adopted any more. Unadopted unless `installed` is the very diff it was
-    /// building — the same key, or one a span-settings reload moved in span fields alone
-    /// — in which case it has delivered and there is nothing to hand back.
-    fn end_adoption(&mut self, installed: Option<&DiffCacheKey>) {
-        if let Some(adopted) = self.adopted.take()
+    /// `adopted`, a key taken off the wait, is adopted no more. Unadopted unless
+    /// `installed` is the very diff it was building — the same key, or one a
+    /// span-settings reload moved in span fields alone — in which case it has delivered
+    /// and there is nothing to hand back.
+    fn end_adoption(&self, adopted: Option<DiffCacheKey>, installed: Option<&DiffCacheKey>) {
+        if let Some(adopted) = adopted
             && !installed.is_some_and(|key| spans_alone_moved(&adopted, key))
         {
             self.claims.unadopt(&adopted);
@@ -1404,7 +1432,7 @@ mod tests {
         let claim = adoptable_warm(&l, &b.key(oid(1)));
         waits(&mut l, &b, oid(1));
         assert!(claim.adopted());
-        assert!(l.wait().is_some_and(|w| w.adopted));
+        assert!(l.wait().is_some_and(|w| w.adopted.is_some()));
         assert!(l.waiting_on_adopted(Some(oid(1))));
     }
 
@@ -1564,6 +1592,75 @@ mod tests {
             "the reader selected another row"
         );
         assert!(!l.waiting_on_adopted(Some(oid(2))));
+    }
+
+    /// An adopted key never outlives the wait on it, nor names another row than the
+    /// wait's: the premise that lets "the wait is on an adopted warm" be stored once, on
+    /// the wait. Driven through every event that adopts, leaves, returns, falls back or
+    /// ends a wait.
+    #[test]
+    fn an_adopted_key_never_outlives_its_wait() {
+        fn holds(l: &PaneLoader) -> bool {
+            l.adopted_for_test()
+                .is_none_or(|key| l.wait().is_some_and(|wait| wait.oid == key.oid))
+        }
+        let b = basis();
+        let mut l = loader();
+
+        let claim = adoptable_warm(&l, &b.key(oid(1)));
+        waits(&mut l, &b, oid(1));
+        assert!(l.adopted_for_test().is_some(), "control: adopted");
+        assert!(holds(&l), "dispatch adopts");
+        let _ = build(&mut l, &b, oid(2));
+        assert!(l.adopted_for_test().is_none(), "control: left");
+        assert!(holds(&l), "select away");
+        waits(&mut l, &b, oid(1));
+        assert!(l.adopted_for_test().is_some(), "control: adopted again");
+        assert!(holds(&l), "select back");
+
+        drop(claim);
+        let drain = l.open_warm_drain();
+        assert!(l.close_warm_drain(drain, Some(oid(1))), "control: fallback");
+        assert!(holds(&l), "close_warm_drain falls back");
+        let _ = build(&mut l, &b, oid(1));
+        assert!(holds(&l), "the fallback's real load");
+
+        let claim = adoptable_warm(&l, &b.key(oid(2)));
+        waits(&mut l, &b, oid(2));
+        assert!(l.adopted_for_test().is_some(), "control: adopted");
+        let _ = l.install(&b.key(oid(2)), &mut data(), &b, |_| false);
+        assert!(holds(&l), "install");
+        drop(claim);
+
+        let claim = adoptable_warm(&l, &b.key(oid(3)));
+        waits(&mut l, &b, oid(3));
+        assert!(l.adopted_for_test().is_some(), "control: adopted");
+        let _ = l.fail();
+        assert!(holds(&l), "fail");
+        drop(claim);
+
+        let claim = adoptable_warm(&l, &b.key(oid(4)));
+        waits(&mut l, &b, oid(4));
+        assert!(l.adopted_for_test().is_some(), "control: adopted");
+        l.abandon();
+        assert!(holds(&l), "abandon");
+        drop(claim);
+
+        let ticket = build(&mut l, &b, oid(5));
+        l.queued(&ticket.key);
+        let claim = adoptable_warm(&l, &b.key(oid(6)));
+        waits(&mut l, &b, oid(6));
+        assert!(l.adopted_for_test().is_some(), "control: adopted");
+        waits(&mut l, &b, oid(5));
+        assert!(holds(&l), "a bounce-back takes over the in-flight worker");
+        drop(claim);
+
+        let claim = adoptable_warm(&l, &b.key(oid(7)));
+        waits(&mut l, &b, oid(7));
+        assert!(l.adopted_for_test().is_some(), "control: adopted");
+        let _ = l.select(None, &b);
+        assert!(holds(&l), "nothing selected");
+        drop(claim);
     }
 
     /// A foreground wait is not an adopted one.

@@ -6525,7 +6525,7 @@ impl eframe::App for GitkApp {
                     if let Some(elapsed) = diff_load_elapsed {
                         if showing_placeholder {
                             let report = self.pane.wait().map(|l| l.progress.report());
-                            let adopted = self.pane.wait().is_some_and(|l| l.adopted);
+                            let adopted = self.pane.wait().is_some_and(|l| l.adopted.is_some());
                             let text = loading_diff_text(elapsed, report.as_ref(), adopted);
                             ui.centered_and_justified(|ui| {
                                 ui.label(egui::RichText::new(text).color(SUBTEXT));

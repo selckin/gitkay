@@ -463,8 +463,10 @@ own module beside it, so what remains in `main.rs` is the UI and the wiring.
   whether it is still right — `git_reloaded` stales a fallback on screen, which
   `install` records off the copy that lands there: the arrival, unless the LRU's
   faithful copy is shown instead), which one it waits for (`Wait`: start instant,
-  progress handle, rebuild flag, row, adopted), the foreground loads running per key,
-  the adopted warm's key, and the epoch. Events in (`select`, `dispatch`/`queued`,
+  progress handle, rebuild flag, row, and the adopted warm's key — the key it was
+  CLAIMED with — when the wait is on one), the foreground loads running per key, and
+  the epoch. **The adopted key lives on the wait and nowhere else**, so no adoption can
+  outlive the wait on it (`an_adopted_key_never_outlives_its_wait`). Events in (`select`, `dispatch`/`queued`,
   `arrive`, `install`, `fail`, `abandon`, `open_warm_drain`/`close_warm_drain`,
   `respan_shown`, `git_reloaded`); values out (`Select`, `Dispatch`/`Ticket`, `Arrival`,
   `Installed`). It names WHICH diff; the app moves the bytes, the scroll and the colour.
@@ -512,13 +514,14 @@ own module beside it, so what remains in `main.rs` is the UI and the wiring.
     because the prefetch drain runs after it, and the old diff's settled state would let
     the band dispatch that frame. Conditional, since a kept identical copy gives
     `ensure_diff_highlighted` nothing to write `true` back for.
-  - **Every end of a wait goes through `end_wait`**, which ends the adoption too
-    (`end_adoption` unadopts a warm adopted for any diff but the one installed): install,
+  - **Every end of a wait goes through `end_wait`**, which takes the wait and ends its
+    adoption too (`end_adoption` unadopts a warm adopted for any diff but the one
+    installed): install,
     `Installed::Kept`, `fail`, a selection finding its diff on screen or nothing
     selected, `abandon`. When `select` finds the reader LEFT an adopted warm, it
     `unadopt`s it, so the warm goes back to colouring and to dropping oversized rows on
-    the worker (a return re-adopts it). The adopted key is otherwise cleared by
-    `dispatch` finding a foreground load of the key still running, and by
+    the worker (a return re-adopts it). The wait's adopted key is otherwise taken off
+    it by `dispatch` finding a foreground load of the key still running, and by
     `close_warm_drain` falling back. While waiting on an adopted warm the drain repaints every `LOADING_TICK`,
     since a claim released without a send wakes nothing.
 - **`src/pane_position.rs`** — `PanePosition`, the pane's reading position: the pending
