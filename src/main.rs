@@ -11,7 +11,7 @@ use arboard::SetExtLinux;
 use eframe::egui;
 use git2::Repository;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -32,6 +32,7 @@ mod graph;
 mod highlight;
 mod history;
 mod mem;
+mod pane_loader;
 mod prefetch;
 mod reaper;
 mod stats_ledger;
@@ -45,20 +46,17 @@ mod workers;
 use config::{FileListLayout, Fonts, Role};
 use datefmt::{RELATIVE_DATE_SAMPLE, format_commit_time, format_relative_time};
 use diff::{
-    BuildEnv, CommitKind, DiffAnchor, DiffData, DiffLines, DiffPhase, DiffProgress,
-    DiffProgressReport, DiffSettings, DiffSource, FileEntry, LineKind, LineNoGutter, LineRef,
-    RowScope, capture_anchor, emphasize_rows, file_index_at_line, file_index_at_line_opt,
-    file_line_starts, get_diff_data, is_real_commit, next_file_line, resolve_anchor,
+    BuildEnv, CommitKind, DiffAnchor, DiffData, DiffLines, DiffPhase, DiffProgressReport,
+    DiffSettings, DiffSource, FileEntry, LineKind, LineNoGutter, LineRef, RowScope, capture_anchor,
+    emphasize_rows, file_index_at_line, file_index_at_line_opt, file_line_starts, get_diff_data,
+    is_real_commit, next_file_line, resolve_anchor,
 };
 use diff_cache::DiffCache;
 use diff_highlight::{
     HighlightJob, HighlightMsg, HighlightService, band_warmable, highlight_on_frame_loop,
     highlight_worker, pending_files, spawn_prewarm,
 };
-use diff_key::{
-    DiffCacheKey, KeyBasis, built_under, finalize_diff_key, respan, spans_alone_moved,
-    spans_outlived,
-};
+use diff_key::{DiffCacheKey, KeyBasis, built_under, finalize_diff_key};
 use diff_store::DiffStore;
 use epoch::Epoch;
 use graph::{GraphLayoutState, GraphRow, layout_graph_rows};
@@ -68,10 +66,13 @@ use history::{
     SeekMiss, TipPaths, diff_paths_for, load_history, provisional_commits, provisional_scope,
     scope_notice,
 };
+use pane_loader::{
+    Arrival, Arriving, Dispatch, DropReason, Installed, PaneLoader, ScrollPlan, Select, Ticket,
+};
 use prefetch::{
-    ClaimKind, InflightClaim, InflightKeys, PoolHandle, PrefetchBudget, PrefetchTarget, StatsJob,
-    StatsResult, WarmResult, adopt_warm, is_claimed, lock_inflight, prefetch_anchor,
-    prefetch_targets, spawn_prefetch_pool, unadopt_warm, view_moved_enough, warm_band,
+    InflightKeys, PoolHandle, PrefetchBudget, PrefetchTarget, StatsJob, StatsResult, WarmResult,
+    lock_inflight, prefetch_anchor, prefetch_targets, spawn_prefetch_pool, view_moved_enough,
+    warm_band,
 };
 use stats_ledger::{StatsLedger, Submission};
 use textconv::Textconv;
@@ -405,7 +406,7 @@ const RELOAD_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(20
 /// running build: with `FOREGROUND_WORKERS` free, a flick starts several complete
 /// `get_diff_data` runs — on the one path deliberately unguarded by
 /// `probe_row_cost`, so a big-blob or textconv-driven commit forks seconds of work
-/// per step — and then refuses to cache any of them, `key_is_current` being false by
+/// per step — and then refuses to cache any of them, their keys no longer current by
 /// the time they land. Short enough that the diff still feels immediate on settling.
 const DIFF_LOAD_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(120);
 
@@ -2001,7 +2002,7 @@ fn spawn_guarded(
 
 /// `spawn_guarded` for workers whose every exit must deliver a result: on a panic
 /// in `f`, `on_panic` runs after the warning — sending the failure result that
-/// clears the UI's in-flight tracking (loading state, `inflight_loads`,
+/// clears the UI's in-flight tracking (the pane loader's wait and running loads,
 /// `history_inflight`), which would otherwise strand: the dispatchers retain a
 /// sender clone, so the channel never disconnects to signal the death.
 fn spawn_reporting(
@@ -2976,43 +2977,6 @@ fn select_accent() -> egui::Color32 {
 
 // ── App state ────────────────────────────────────────────────────────────
 
-/// The one in-flight foreground diff load: when the reader started waiting, and what
-/// the build is reporting back.
-///
-/// Both, together, because both are only meaningful while a load is running and both
-/// must stop being read the moment one is not: `Option<DiffLoadState>` is the whole
-/// "is a diff loading?" answer, where two parallel fields could disagree.
-struct DiffLoadState {
-    /// When the current RUN of loading began — preserved across re-dispatch, so a
-    /// burst of navigation is one wait rather than a series of fresh ones. What
-    /// `DIFF_PLACEHOLDER_DELAY` is measured against.
-    started: std::time::Instant,
-    /// What the running build writes into (`diff::DiffProgress`), read once a frame
-    /// by the placeholder. Shared with the worker, and with `inflight_loads` so a
-    /// bounce-back can adopt it.
-    progress: Arc<DiffProgress>,
-    /// Whether this load rebuilds the diff of the commit already on screen.
-    ///
-    /// Suppresses the "Loading diff…" placeholder: on a rebuild the outgoing diff is
-    /// the SAME commit in a different shape, so holding it says more than blanking
-    /// does, and pre-highlighting deliberately pushes these loads past the threshold
-    /// (measured 118–154ms) in order to arrive coloured. A commit switch still blanks —
-    /// there the outgoing content is a different commit.
-    ///
-    /// In here for the reason the two fields above are: it is meaningful only while a
-    /// load is running, and beside the `Option` as a bare `bool` it was a third thing
-    /// to reset in lockstep with them.
-    is_rebuild: bool,
-    /// The row this load is building — what `dispatch_commit_stats` leaves to the pane
-    /// (`supplied_by_pane`). Carried rather than read off the selection, which is a
-    /// different fact that merely coincides with it.
-    oid: git2::Oid,
-    /// The wait is on a prefetch warm the click adopted (`GitkApp::adopted_warm`), not
-    /// on a foreground build: `progress` is a fresh handle nothing writes into, so the
-    /// placeholder says the diff is being built in the background instead of a phase.
-    adopted: bool,
-}
-
 /// Drives the one-time deferral of the startup diff. `GitkApp::new` runs during
 /// window creation (eframe doesn't paint until the creator returns), so computing
 /// the first diff there blocks the window from appearing on a potentially slow,
@@ -3040,34 +3004,6 @@ struct ScrollMemory {
     /// were the same number.
     diff_row: usize,
     file_list_y: f32,
-}
-
-/// What a (re)load owes the diff pane's scroll state, decided from the key of the
-/// diff ON SCREEN and the oid being loaded — the single place that distinction is
-/// made, and pure so the pairing it enforces is testable without a `GitkApp`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum ScrollPlan {
-    /// Same commit, rebuilt content: a toolbar toggle, a config reload, the
-    /// virtual rows' refresh after a worktree edit. The remembered position is
-    /// older than what is on screen, and the live row offset now names a
-    /// different line — so capture an anchor and put the reader back on THEIR
-    /// line once the rebuild lands.
-    Anchor,
-    /// A different commit: queue its remembered position from `scroll_memory`.
-    /// Any pending anchor belongs to a diff being navigated away from — it is
-    /// cleared unconditionally above, in `load_selected_diff`, before this is
-    /// even matched on; this arm only queues the restore.
-    Restore,
-}
-
-impl ScrollPlan {
-    fn of(displayed: Option<git2::Oid>, wanted: git2::Oid) -> Self {
-        if displayed == Some(wanted) {
-            Self::Anchor
-        } else {
-            Self::Restore
-        }
-    }
 }
 
 /// A pending diff-pane scroll target, in whichever coordinate system the asker
@@ -3233,8 +3169,8 @@ struct GitkApp {
     file_list_scroll_to: Option<f32>,
     /// Where the diff pane was reading when a same-oid rebuild was dispatched:
     /// captured by `load_selected_diff` from the content still on screen, and
-    /// consumed by `apply_loaded_diff` once the rebuilt content is installed.
-    /// Tagged with the oid it was measured against — `apply_loaded_diff` checks
+    /// consumed by `show_installed` once the rebuilt content is installed.
+    /// Tagged with the oid it was measured against — `show_installed` checks
     /// the tag and drops a mismatched anchor instead of resolving it against the
     /// wrong diff's lines. The tag is load-bearing, not belt-and-braces: `selected`
     /// can move without going through `load_selected_diff` at all
@@ -3442,30 +3378,6 @@ struct GitkApp {
     /// The speculative bounds, resolved once so the prefetch pool and the
     /// diff-load worker cannot disagree about what is too big to keep.
     prefetch_budget: PrefetchBudget,
-    current_diff_key: Option<DiffCacheKey>, // key the live diff_lines was built under (None ⇒ empty pane; virtual rows get a content-keyed one)
-    /// The content on screen is no longer a valid answer for `current_diff_key`.
-    ///
-    /// `current_diff_key` answers "which diff is on screen"; this answers "is what is
-    /// on screen still right for it", and the two are genuinely different questions
-    /// whenever a build OUTCOME the key does not record has been invalidated. There is
-    /// one such outcome: a diff that fell back to raw content because a driver overran
-    /// `TEXTCONV_TIMEOUT`, after `handle_git_reload` re-arms the latch.
-    ///
-    /// Expressing that by clearing `current_diff_key` — which does make both early
-    /// returns miss — lies to five other readers of that field, and two of them bite
-    /// immediately: `awaiting_first_diff` is `current_diff_key.is_none() && a load is in
-    /// flight`, documented as only ever true at startup, so both speculative pools stand
-    /// down for the whole rebuild — on the one frame that just invalidated the stats map
-    /// and told the pool to retry `unconverted`; and `ScrollPlan::of(None, oid)` answers
-    /// `Restore` rather than `Anchor`, while `stash_current_diff` takes the now-`None`
-    /// key and so never saved the live position, throwing the reader to a stale
-    /// remembered row on every `.git` write. Putting `textconv_failed` in
-    /// `DiffCacheKey` is the other route and is worse: a failed diff is never cached or
-    /// stored, so it would be key material nothing ever looks up, and it would break
-    /// `key_is_current` for worker results that cannot know the flag.
-    ///
-    /// Cleared by `set_diff_content`, which is where content and key are set together.
-    diff_content_stale: bool,
     prewarm_rx: Option<mpsc::Receiver<Arc<Highlighter>>>, // startup-prewarmed highlighter, until installed
     /// The long-lived `gitkay-highlight` thread (see `HighlightService`); `None` when it
     /// could not be spawned or has gone, and a pass then gets a thread of its own.
@@ -3511,26 +3423,9 @@ struct GitkApp {
     // placeholder until the result lands (see load_selected_diff / dispatch_diff_load).
     diff_load_tx: mpsc::Sender<DiffLoadResult>, // worker → UI: the selected commit's finished diff
     diff_load_rx: mpsc::Receiver<DiffLoadResult>,
-    diff_load_epoch: Epoch, // bumped per selection; supersedes older diff-load workers + results
-    /// The foreground diff loads running right now, each with the progress handle
-    /// its worker reports into — so a re-dispatch for a tracked key (bouncing back to
-    /// a commit whose load never finished) skips spawning a duplicate and adopts both
-    /// the worker and what it has to say, rather than restarting the build and
-    /// resetting the display (see `dispatch_diff_load` / the drain's `awaiting` rule).
-    /// Sound because every diff-load worker exit path reports a `DiffLoadResult`
-    /// (normal, failed, superseded bail, panic), so the drain always clears the entry.
-    /// Real commits only; a virtual row's key moves under it.
-    inflight_loads: HashMap<DiffCacheKey, Arc<DiffProgress>>,
-    /// The key whose prefetch warm the reader's click adopted instead of building it
-    /// again (`dispatch_diff_load`). Watched by `drain_worker_results`: if the warm's
-    /// claim goes without its result being installed, the foreground load is
-    /// dispatched after all. Cleared by `load_selected_diff` when the reader left it
-    /// (and `unadopt_warm`ed there) — a key moved in span fields alone has not left it,
-    /// and `dispatch_diff_load` re-adopts it under this key — and by every end of the
-    /// wait, which all go through `end_wait` (an install, a failed load, no selection,
-    /// the diff already on screen). It keeps the key the warm was CLAIMED under, which a
-    /// span-settings reload may since have moved the current key away from.
-    adopted_warm: Option<DiffCacheKey>,
+    /// The diff pane's wait: which diff it shows, which it waits for, and what becomes
+    /// of each diff that finishes (`pane_loader`).
+    pane: PaneLoader,
     /// Background history loads (lazy-load extension + watcher rebuild). Results
     /// return over this channel; `history_epoch` supersedes stale ones; the
     /// in-flight flag stops the scroll trigger from re-dispatching every frame.
@@ -3538,13 +3433,6 @@ struct GitkApp {
     history_load_rx: mpsc::Receiver<HistoryResult>,
     history_epoch: Epoch,
     history_inflight: bool,
-    // A diff-load worker is in flight iff this is `Some` — the single source of truth
-    // (no separate bool to keep in sync). Carries when the current load began, so the
-    // "Loading diff…" placeholder can be delayed past DIFF_PLACEHOLDER_DELAY, and what
-    // that build is reporting, so the placeholder can say more than "…". Cleared to
-    // None when a load applies, fails, or is cancelled — one field, so the clock and
-    // the report cannot outlive each other.
-    diff_load: Option<DiffLoadState>,
     egui_ctx: egui::Context, // stored Context handle so workers can request a repaint
     /// Applies run off the frame loop (a large file's diff regeneration is not
     /// frame-budget work) and one at a time — the menus disable while in flight.
@@ -3838,57 +3726,6 @@ fn loading_diff_text(
     s
 }
 
-/// Whether an adopted warm ended without delivering: its claim had gone by the time
-/// this frame looked (read BEFORE the drain, so a result sent before the claim's
-/// release has been drained), and the reader is still waiting on it
-/// (`waits_on_adopted`).
-///
-/// The ordering is the whole argument. Every warm path sends its `WarmResult` before
-/// its claim is released (the prefetch tests pin it, per path), and the UI reads
-/// "claim gone" before it drains `prefetch_rx`, deciding only after (`drain_warms`).
-/// So a claim seen gone means the result — if there was one — has been drained, and
-/// either installed, which ends the wait, or found unusable. Reading the claim AFTER
-/// the drain instead would race: a warm sending and releasing between the drain and
-/// the read would look undelivered, and its key would be built a second time.
-const fn adopted_warm_undelivered(claim_gone_before_drain: bool, still_waiting: bool) -> bool {
-    claim_gone_before_drain && still_waiting
-}
-
-/// Whether the reader is still waiting on the warm adopted for `oid`: the armed load is
-/// an adopted one for that row, and that row is still selected.
-///
-/// Read off the load state, never off the key. A span-settings reload (theme, syntax
-/// on/off, `[diff.languages]`) moves the current key without dispatching anything, so
-/// the adopted wait carries on under a key `awaiting` no longer matches — and the
-/// fallback, asking `awaiting`, would leave the placeholder up for good.
-fn waits_on_adopted(
-    load: Option<&DiffLoadState>,
-    selected: Option<git2::Oid>,
-    oid: git2::Oid,
-) -> bool {
-    load.is_some_and(|l| l.adopted && l.oid == oid) && selected == Some(oid)
-}
-
-/// Whether an arriving result for `key` is the diff the reader is waiting on: a load is
-/// armed, its row is selected, and `key` differs from the `current` key at most in span
-/// fields. A span-settings reload (theme, syntax on/off, grammar map) moves the current
-/// key under a waiting load without dispatching anything, so exact equality left it
-/// neither installed nor cached — the installers `respan` the key and blank the spans
-/// instead (`GitkApp::rekey_for_install`).
-///
-/// Deliberately blind to WHICH row the armed load is for: during the search debounce row
-/// X's load is armed when a stale result for the newly selected row Y lands, and
-/// installing Y is right — `install` supersedes X's worker, so X's result is cached
-/// instead of flashing in over Y. Requiring the load's own row cached Y and let X install.
-fn awaits(
-    load_armed: bool,
-    selected: Option<git2::Oid>,
-    key: &DiffCacheKey,
-    current: &DiffCacheKey,
-) -> bool {
-    load_armed && selected == Some(key.oid) && spans_alone_moved(key, current)
-}
-
 /// The foreground drain's line for a result that computed but never reached the
 /// screen — repeats of it are the duplicate-work signal.
 fn log_superseded_result(key: &DiffCacheKey, data: &DiffData) {
@@ -3905,223 +3742,17 @@ fn log_failed_build_not_cached(oid: git2::Oid) {
     log::debug!("diff cache: not keeping {oid} — the build failed");
 }
 
-/// Where a finished diff came from — the one difference between the two drains that
-/// the arrival decision needs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ArrivalSource {
-    /// A diff-load worker's result; `current_epoch` = its epoch is the latest dispatch.
-    Foreground { current_epoch: bool },
-    /// A prefetch warm; `cacheable` = false for an adopted oversized/unconverted row
-    /// (`WarmResult::cacheable`).
-    Warm { cacheable: bool },
-}
-
-/// What a drain knows about one finished diff, gathered before `arrival` decides it.
-/// A struct rather than loose `bool`s, which would be easy to transpose at the two
-/// call sites and trip `clippy::fn_params_excessive_bools` besides.
-#[derive(Clone, Copy, Debug)]
-struct ArrivalFacts {
-    source: ArrivalSource,
-    /// Rows arrived (a warm always has them; a foreground `None` is a bail or failure).
-    has_data: bool,
-    /// `DiffData::build_failed` on the rows that arrived.
-    build_failed: bool,
-    /// `GitkApp::awaiting(&key)` — the reader is waiting on exactly this row (modulo
-    /// span fields). The foreground drain asks it only for a stale epoch, as every row
-    /// that reads it is already decided for a current one.
-    awaited: bool,
-    /// `GitkApp::key_is_current(&key)` — EXACT, span fields included (caching a
-    /// span-stale result would keep blanked spans the band then never re-colours).
-    key_current: bool,
-    real_commit: bool,
-    /// The diff on screen is this key (`current_diff_key == Some(key)`).
-    shown: bool,
-    /// The LRU already holds this key (don't clobber a possibly coloured entry).
-    /// Consulted for foreground results only.
-    cached: bool,
-}
-
-/// What a drain does with a finished diff.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Arrival {
-    /// The reader's diff: `GitkApp::install` it.
-    Install,
-    /// A useful neighbour: `cache_diff`.
-    Cache,
-    /// The reader's diff, and there is none to show: stop the spinner, stash what is on
-    /// screen and blank the pane, so re-selecting the row retries.
-    ClearPane,
-    /// An adopted foreground worker bailed before computing: dispatch a fresh load.
-    Redispatch,
-    /// Nothing to do but log why.
-    Drop(DropReason),
-}
-
-/// Why `arrival` dropped a finished diff. Decided by the table and nowhere else, so a
-/// drain logs from the reason rather than re-deriving it from the facts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DropReason {
-    /// Row 4b: a superseded foreground result that is no cache entry (a virtual row, a
-    /// stale key, the key on screen, or one already cached).
-    Superseded,
-    /// Row 7: a superseded foreground worker that reported no rows (a bail or failure).
-    Bailed,
-    /// Row 10: an adopted warm the reader left before it was delivered, or whose
-    /// diff-shaping settings moved under it.
-    Uncacheable,
-    /// Row 11: built under settings that have since moved; the key can never be hit.
-    StaleKey,
-    /// Row 12: the warm's key is the one on screen.
-    Shown,
-    /// Rows 4a and 13: a cache entry but for the failed build.
-    BuildFailed,
-}
-
-/// Every finished diff — a foreground `DiffLoadResult` or a prefetch `WarmResult` — is
-/// decided here, by one table; the drains only gather the facts and act on the answer.
-/// First match wins:
-///
-/// | # | Source | Condition | → |
-/// |---|---|---|---|
-/// | 1 | Fg | rows, `!build_failed`, `current_epoch \|\| awaited` | `Install` |
-/// | 2 | Fg | rows, `build_failed`, `current_epoch \|\| awaited` | `ClearPane` |
-/// | 3 | Fg | rows, `real_commit && key_current && !shown && !cached && !build_failed` | `Cache` |
-/// | 4a | Fg | rows, row 3 but `build_failed` | `Drop(BuildFailed)` |
-/// | 4b | Fg | rows, otherwise | `Drop(Superseded)` |
-/// | 5 | Fg | no rows, `current_epoch` | `ClearPane` |
-/// | 6 | Fg | no rows, `awaited` | `Redispatch` |
-/// | 7 | Fg | no rows, otherwise | `Drop(Bailed)` |
-/// | 8 | Warm | `awaited`, `build_failed` | `ClearPane` |
-/// | 9 | Warm | `awaited` | `Install` |
-/// | 10 | Warm | `!cacheable` | `Drop(Uncacheable)` |
-/// | 11 | Warm | `!key_current` | `Drop(StaleKey)` |
-/// | 12 | Warm | `shown` | `Drop(Shown)` |
-/// | 13 | Warm | `build_failed` | `Drop(BuildFailed)` |
-/// | 14 | Warm | otherwise | `Cache` |
-///
-/// Why the rows are what they are:
-/// - 1: data-affecting settings always re-dispatch (bumping the epoch), so a
-///   current-epoch result's ROWS are valid and only its span fields can lag — the
-///   install re-keys. It installs whatever is selected: during a search debounce the
-///   latest dispatch installs while another row is selected. A stale-epoch result is
-///   installed only when awaited: the reader bounced back and the dispatch adopted the
-///   still-running worker (`dispatch_diff_load`).
-/// - 2 and 8: an error is not an answer. Installed, the empty diff became the shown
-///   key, and `load_selected_diff`'s identical-key return then refused every retry.
-///   Clearing leaves no key on screen, so re-selecting the row rebuilds it. Row 8
-///   deliberately does not bump the epoch: a still-running foreground duplicate of the
-///   same key stays current, so its good result can install — a free retry.
-/// - 3: superseded work is still a valid cache entry — but only for a real commit (a
-///   virtual row's content-keyed result may already be stale; the range row is left
-///   out too), under a key that is current EXACTLY (a stale-keyed one could never be
-///   hit), not the key on screen (the displayed diff is moved out of the LRU, so this
-///   would be a second copy beside it), not over an existing entry (which may already
-///   be coloured), and not a failed build (`cache_diff` refuses one anyway).
-/// - 4a and 13: a failed build is the one thing keeping it out of the cache, which is
-///   the reason worth logging; any other reason (4b, 10–12) outranks it.
-/// - 5: keeping the previous diff would misattribute it to the selected row.
-/// - 6: the adopted worker bailed pre-compute and nothing else will deliver this diff.
-///   No loop: the fresh load is current-epoch, so its failure takes row 5.
-/// - 9: the warm beat (or was adopted instead of) the foreground job. Installed even
-///   when uncacheable — that is an adopted oversized/unconverted row, sent only so the
-///   reader who adopted it gets it.
-/// - 10: only an adopted warm is sent uncacheable; the reader left before delivery, so
-///   it was never meant for the cache.
-/// - 11: settings, theme or the grammar map moved while it built; the key can never be
-///   hit. Covers the spans too — the grammar map is in the key.
-/// - 12: `load_selected_diff` owns the key on screen.
-/// - 14: unlike row 3, `cached` is not consulted — a warm overwrites an existing entry,
-///   because a warm is never less coloured than a superseded foreground copy: the pool
-///   colours it speculatively before delivery, where a foreground build colours at most
-///   a pre-highlight window.
-const fn arrival(f: ArrivalFacts) -> Arrival {
-    match f.source {
-        ArrivalSource::Foreground { current_epoch } => {
-            if !f.has_data {
-                if current_epoch {
-                    Arrival::ClearPane
-                } else if f.awaited {
-                    Arrival::Redispatch
-                } else {
-                    Arrival::Drop(DropReason::Bailed)
-                }
-            } else if current_epoch || f.awaited {
-                if f.build_failed {
-                    Arrival::ClearPane
-                } else {
-                    Arrival::Install
-                }
-            } else if f.real_commit && f.key_current && !f.shown && !f.cached {
-                if f.build_failed {
-                    Arrival::Drop(DropReason::BuildFailed)
-                } else {
-                    Arrival::Cache
-                }
-            } else {
-                Arrival::Drop(DropReason::Superseded)
-            }
-        }
-        ArrivalSource::Warm { cacheable } => {
-            if f.awaited {
-                if f.build_failed {
-                    Arrival::ClearPane
-                } else {
-                    Arrival::Install
-                }
-            } else if !cacheable {
-                Arrival::Drop(DropReason::Uncacheable)
-            } else if !f.key_current {
-                Arrival::Drop(DropReason::StaleKey)
-            } else if f.shown {
-                Arrival::Drop(DropReason::Shown)
-            } else if f.build_failed {
-                Arrival::Drop(DropReason::BuildFailed)
-            } else {
-                Arrival::Cache
-            }
-        }
-    }
-}
-
 /// `highlight_settled` after `GitkApp::install`: unsettled while
 /// `ensure_diff_highlighted` has yet to look at the diff now on screen
 /// (`needs_highlight`), and otherwise unchanged.
 ///
 /// Not a plain `false`: an install that kept the on-screen copy of an identical key
-/// (`install_preferring_cache`) swaps nothing and leaves `diff_needs_highlight` clear,
+/// (`Installed::Kept`) swaps nothing and leaves `diff_needs_highlight` clear,
 /// so `ensure_diff_highlighted` returns at its first line and never writes `true` back
 /// — the band would stay shut until some later install. When it IS set, that call's
 /// first statement is `highlight_settled = true`, so the band waits one frame at most.
 const fn settled_after_install(settled: bool, needs_highlight: bool) -> bool {
     settled && !needs_highlight
-}
-
-/// One frame's prefetch drain, as `drain_warms` needs to see it. A trait so the frame
-/// order can be driven by a scripted warm in the tests; `GitkApp` is the only real
-/// implementation.
-trait WarmDrain {
-    type Warm;
-    /// An adopted warm's claim is gone. `false` when nothing is adopted.
-    fn adopted_claim_gone(&self) -> bool;
-    /// The next result in the channel, if one has arrived.
-    fn next_warm(&mut self) -> Option<Self::Warm>;
-    /// Install, cache or drop one result.
-    fn take_warm(&mut self, warm: Self::Warm);
-    /// The reader is still waiting on the adopted warm. `false` when nothing is adopted.
-    fn waiting_on_adopted(&self) -> bool;
-}
-
-/// Read the adopted claim, drain every arrived warm, then decide: `true` when the
-/// adopted warm ended undelivered and the foreground load has to be dispatched.
-///
-/// The order is the correctness argument (`adopted_warm_undelivered`), which is why it
-/// lives here once rather than spread across the drain.
-fn drain_warms(d: &mut impl WarmDrain) -> bool {
-    let claim_gone = d.adopted_claim_gone();
-    while let Some(warm) = d.next_warm() {
-        d.take_warm(warm);
-    }
-    adopted_warm_undelivered(claim_gone, d.waiting_on_adopted())
 }
 
 fn show_toast(
@@ -4317,7 +3948,7 @@ impl GitkApp {
         // re-decides it for the list it brings.
         let diff_lines: Arc<DiffLines> = Arc::default();
         let diff_files: Arc<Vec<FileEntry>> = Arc::default();
-        let current_diff_key: Option<DiffCacheKey> = None;
+        let inflight_diffs = InflightKeys::default();
 
         // Watch .git for changes — refs, HEAD, index (see make_git_watcher).
         let needs_reload = Arc::new(AtomicBool::new(false));
@@ -4498,8 +4129,6 @@ impl GitkApp {
             },
             diff_drivers,
             prefetch_budget,
-            current_diff_key,
-            diff_content_stale: false,
             prewarm_rx,
             highlight_service,
             prefetch_tx,
@@ -4508,9 +4137,8 @@ impl GitkApp {
             prefetched_gen: 0,
             // Empty, so the first frame always dispatches.
             prefetched_view: 0..0,
-            inflight_diffs: Arc::default(),
-            inflight_loads: HashMap::new(),
-            adopted_warm: None,
+            pane: PaneLoader::new(Arc::clone(&inflight_diffs)),
+            inflight_diffs,
             highlight_settled: true,
             // Empty until the panel has rendered once, NOT a generous estimate: the
             // band is derived from this length, so an over-guess is tripled. The old
@@ -4525,8 +4153,6 @@ impl GitkApp {
             commit_list_cfg,
             diff_load_tx,
             diff_load_rx,
-            diff_load_epoch: Epoch::default(),
-            diff_load: None,
             history_load_tx,
             history_load_rx,
             history_epoch: Epoch::default(),
@@ -4902,80 +4528,48 @@ impl GitkApp {
     /// so a large diff or rename/copy detection never freezes the window. Takes no
     /// repo: the common paths (cache hit, worker dispatch) don't need one, and the rare
     /// synchronous fallback discovers it lazily — so navigation costs no `discover`.
+    ///
+    /// What to load is the pane loader's answer (`PaneLoader::select`); this carries
+    /// it out, and owns the order: the scroll plan BEFORE the synchronous cache hit.
     fn load_selected_diff(&mut self) {
         // A directly-requested load supersedes any debounced search load still
         // pending — left armed, the timer would fire after e.g. a click and
         // re-enter here for the same selection, cancelling that click's
-        // in-flight load through the early-return path's epoch bump.
+        // in-flight load through the identical-key return's supersession.
         self.deferred_diff_load_at = None;
-        // If the reader LEFT the diff an adopted warm is building — the selection moved,
-        // or its key moved in anything diff-shaping — the warm goes back to being
-        // speculative, or it would keep skipping colour and shipping an oversized row
-        // nobody waits for to the UI thread to be freed there. A return to the row
-        // re-adopts it. Still the same diff — the same key, or one a span-settings
-        // reload moved in span fields alone (`spans_alone_moved`, the rule `awaits`
-        // installs its result by) — it stays adopted, and the dispatch below waits on
-        // it again rather than building the same diff a second time. Not unadopted in
-        // between either: the warm would see an instant in which nobody had adopted it.
-        let left = self.adopted_warm.as_ref().is_some_and(|adopted| {
-            !self
-                .selected_oid()
-                .is_some_and(|oid| spans_alone_moved(adopted, &self.diff_cache_key(oid)))
-        });
-        if left && let Some(adopted) = self.adopted_warm.take() {
-            unadopt_warm(&self.inflight_diffs, &adopted);
-        }
-        // Already showing this exact diff (same commit + options)? Then there's nothing
-        // to load. Two cases converge here: a reload/refresh of the unchanged current
-        // commit (e.g. a fetch/rebase debounce), and navigating back to the on-screen
-        // commit after overshooting to one that's still loading. In the latter, cancel
-        // that abandoned load (bump the epoch, drop the loading state) so its result
-        // can't replace what's on screen. Skipping the reload is safe exactly when the
-        // key pins the content: a real commit's oid does, and the range row's endpoints
-        // do — a rebuild that moved them (HEAD moving under `main..`) rebuilds the row
-        // with new ones, so the key differs and this doesn't fire. A working-tree row's
-        // stored key carries a content hash while diff_cache_key leaves it 0 here, so
-        // its key never matches and it always refreshes. Return without queueing any
-        // scroll restore so the user keeps their live position.
-        let sel = self.selected.filter(|&s| s < self.commits.len());
-        if let Some(oid) = self.selected_oid()
-            && self.shows_current(&self.diff_cache_key(oid))
-        {
-            if self.end_wait(None) {
-                self.diff_load_epoch.bump();
-            }
-            // Drop any restore target queued for the abandoned navigation — left
-            // pending, it would fire against this diff once the load state clears
-            // and yank it to the *other* commit's remembered position. Same for a
-            // pending anchor: it was measured against content this call is
-            // declining to replace.
-            self.diff_scroll_to = None;
-            self.file_list_scroll_to = None;
-            self.pending_anchor = None;
-            return;
-        }
-
-        // A new diff invalidates any pending scroll targets: a same-frame PageUp/Down
-        // queued against the outgoing diff, or a superseded selection's restore. The
-        // incoming commit's own restore is queued below once its oid is known; the
-        // outgoing diff keeps its scroll position while a fast load is in flight (the
-        // render path doesn't consume targets mid-load).
+        let select = self.pane.select(self.selected_oid(), &self.key_basis());
+        // Every answer invalidates the pending scroll targets. Already on screen: a
+        // restore queued for an abandoned navigation would fire against this diff once
+        // the wait clears and yank it to the OTHER commit's remembered position, and a
+        // pending anchor was measured against content this call declines to replace —
+        // so return without queueing anything and the reader keeps their live position.
+        // A new diff: a same-frame PageUp/Down queued against the outgoing diff, or a
+        // superseded selection's restore. The incoming commit's own restore is queued
+        // below; the outgoing diff keeps its scroll position while a fast load is in
+        // flight (the render path doesn't consume targets mid-load).
         self.diff_scroll_to = None;
         self.file_list_scroll_to = None;
         self.pending_anchor = None;
-
-        let Some(sel) = sel else {
-            // No selection: supersede any in-flight load, stash the outgoing diff for a
-            // later revisit, and clear the pane.
-            self.diff_load_epoch.bump();
-            self.end_wait(None);
-            self.stash_current_diff();
-            self.clear_diff_pane();
-            return;
+        let (key, plan, may_hit_cache) = match select {
+            Select::Shown => return,
+            Select::Cleared { outgoing } => {
+                // No selection: stash the outgoing diff for a later revisit, and
+                // clear the pane.
+                self.stash_current_diff(outgoing);
+                self.clear_diff_pane();
+                return;
+            }
+            Select::Load {
+                key,
+                plan,
+                may_hit_cache,
+            } => (key, plan, may_hit_cache),
         };
-
-        let oid = self.commits[sel].oid;
-        log::debug!("select: commit {oid} (#{sel})");
+        let oid = key.oid;
+        log::debug!(
+            "select: commit {oid} (#{})",
+            self.selected.unwrap_or_default()
+        );
         // Queue the scroll restore for the incoming commit, or anchor the
         // outgoing one. On a COMMIT SWITCH the remembered position (saved by
         // stash_current_diff when it was last replaced) is right, and an
@@ -4987,10 +4581,8 @@ impl GitkApp {
         // reader actually is and resolve it back after the rebuild.
         //
         // Capturing HERE, ahead of the synchronous cache-hit install below, is
-        // load-bearing: that branch calls apply_loaded_diff in this same call, so
-        // a reordering would leave every cache-hit rebuild resolving a stale or
-        // absent anchor.
-        let plan = ScrollPlan::of(self.current_diff_key.as_ref().map(|k| k.oid), oid);
+        // load-bearing: that branch installs in this same call, so a reordering
+        // would leave every cache-hit rebuild resolving a stale or absent anchor.
         match plan {
             ScrollPlan::Restore => {
                 let mem = self.scroll_memory.get(&oid);
@@ -5019,18 +4611,13 @@ impl GitkApp {
                 .map(|a| (oid, a));
             }
         }
-        // Identical for the synchronous hit-install and the async miss-dispatch below, so
-        // build the cache key once here.
-        let key = self.diff_cache_key(oid);
 
         // Key already complete: a cache hit installs synchronously — no worker, no
         // placeholder (neighbours are usually prefetched, so this is the common path).
         // The range row qualifies alongside real commits, and it is the row that gains
         // most: without it, every revisit regenerates a patch for every file the range
         // touched.
-        if !CommitKind::of(oid).content_hashed_after_diff()
-            && let Some(data) = self.diff_cache.remove(&key)
-        {
+        if may_hit_cache && let Some(data) = self.diff_cache.remove(&key) {
             log::debug!(
                 "perf: diff cache hit ({} lines) for {oid}",
                 data.lines.len()
@@ -5051,13 +4638,13 @@ impl GitkApp {
         self.dispatch_diff_load(key, scope, plan == ScrollPlan::Anchor);
     }
 
-    /// Move the currently-displayed diff into the cache under its stored key (a move,
-    /// not a clone) so a later revisit restores it — content and spans — instantly.
-    /// A no-op when nothing is displayed (e.g. after the pane blanked to a placeholder).
-    /// Real commits are keyed by their immutable oid; the virtual uncommitted/staged
-    /// entries by a content hash.
-    fn stash_current_diff(&mut self) {
-        if let Some(key) = self.current_diff_key.take() {
+    /// Move the diff the pane showed — `outgoing`, which the pane loader just handed
+    /// over — into the cache under its key (a move, not a clone) so a later revisit
+    /// restores it, content and spans, instantly. A no-op when nothing was displayed
+    /// (e.g. after the pane blanked to a placeholder). Real commits are keyed by their
+    /// immutable oid; the virtual uncommitted/staged entries by a content hash.
+    fn stash_current_diff(&mut self, outgoing: Option<DiffCacheKey>) {
+        if let Some(key) = outgoing {
             // Remember where the outgoing diff was left (top row + sidebar offset) so
             // re-selecting this commit restores the position (see load_selected_diff).
             // Keyed by oid alone: a settings change reshapes the content, but the
@@ -5249,17 +4836,6 @@ impl GitkApp {
         reaper::dispose_all(self.diff_cache.insert(key, data, weight));
     }
 
-    /// Is `key`'s diff both the one on screen AND still a valid answer for it?
-    ///
-    /// The single question behind the two early returns that decline to rebuild —
-    /// `load_selected_diff`'s identical-key return and `install_preferring_cache`'s.
-    /// They have always had to agree; routing both through here is what lets a caller
-    /// invalidate the displayed content without reaching for `current_diff_key` and
-    /// taking its other five readers with it. See `diff_content_stale`.
-    fn shows_current(&self, key: &DiffCacheKey) -> bool {
-        !self.diff_content_stale && self.current_diff_key.as_ref() == Some(key)
-    }
-
     /// The driver fingerprint both halves of a diff key carry — the app's and the
     /// store's, which are one cell. See `diff_drivers`.
     fn drivers_fingerprint(&self) -> u64 {
@@ -5282,7 +4858,7 @@ impl GitkApp {
     /// for that row.
     ///
     /// One function for both sites that know a diff: `cache_diff`, for the diff being
-    /// replaced, and `apply_loaded_diff`, for the one arriving. Whether the diff may
+    /// replaced, and `show_installed`, for the one arriving. Whether the diff may
     /// speak for its row is `StatsLedger::diff_built`'s rule; this only reads off the
     /// key what the diff was built under.
     ///
@@ -5298,76 +4874,11 @@ impl GitkApp {
             .diff_built(key.oid, built_under(key), diff::built_stats(data));
     }
 
-    /// True when `key` still matches the current settings/theme for its oid — the rule
-    /// both result drains apply to keep stale-settings keys out of the LRU (such a key
-    /// could never be hit again and would only bloat the cache).
-    fn key_is_current(&self, key: &DiffCacheKey) -> bool {
-        *key == self.diff_cache_key(key.oid)
-    }
-
-    /// True when the UI is sitting in the loading state waiting for exactly this
-    /// diff: a load is armed, the selected commit is the key's oid, and the key
-    /// matches the current one up to span fields (`awaits`). The drains install an arriving result
-    /// that passes this — current epoch or not — which is what lets a re-selection
-    /// adopt an in-flight worker instead of stacking a duplicate. Real commits
-    /// only: a virtual key is content-keyed, so two computes of it aren't "the
-    /// same diff" and those always take a fresh worker.
-    fn awaiting(&self, key: &DiffCacheKey) -> bool {
-        is_real_commit(key.oid)
-            && awaits(
-                self.diff_load.is_some(),
-                self.selected_oid(),
-                key,
-                &self.diff_cache_key(key.oid),
-            )
-    }
-
-    /// The key a finished diff installs under, re-derived from CURRENT state, with
-    /// `data`'s spans blanked when they were coloured under settings that have moved.
-    ///
-    /// The dispatch-time `key` pins theme/enabled/the grammar map — a config reload of
-    /// those while the build ran (which bumps only the highlight generation, not the
-    /// load epoch, and dispatches nothing) would otherwise install (and later stash)
-    /// under the stale key, serving wrong-theme spans on a later revisit. Callers
-    /// install only results whose ROWS are still current: a foreground result of the
-    /// current epoch (data-affecting changes always re-dispatch), or an adopted warm
-    /// whose key moved in span fields alone (`spans_alone_moved`).
-    ///
-    /// The spans: the re-key used to rest on "the diff data itself is
-    /// theme-independent" — true before pre-highlighting existed, false now that a
-    /// same-oid rebuild's worker can bake spans under the highlighter it captured at
-    /// dispatch time (`PreHighlight`, see `dispatch_diff_load`), and a warm can arrive
-    /// coloured. If a live config reload's theme branch raced that build, `data`'s
-    /// spans were coloured under `key`'s theme/enabled/grammar map but are about to be
-    /// installed under the fresh key's — wrong colours that `pending_files` would then find
-    /// nothing to re-do for, and that would get cached under the new key. Blank them
-    /// exactly like `handle_config_reload`'s own re-highlight reset does for the live
-    /// diff (`self.diff_spans.take_all()`) so the post-install pass recolours from
-    /// scratch — same mechanism, applied to the arriving result instead of the field.
-    fn rekey_for_install(&self, key: &DiffCacheKey, data: &mut DiffData) -> DiffCacheKey {
-        // Span fields from now, everything else from what the result was built under
-        // (`respan`): a result's rows are its own key's diff, whatever the toolbar says.
-        let fresh = finalize_diff_key(
-            respan(key, &self.diff_cache_key(key.oid)),
-            CommitKind::of(key.oid),
-            data,
-        );
-        if spans_outlived(key, &fresh) {
-            reaper::dispose(data.spans.take_all());
-        }
-        fresh
-    }
-
-    /// Whether the reader is still waiting on the warm adopted for `oid`
-    /// (`waits_on_adopted`, over this app's load state and selection).
-    fn waiting_on_adopted_warm(&self, oid: git2::Oid) -> bool {
-        waits_on_adopted(self.diff_load.as_ref(), self.selected_oid(), oid)
-    }
-
-    /// Swap `key`/`data` in as the displayed diff and run the install tail every
+    /// Swap `data` in as the displayed content and run the install tail every
     /// installer needs: reset the scroll top, rebuild the file-list rows, resize the
-    /// h-scroll, and (re)arm highlighting.
-    fn set_diff_content(&mut self, key: Option<DiffCacheKey>, data: DiffData) {
+    /// h-scroll, and (re)arm highlighting. Which diff it is — its key — the pane
+    /// loader has already recorded.
+    fn set_diff_content(&mut self, data: DiffData) {
         // Word-diff emphasis fills lazily per viewport (ensure_visible_word_emphasis)
         // at the top of each frame — an install later in a frame (a drain, a
         // mid-render cache-hit click) renders once before that pass sees the new
@@ -5407,8 +4918,6 @@ impl GitkApp {
             std::mem::replace(&mut self.diff_files, files),
             std::mem::replace(&mut self.diff_emphasis, diff::RowEmphasis::blank(rows)),
         ));
-        self.current_diff_key = key;
-        self.diff_content_stale = false;
         self.diff_viewport.reset_top();
         let swap = t_swap.elapsed();
         let t_layout = std::time::Instant::now();
@@ -5424,176 +4933,74 @@ impl GitkApp {
         }
     }
 
-    /// The reader's wait is over: no load is armed any more, and so no warm is adopted
-    /// either (`end_adoption`, with `installed` the diff now on screen, if the wait
-    /// ended in one). `true` when a load was armed.
-    ///
-    /// The ONE place the loading state is cleared, so no way of ending a wait can leave
-    /// a warm adopted behind it — which the identical-key return of
-    /// `install_preferring_cache` once did, clearing the load alone: the warm kept
-    /// skipping colour and shipping oversized rows to the UI thread for a reader who was
-    /// no longer waiting on anything.
-    fn end_wait(&mut self, installed: Option<&DiffCacheKey>) -> bool {
-        let armed = self.diff_load.take().is_some();
-        self.end_adoption(installed);
-        armed
-    }
-
-    /// The wait on an adopted warm is over. A warm adopted for anything but the diff now
-    /// installed (`installed`) is unadopted — "the same diff" being the one
-    /// `spans_alone_moved` names, so a warm that installs re-keyed after a span-settings
-    /// reload is not released just after it delivered — so it goes back to colouring and to dropping
-    /// an oversized row on the worker instead of shipping it to the UI thread to be freed:
-    /// an install of the selected row can land while the adoption was for another key
-    /// (a stale result for a newly selected row during the search debounce).
-    fn end_adoption(&mut self, installed: Option<&DiffCacheKey>) {
-        if let Some(adopted) = self.adopted_warm.take()
-            && !installed.is_some_and(|key| spans_alone_moved(&adopted, key))
-        {
-            unadopt_warm(&self.inflight_diffs, &adopted);
-        }
-    }
-
-    /// `Arrival::ClearPane`: the reader's load ended with nothing to show. Stop the
-    /// spinner, stash what is on screen (a revisit is instant) and blank the pane, so
-    /// nothing is misattributed to the selected row and re-selecting it retries.
+    /// `Arrival::ClearPane`: the reader's load ended with nothing to show. End the wait
+    /// (`PaneLoader::fail`), stash what is on screen (a revisit is instant) and blank
+    /// the pane, so nothing is misattributed to the selected row and re-selecting it
+    /// retries.
     fn clear_failed_load(&mut self) {
-        // Nothing waits on an adopted warm once no load is armed: hand a still-running
-        // one back to the band (colour, drop an oversized row on the worker).
-        self.end_wait(None);
-        self.stash_current_diff();
+        let outgoing = self.pane.fail();
+        self.stash_current_diff(outgoing);
         self.clear_diff_pane();
     }
 
-    /// Clear the diff pane to empty (no current diff, no file rows). Callers that want
-    /// the outgoing diff preserved call `stash_current_diff` first.
+    /// Blank the diff pane's content (no file rows). Callers that want the outgoing
+    /// diff preserved stash it first; which diff the pane shows is the pane loader's.
     fn clear_diff_pane(&mut self) {
-        self.set_diff_content(None, DiffData::empty());
-    }
-
-    /// Install a finished diff (from the cache or a diff-load worker) as the current
-    /// one: stash the outgoing diff, then swap in the new content (`set_diff_content`).
-    /// Clears the loading state. A caller's `diff_scroll_to` (set after
-    /// `load_selected_diff`) survives an in-flight load and overrides the reset top
-    /// for the new diff.
-    fn apply_loaded_diff(&mut self, key: DiffCacheKey, data: DiffData) {
-        let oid = key.oid;
-        // Stash whatever was on screen (the previous commit kept visible during the
-        // load, or nothing if the pane already blanked to a placeholder) before it's
-        // replaced, so a later revisit restores it instantly.
-        self.stash_current_diff();
-        // What the reader actually waited, from the first dispatch of this run of
-        // loading (`DiffLoadState::started` survives re-dispatch) to the install. Only
-        // when the armed load is FOR this row: a cache hit installs over a load still
-        // armed for the row the reader just left, whose wait is not this diff's.
-        if let Some(load) = self.diff_load.as_ref().filter(|load| load.oid == oid) {
-            log::debug!(
-                "perf: diff shown {oid} ({} lines, {}) after {:?}",
-                data.lines.len(),
-                if load.is_rebuild { "rebuild" } else { "switch" },
-                load.started.elapsed()
-            );
-        }
-        self.end_wait(Some(&key));
-        // Harvest the INCOMING diff's numbers, not only the outgoing one's.
-        // `stash_current_diff` → `cache_diff` covers the diff being replaced, which
-        // left the SELECTED row — the one commit whose diff is guaranteed to exist —
-        // as the single row nothing harvested: `prefetch_targets` excludes the selected
-        // index and `dispatch_prefetch` excludes `current_diff_key`, so the band never
-        // warms it either. `run_stats_job` defers a costly row on the promise that its
-        // own diff supplies the line counts, so those cells stayed blank for as long as
-        // the row stayed selected, filling only once the reader navigated away. Worse,
-        // the deferral leaves `LineStats::NotAsked`, which the stats ledger reads as
-        // still owed — so `dispatch_commit_stats` never advanced past its visible-rows
-        // phase while that row was on screen and the band around it was never warmed.
-        // Rare while only `total_blob_bytes` could defer a row; ordinary once `driven`
-        // can, which is any commit touching one small archive.
-        //
-        // Same rule and same order as `cache_diff`'s harvest, refusal included: these
-        // numbers are a sum over the very `FileEntry` list the sidebar is about to
-        // draw, so they agree with the pane whether or not a conversion happened.
-        self.harvest_stats(&key, &data);
-        self.set_diff_content(Some(key), data);
-        // Put the reader back on the line they were reading, for a same-oid
-        // rebuild. Only when an anchor is actually pending: on a commit switch
-        // the caller set diff_scroll_to before the content arrived and the render
-        // preserves it across the in-flight load, so an unconditional write here
-        // would destroy the very restore it exists to perform. take() runs either
-        // way, so an anchor measured against a DIFFERENT oid than the one
-        // installing here (selection can move without a load — see
-        // `pending_anchor`'s doc comment) is dropped rather than left pending to
-        // fire against a later install.
-        if let Some((anchored, anchor)) = self.pending_anchor.take()
-            && anchored == oid
-        {
-            let row = resolve_anchor(&anchor, &self.diff_lines, &self.diff_files);
-            self.diff_scroll_to = Some(DiffScrollTo::Line(row));
-            // stash_current_diff just wrote the OUTGOING top row into
-            // scroll_memory, in the pre-rebuild coordinate system. Left there, it
-            // would undo this on the next navigate-away-and-back — the anchor is
-            // what makes that long-standing inconsistency reachable, so it is
-            // this change's to fix.
-            if let Some(mem) = self.scroll_memory.get_mut(&oid) {
-                mem.diff_row = row;
-            }
-        }
+        self.set_diff_content(DiffData::empty());
     }
 
     /// Put a finished diff on screen — the one way any source does it: the foreground
     /// drain, the prefetch drain (`Arrival::Install`) and `load_selected_diff`'s
     /// synchronous cache hit.
     ///
-    /// Re-keys it to current span state (`rekey_for_install`), supersedes every other
-    /// in-flight load, installs it (`install_preferring_cache`), and marks colouring
-    /// unsettled while `ensure_diff_highlighted` has yet to look at the diff (which also
-    /// covers a pending highlight with an unchanged diff). That last step is for the prefetch
-    /// band: an install can land after this frame's `ensure_diff_highlighted` (the
-    /// prefetch drain runs after it, and a cache hit from input can too), and with the
-    /// previous diff's `highlight_settled` still standing the band would dispatch in
-    /// the same frame, before the new diff's colour pass has started.
+    /// The pane loader re-keys it to current span state, supersedes every other
+    /// in-flight load and ends the wait (`PaneLoader::install`); `show_installed` moves
+    /// the content. Then colouring is marked unsettled while `ensure_diff_highlighted`
+    /// has yet to look at the diff (which also covers a pending highlight with an
+    /// unchanged diff). That last step is for the prefetch band: an install can land
+    /// after this frame's `ensure_diff_highlighted` (the prefetch drain runs after it,
+    /// and a cache hit from input can too), and with the previous diff's
+    /// `highlight_settled` still standing the band would dispatch in the same frame,
+    /// before the new diff's colour pass has started.
     fn install(&mut self, key: &DiffCacheKey, mut data: DiffData) {
-        let fresh = self.rekey_for_install(key, &mut data);
-        self.diff_load_epoch.bump();
-        self.install_preferring_cache(fresh, data);
+        let installed = self.pane.install(key, &mut data, &self.key_basis());
+        self.show_installed(installed, data);
         self.highlight_settled =
             settled_after_install(self.highlight_settled, self.diff_needs_highlight);
         self.egui_ctx.request_repaint();
     }
 
-    /// Install a freshly computed diff, but prefer an already-available copy of the
-    /// same key over the fresh one — the LIVE diff (a virtual-row reload recomputed
-    /// identical content while it was on screen), or a cache entry (a neighbour
-    /// prefetch warmed the same commit while the worker ran) — so its highlighting
-    /// is reused instead of re-tokenized.
-    fn install_preferring_cache(&mut self, key: DiffCacheKey, data: DiffData) {
-        // The single point where a freshly computed diff becomes the displayed
-        // one (a working-tree row never installs from the cache — load_selected_diff
-        // gates that on the key being complete), so it is also where a working-tree
-        // edit becomes visible to the stats column. Before the early return: an
-        // unchanged key is exactly the "content did not move" case, and it must
-        // still be recorded as seen.
+    /// The content half of an install the pane loader decided (`Installed`).
+    ///
+    /// The identical key already on screen keeps that copy — a virtual-row reload that
+    /// recomputed identical content while it was displayed — so its highlighting is
+    /// reused instead of re-tokenized. Otherwise an LRU copy of the same key is
+    /// preferred over the fresh one (a neighbour warm built the same commit while the
+    /// worker ran), the outgoing diff is stashed, and the new content swapped in; a
+    /// pending same-oid anchor then resolves against it.
+    fn show_installed(&mut self, installed: Installed, data: DiffData) {
+        // Told where a freshly computed diff installs, whichever copy ends up shown:
+        // the ledger evicts a virtual row whose content moved and counts this diff.
+        let key = installed.key();
         self.stats.pane_installed(
             key.oid,
             key.content,
-            built_under(&key),
+            built_under(key),
             diff::built_stats(&data),
         );
-        // Same key ⇒ same content (real commits are oid+settings-keyed; the range row
-        // carries an endpoint hash, the working-tree rows a diff hash), so keep the
-        // on-screen copy — spans and
-        // scroll position included — and just clear the loading state. Nothing
-        // moved, so a pending anchor has nothing to correct; dropping it here
-        // keeps consumption exhaustive rather than leaving one to fire later.
-        // Belt-and-braces, not load-bearing: this path returns without ever
-        // calling `apply_loaded_diff`, so an anchor left here would otherwise
-        // sit dangling until some LATER same-oid install consumed it — the oid
-        // tag alone can't catch that, since the oid would still match.
-        if self.shows_current(&key) {
-            self.end_wait(Some(&key));
-            self.pending_anchor = None;
-            reaper::dispose(data);
-            return;
-        }
+        let (key, outgoing, waited) = match installed {
+            Installed::Kept { .. } => {
+                // Measured against content that is not being replaced.
+                self.pending_anchor = None;
+                reaper::dispose(data);
+                return;
+            }
+            Installed::Replaces {
+                key,
+                outgoing,
+                waited,
+            } => (key, outgoing, waited),
+        };
         let data = match self.diff_cache.remove(&key) {
             Some(cached) => {
                 reaper::dispose(data);
@@ -5601,128 +5008,116 @@ impl GitkApp {
             }
             None => data,
         };
-        self.apply_loaded_diff(key, data);
-    }
-
-    /// Enter — or stay in — the loading state, reporting into `progress`.
-    ///
-    /// The start instant is PRESERVED across a re-dispatch, because a burst of
-    /// navigation is one wait to the reader: resetting it per dispatch would keep the
-    /// placeholder from ever appearing while they arrow through cold history. The
-    /// progress handle is replaced, the newest job being the one they are now waiting
-    /// on. One field, so no part can be armed without the rest.
-    ///
-    /// `is_rebuild` is likewise rewritten on every dispatch and not just the first of a
-    /// burst, so a load that changes character mid-flight is classified by its latest
-    /// dispatch.
-    fn arm_diff_load(
-        &mut self,
-        oid: git2::Oid,
-        progress: Arc<DiffProgress>,
-        is_rebuild: bool,
-        adopted: bool,
-    ) {
-        match &mut self.diff_load {
-            Some(state) => {
-                state.progress = progress;
-                state.is_rebuild = is_rebuild;
-                state.oid = oid;
-                state.adopted = adopted;
-            }
-            None => {
-                self.diff_load = Some(DiffLoadState {
-                    started: std::time::Instant::now(),
-                    progress,
-                    is_rebuild,
-                    oid,
-                    adopted,
-                });
-            }
-        }
-    }
-
-    /// Spawn a diff-load worker for `oid`, arm the loading state, and bump the epoch so
-    /// any in-flight worker (and any not-yet-applied result) is superseded. The previous
-    /// diff stays on screen until the result lands or the load outlives the placeholder
-    /// delay (see the render path). On thread-spawn failure, fall back to computing
-    /// synchronously so the diff still loads (accepting the old UI-thread stall in that
-    /// rare case).
-    fn dispatch_diff_load(&mut self, key: DiffCacheKey, scope: RowScope, same_oid_rebuild: bool) {
-        let epoch = self.diff_load_epoch.bump();
-        // A worker for this exact key is already in flight — the user bounced back
-        // to a commit whose load never finished. Don't stack an identical worker:
-        // stay in the loading state and adopt the in-flight result when it lands
-        // (the drain installs any arriving result the UI is `awaiting`, current
-        // epoch or not; a worker that bailed pre-compute reports `data: None` and
-        // the drain re-dispatches). The epoch bump above still supersedes workers
-        // for OTHER keys.
-        //
-        // The running worker's own progress handle is adopted with it — which is why
-        // `inflight_loads` holds one per key rather than being a bare set: a fresh
-        // handle here would park the placeholder on "comparing trees" for a build
-        // already most of the way through its files.
-        if is_real_commit(key.oid)
-            && let Some(running) = self.inflight_loads.get(&key).map(Arc::clone)
-        {
-            log::debug!("diff-load: adopt in-flight worker for {}", key.oid);
-            self.arm_diff_load(key.oid, running, same_oid_rebuild, false);
-            // The wait is on that worker now, not on a warm `load_selected_diff` kept.
-            // Accepted rare case: a warm kept across a span-only key move is released
-            // here. If that queued foreground worker then gives up before building and
-            // the drain re-dispatches, `adopt_warm(current key)` misses the warm (it is
-            // claimed under the old key) and the diff is built twice — accepted, because
-            // `try_claim` never lets a foreground and a warm hold the same key.
-            self.end_adoption(None);
-            return;
-        }
-        // A prefetch warm is already building this key, and it is one worth waiting
-        // for (`adopt_warm`: a single-blob row, where splitting the build gains
-        // nothing). Adopting it marks it so the warm side delivers it the moment it
-        // has it, uncoloured, rather than ranking it behind others — so no claim and
-        // no foreground job here. The wait ends when the drain installs that result,
-        // or, if the warm's claim goes without one, when the drain's fallback
-        // (`adopted_warm_undelivered`) dispatches the foreground load after all.
-        // Any other claim — a multi-delta warm, a cheap row — proceeds as below and
-        // accepts the duplicate.
-        //
-        // The warm is claimed under the key it was dispatched with. A warm already
-        // adopted for this diff (`load_selected_diff` keeps only that one) is asked for
-        // under ITS key: a span-settings reload since then moved `key` in span fields
-        // alone, `adopt_warm(key)` would miss the claim, and its result still installs,
-        // re-keyed (`awaits`, `rekey_for_install`). Taken either way, so a claim that
-        // has gone falls through to the foreground load with nothing left adopted.
-        let warm = self.adopted_warm.take().unwrap_or_else(|| key.clone());
-        if is_real_commit(key.oid) && adopt_warm(&self.inflight_diffs, &warm) {
-            log::debug!(
-                "diff-load: {} is already being built by a warm; waiting for it",
-                key.oid
-            );
-            let progress = Arc::new(DiffProgress::default());
-            self.arm_diff_load(key.oid, progress, same_oid_rebuild, true);
-            self.adopted_warm = Some(warm);
-            return;
-        }
-        let progress = Arc::new(DiffProgress::default());
-        // Keep the previous diff on screen while the worker runs — don't clear the pane.
-        // The render path only blanks to the "Loading diff…" placeholder once the load
-        // outlives DIFF_PLACEHOLDER_DELAY, so a fast uncached load swaps straight to the
-        // new diff without a blank / sidebar-collapse strobe.
-        self.arm_diff_load(key.oid, Arc::clone(&progress), same_oid_rebuild, false);
-
         let oid = key.oid;
-        // The job owns its inputs: paths and key are moved in (not cloned) — on the
-        // common queued path the originals would otherwise be dropped unused. The
-        // rare no-worker fallback re-resolves them instead. The repo handle is not
-        // among them: the worker already owns one (see `ForegroundJob`).
-        // Claim the key so a prefetch dispatched while this load runs skips it. The
-        // reverse — loading a key a prefetch already claimed — still proceeds: the
-        // user is waiting on THIS result now, and the prefetch may sit behind other
-        // queue targets, so blocking on it would trade bounded duplicate work for
-        // unbounded latency.
-        let claim =
-            InflightClaim::try_claim(&self.inflight_diffs, key.clone(), ClaimKind::Foreground);
-        // For the inflight_loads tracking below — `key` itself moves into the worker.
-        let tracked_key = is_real_commit(oid).then(|| key.clone());
+        self.stash_current_diff(outgoing);
+        if let Some(waited) = waited {
+            log::debug!(
+                "perf: diff shown {oid} ({} lines, {}) after {:?}",
+                data.lines.len(),
+                if waited.is_rebuild {
+                    "rebuild"
+                } else {
+                    "switch"
+                },
+                waited.started.elapsed()
+            );
+        }
+        // The install's own harvest, beside the stash's: a diff that arrives and goes
+        // straight on screen is never `cache_diff`ed until it is replaced.
+        self.harvest_stats(&key, &data);
+        self.set_diff_content(data);
+        // A same-oid rebuild's anchor, captured in `load_selected_diff` from the
+        // content that was on screen, resolves against the content now there. Tagged
+        // with its oid, so an anchor left over from another diff is dropped instead.
+        // `diff_scroll_to` is written only when one was pending: a commit switch set it
+        // before the content arrived, and the render preserves it across the load.
+        if let Some((anchored, anchor)) = self.pending_anchor.take()
+            && anchored == oid
+        {
+            let row = resolve_anchor(&anchor, &self.diff_lines, &self.diff_files);
+            self.diff_scroll_to = Some(DiffScrollTo::Line(row));
+            // The stash above saved the pre-rebuild row, in coordinates that no longer
+            // mean anything.
+            if let Some(mem) = self.scroll_memory.get_mut(&oid) {
+                mem.diff_row = row;
+            }
+        }
+    }
+
+    /// Install, cache or drop one finished warm (`PaneLoader::arrive`).
+    fn take_warm(&mut self, warm: WarmResult) {
+        let WarmResult {
+            key,
+            data,
+            cacheable,
+        } = warm;
+        let arrival = self.pane.arrive(
+            Arriving::Warm {
+                key: &key,
+                cacheable,
+                build_failed: data.build_failed(),
+            },
+            self.selected_oid(),
+            &self.key_basis(),
+            self.diff_cache.contains(&key),
+        );
+        match arrival {
+            // The user is sitting on "Loading diff…" for exactly this key and the
+            // prefetch got there first (its head start beat the diff-load worker
+            // spawned alongside it, or the click adopted it) — install it now instead
+            // of waiting out the duplicate, and supersede that worker so its later
+            // result is cached rather than installed over this one. Awaited may mean
+            // "differs in span fields only": the install re-keys it.
+            Arrival::Install => self.install(&key, data),
+            Arrival::Cache => self.cache_diff(key, data),
+            Arrival::ClearPane => {
+                reaper::dispose(data);
+                self.clear_failed_load();
+            }
+            Arrival::Drop(DropReason::Uncacheable) => {
+                log::debug!(
+                    "prefetch: drop uncacheable adopted result for {} — no longer awaited",
+                    key.oid
+                );
+                reaper::dispose(data);
+            }
+            // Logged: this completed prefetch was wasted work.
+            Arrival::Drop(DropReason::StaleKey) => {
+                log::debug!("prefetch: drop stale-keyed result for {}", key.oid);
+                reaper::dispose(data);
+            }
+            Arrival::Drop(DropReason::BuildFailed) => {
+                log_failed_build_not_cached(key.oid);
+                reaper::dispose(data);
+            }
+            // Only a foreground bail redispatches; a warm always carries rows. The key
+            // on screen is the pane's own, and needs no word.
+            Arrival::Redispatch
+            | Arrival::Drop(DropReason::Shown | DropReason::Superseded | DropReason::Bailed) => {
+                reaper::dispose(data);
+            }
+        }
+    }
+
+    /// Wait for `key`'s diff (`PaneLoader::dispatch`), and start the foreground load
+    /// the pane asks for, if it asks for one. The previous diff stays on screen until
+    /// the result lands or the wait outlives the placeholder delay (see the render
+    /// path). With no worker to take the job, fall back to computing synchronously so
+    /// the diff still loads (accepting the old UI-thread stall in that rare case).
+    fn dispatch_diff_load(&mut self, key: DiffCacheKey, scope: RowScope, same_oid_rebuild: bool) {
+        let Dispatch::Build(Ticket {
+            key,
+            epoch,
+            current,
+            claim,
+            progress,
+        }) = self.pane.dispatch(key, same_oid_rebuild)
+        else {
+            return;
+        };
+        let oid = key.oid;
+        // What `queued` reports — `key` itself moves into the worker.
+        let queued_key = key.clone();
         // Colour the new content before installing it, so a same-oid rebuild
         // swaps in already highlighted instead of flashing a few plain frames.
         // The pass bounds itself by ROWS — the landing screenful — not by the
@@ -5752,21 +5147,25 @@ impl GitkApp {
                 // Lines: the pass bounds itself by an index into `data.lines`.
                 visible_rows: self.diff_viewport.lines(),
             });
+        // The job owns its inputs: paths and key are moved in (not cloned) — on the
+        // common queued path the originals would otherwise be dropped unused. The
+        // rare no-worker fallback re-resolves them instead. The repo handle is not
+        // among them: the worker already owns one (see `ForegroundJob`).
         let job = DiffLoadJob {
             key,
             scope,
             epoch,
-            current_epoch: self.diff_load_epoch.clone(),
+            current_epoch: current,
             tx: self.diff_load_tx.clone(),
             ctx: self.egui_ctx.clone(),
             prehighlight,
             deps: self.diff_deps.clone(),
-            progress: Arc::clone(&progress),
+            progress,
         };
         // Hand it to a worker that already owns a repo handle. The claim rides
         // along and is released when the job ends, panic included.
         // A failed send reports nothing: the synchronous fallback below either installs
-        // the diff or clears `diff_load` itself. Reporting `None` under the current epoch
+        // the diff or ends the wait itself. Reporting `None` under the current epoch
         // as well made the next drain's `None if current` arm stash and blank the pane
         // the fallback had just filled.
         let queued = self
@@ -5774,12 +5173,9 @@ impl GitkApp {
             .as_ref()
             .is_some_and(|tx| tx.send(ForegroundJob::Diff(job, claim)).is_ok());
         if queued {
-            // Track the worker so a bounce-back to this commit adopts it instead of
-            // stacking a duplicate; the drain removes the entry when its (always
-            // delivered) result arrives.
-            if let Some(k) = tracked_key {
-                self.inflight_loads.insert(k, progress);
-            }
+            // Tracked, so a bounce-back to this commit takes the worker over instead of
+            // stacking a duplicate; its (always delivered) result untracks it.
+            self.pane.queued(&queued_key);
         } else {
             log::warn!("no foreground worker took the diff load; loading synchronously");
             // scope/key moved into the `DiffLoadJob`, which was dropped unrun; re-resolve them for the
@@ -5800,13 +5196,14 @@ impl GitkApp {
                     );
                     let key =
                         finalize_diff_key(self.diff_cache_key(oid), scope.source.kind(), &data);
-                    self.install_preferring_cache(key, data);
+                    let installed = self.pane.place(key);
+                    self.show_installed(installed, data);
                 }
-                // No repo and no worker — clear the just-armed loading state so the pane
-                // doesn't stick on the placeholder; the previous diff stays on screen.
+                // No repo and no worker — end the just-armed wait so the pane doesn't
+                // stick on the placeholder; the previous diff stays on screen.
                 Err(e) => {
                     log::warn!("diff-load fallback: repo discover failed: {e}");
-                    self.end_wait(None);
+                    self.pane.abandon();
                 }
             }
         }
@@ -5823,7 +5220,7 @@ impl GitkApp {
         // field — during an in-flight re-diff after a toolbar change the two
         // disagree. Take the settings the diff on screen was actually built
         // with; no key means no diff is on screen, so there is nothing to act on.
-        let Some(settings) = self.current_diff_key.as_ref().map(|k| k.settings) else {
+        let Some(settings) = self.pane.shown().map(|k| k.settings) else {
             return;
         };
         self.apply_in_flight = true;
@@ -6188,23 +5585,23 @@ impl GitkApp {
     /// 63-row prefetch band, alongside a foreground diff that took 997ms. Waiting
     /// costs the band nothing, since it is warm long before anyone can scroll to it.
     ///
-    /// Only ever true at startup: `current_diff_key` is `Some` from the first
+    /// Only ever true at startup: a diff is shown (`PaneLoader::shown`) from the first
     /// install onward, so this stops gating anything the moment a diff exists.
     ///
     /// `startup_diff` is half the answer and is easy to leave out — the first frame
     /// deliberately paints the commit list BEFORE dispatching any diff
     /// (`StartupDiff::NeedsPaint`), so on that frame no load has started and a check
-    /// on `diff_load` alone reads as "nothing is loading". Measured with
+    /// on the pane's wait alone reads as "nothing is loading". Measured with
     /// only that half: the prefetch band waited correctly while eight stats jobs went
     /// out on the first frame and finished at 631–700ms, straddling the 692ms diff
     /// they were supposed to yield to.
     ///
-    /// Both halves release on failure rather than sticking: a failed load clears
-    /// `diff_load`, and `StartupDiff` reaches `Done` whether or not a diff
+    /// Both halves release on failure rather than sticking: a failed load ends the
+    /// wait, and `StartupDiff` reaches `Done` whether or not a diff
     /// arrived — including when there are no commits to load one for.
     const fn awaiting_first_diff(&self) -> bool {
-        self.current_diff_key.is_none()
-            && (self.diff_load.is_some() || !matches!(self.startup_diff, StartupDiff::Done))
+        self.pane.shown().is_none()
+            && (self.pane.wait().is_some() || !matches!(self.startup_diff, StartupDiff::Done))
     }
 
     /// Queue the commit-list rows still needing numbers onto the shared pool.
@@ -6222,7 +5619,7 @@ impl GitkApp {
     /// ledger answers `None` and none of the second group happens. Why that comparison
     /// and nothing cheaper is the gate is `StatsLedger::dispatch`'s to say.
     fn dispatch_commit_stats(&mut self, ctx: &egui::Context) {
-        let pane_loading = self.diff_load.as_ref().map(|load| load.oid);
+        let pane_loading = self.pane.wait().map(|load| load.oid);
         let Some(Submission { oids, want, epoch }) = self.stats.dispatch(
             &self.commits,
             self.commit_view_range.clone(),
@@ -6282,7 +5679,7 @@ impl GitkApp {
                 })
                 .filter(|t| {
                     !self.diff_cache.contains(&t.key)
-                        && self.current_diff_key.as_ref() != Some(&t.key)
+                        && self.pane.shown() != Some(&t.key)
                         && !inflight.contains_key(&t.key)
                 })
                 .collect()
@@ -6850,7 +6247,7 @@ impl GitkApp {
         hunk: Option<diff::HunkRange>,
         offer_hunk: bool,
     ) -> Option<apply::ApplyRequest> {
-        let oid = self.current_diff_key.as_ref().map(|k| k.oid)?;
+        let oid = self.pane.shown().map(|k| k.oid)?;
         let file = self.diff_files.get(file_idx)?;
         // The SOURCE, not the oid: the range row's sentinel names no commit, so its
         // endpoints are the only thing that says which trees a revert works between.
@@ -8063,7 +7460,8 @@ impl GitkApp {
                 // diff it was queued for — never mid-load, when the
                 // rows on screen still belong to the outgoing diff.
                 let restore = self
-                    .diff_load
+                    .pane
+                    .wait()
                     .is_none()
                     .then(|| self.file_list_scroll_to.take())
                     .flatten();
@@ -8080,7 +7478,7 @@ impl GitkApp {
                     // `pane_top_line` for why the live viewport is the wrong value on
                     // the frame a restore lands, and why a load in flight is the one
                     // case that wants it anyway.
-                    let top = self.pane_top_line(self.diff_load.is_none());
+                    let top = self.pane_top_line(self.pane.wait().is_none());
                     let current_file = file_index_at_line_opt(&self.file_line_starts, top);
                     // Shared by every row this frame — the metric
                     // lookup takes the font lock, so don't repeat
@@ -8101,7 +7499,7 @@ impl GitkApp {
                         current_rect: None,
                         cache: &mut cache,
                         pending_apply: None,
-                        menu_salt: diff_menu_salt(self.current_diff_key.as_ref()),
+                        menu_salt: diff_menu_salt(self.pane.shown()),
                         any_menu_open: egui::Popup::is_any_open(ui.ctx()),
                     };
                     let mut scroll_to: Option<usize> = None;
@@ -8153,7 +7551,7 @@ impl GitkApp {
                     if follow_tracked_file(
                         &mut self.file_list_tracked,
                         current_file,
-                        restore.is_some() || self.diff_load.is_some(),
+                        restore.is_some() || self.pane.wait().is_some(),
                     ) && let Some(rect) = current_rect
                     {
                         let margin = (FILE_LIST_FOLLOW_MARGIN_ROWS * row_h)
@@ -8167,7 +7565,7 @@ impl GitkApp {
                     // across the load, so the stale target would jump
                     // the INCOMING diff to an arbitrary line.
                     if let Some(li) = scroll_to
-                        && self.diff_load.is_none()
+                        && self.pane.wait().is_none()
                     {
                         self.diff_scroll_to = Some(DiffScrollTo::Line(li));
                     }
@@ -8371,7 +7769,7 @@ impl GitkApp {
     /// arrives from a worker, so it can (and on a settled view usually does) land after
     /// that call has already run. The rebuild is possible at all because the fingerprint
     /// is part of `DiffCacheKey`: without it `load_selected_diff` early-returns on an
-    /// identical key and `install_preferring_cache` would drop the result on arrival.
+    /// identical key and an identical-key install would keep the old copy on arrival.
     fn apply_driver_change(&mut self) {
         if let Some(fingerprint) = self.diff_deps.textconv.drivers_changed() {
             log::debug!("textconv: drivers changed — dropping diffs built under the old ones");
@@ -8386,7 +7784,7 @@ impl GitkApp {
             self.diff_drivers.store(fingerprint, Ordering::Relaxed);
             // Entries under the old fingerprint can no longer be reached, so this frees
             // memory rather than deciding anything — including for a warm still running
-            // under the pre-edit map, whose result now fails `key_is_current` and is
+            // under the pre-edit map, whose result is now stale-keyed and is
             // dropped instead of landing back in the cache this just emptied.
             reaper::dispose_all(self.diff_cache.retain_keys(|_| false));
             // The commit-list column is the third cache holding the old driver's
@@ -8509,7 +7907,7 @@ impl GitkApp {
             // reaches. The displayed diff may be the raw fallback one overrun of
             // `TEXTCONV_TIMEOUT` produced, and `textconv_failed` is not part of
             // `DiffCacheKey` — so the closing `load_selected_diff` takes its
-            // identical-key early return, and `install_preferring_cache` would drop
+            // identical-key early return, and an identical-key install would drop
             // the result even if it did not. Meanwhile the band re-warms that row
             // successfully, so the cache ends up holding the converted patch while
             // the pane keeps `Binary files … differ` until the reader navigates
@@ -8517,7 +7915,7 @@ impl GitkApp {
             // content on screen is not a valid answer for it — which is what
             // `apply_driver_change` gets for free from the fingerprint moving.
             if self.diff_textconv_failed {
-                self.diff_content_stale = true;
+                self.pane.mark_shown_stale();
                 self.load_selected_diff();
             }
             // The virtual rows' content moved and failed rows may now be
@@ -8596,7 +7994,7 @@ impl GitkApp {
                     // from `self.diff_palette` by `diff_row_job` at render time and
                     // never baked into a `Span`. So a stale entry MISSES, and a warm
                     // still running under the old map comes back failing
-                    // `key_is_current` and is dropped as stale-keyed.
+                    // its key check and is dropped as stale-keyed.
                     //
                     // That is strictly better than the clear it replaces, which threw
                     // away the whole warm band for a `diff_bg` tweak that invalidated
@@ -8645,10 +8043,7 @@ impl GitkApp {
                     // new span settings — and ONLY those (`respan`): the displayed
                     // diff keeps the settings it was built with, which are not
                     // `diff_settings` while a toolbar rebuild is still in flight.
-                    self.current_diff_key = self
-                        .current_diff_key
-                        .take()
-                        .map(|k| respan(&k, &self.diff_cache_key(k.oid)));
+                    self.pane.respan_shown(&self.key_basis());
                     // Bumps the generation so an in-flight old-theme worker's
                     // queued spans are dropped, not applied for a frame.
                     self.invalidate_diff_highlight();
@@ -8715,27 +8110,18 @@ impl GitkApp {
         // still cache it, so returning to that commit is instant instead of recomputing.
         while let Ok(result) = self.diff_load_rx.try_recv() {
             let DiffLoadResult { epoch, key, data } = result;
-            // This worker has delivered — clear its tracking BEFORE anything below
-            // can re-dispatch, or the new dispatch would "adopt" the dead worker.
-            // (A virtual result's content-keyed `key` was never tracked; no-op.)
-            self.inflight_loads.remove(&key);
-            let current_epoch = self.diff_load_epoch.is_current(epoch);
-            let facts = ArrivalFacts {
-                source: ArrivalSource::Foreground { current_epoch },
-                has_data: data.is_some(),
-                build_failed: data.as_ref().is_some_and(DiffData::build_failed),
-                // A stale-epoch result the UI is nonetheless waiting on: the user
-                // bounced back to this commit while its (superseded, but tracked and
-                // adopted) load was still running. Install it like a current one.
-                // Asked only for a stale epoch — every row that reads it is decided
-                // by `current_epoch` first.
-                awaited: !current_epoch && self.awaiting(&key),
-                key_current: self.key_is_current(&key),
-                real_commit: is_real_commit(key.oid),
-                shown: self.current_diff_key.as_ref() == Some(&key),
-                cached: self.diff_cache.contains(&key),
-            };
-            match (arrival(facts), data) {
+            let arrival = self.pane.arrive(
+                Arriving::Foreground {
+                    epoch,
+                    key: &key,
+                    has_data: data.is_some(),
+                    build_failed: data.as_ref().is_some_and(DiffData::build_failed),
+                },
+                self.selected_oid(),
+                &self.key_basis(),
+                self.diff_cache.contains(&key),
+            );
+            match (arrival, data) {
                 // Only its key can be behind (span fields; `arrival`, row 1), which
                 // `install` re-keys.
                 (Arrival::Install, Some(data)) => self.install(&key, data),
@@ -8822,25 +8208,23 @@ impl GitkApp {
         // but selection moved still matches — those neighbour diffs stay useful.)
         //
         // An adopted warm's claim is read BEFORE the drain and decided after it
-        // (`drain_warms`): a warm sends before it releases its claim, so a claim already
+        // (`PaneLoader::open_warm_drain`): a warm sends before it releases its claim, so a claim already
         // gone here means its result, if any, is drained below. `true` means it ended
         // undelivered — it failed or was dropped before it built, or it was delivered
         // under a key whose diff-shaping inputs moved after it was adopted, which
         // `take_warm` declines to install — so build it in the foreground. With the
         // claim gone `adopt_warm` cannot adopt again, so this is a real load.
-        if drain_warms(self) {
-            if let Some(k) = self.adopted_warm.take() {
-                log::debug!(
-                    "diff-load: the warm for {} ended undelivered; building it",
-                    k.oid
-                );
-            }
+        let drain = self.pane.open_warm_drain();
+        while let Ok(warm) = self.prefetch_rx.try_recv() {
+            self.take_warm(warm);
+        }
+        if self.pane.close_warm_drain(drain, self.selected_oid()) {
             self.load_selected_diff();
         }
         // Nothing wakes the UI when a claim is released without a send, and a
         // same-oid rebuild's wait schedules no ticks of its own: keep looking while
         // the reader waits on a warm.
-        if self.waiting_on_adopted() {
+        if self.pane.waiting_on_adopted(self.selected_oid()) {
             ctx.request_repaint_after(LOADING_TICK);
         }
         // Once the current diff is fully coloured, warm the band around the visible
@@ -9087,90 +8471,6 @@ impl Drop for GitkApp {
     }
 }
 
-/// The real prefetch drain behind `drain_warms`.
-impl WarmDrain for GitkApp {
-    type Warm = WarmResult;
-
-    fn adopted_claim_gone(&self) -> bool {
-        self.adopted_warm
-            .as_ref()
-            .is_some_and(|k| !is_claimed(&self.inflight_diffs, k))
-    }
-
-    fn next_warm(&mut self) -> Option<WarmResult> {
-        self.prefetch_rx.try_recv().ok()
-    }
-
-    fn take_warm(&mut self, warm: WarmResult) {
-        let WarmResult {
-            key,
-            data,
-            cacheable,
-        } = warm;
-        // No re-key before deciding: `awaiting` already accepts a key a span-settings
-        // reload moved under the adopted warm (`awaits`), and the install re-keys.
-        let facts = ArrivalFacts {
-            source: ArrivalSource::Warm { cacheable },
-            has_data: true,
-            build_failed: data.build_failed(),
-            awaited: self.awaiting(&key),
-            key_current: self.key_is_current(&key),
-            real_commit: is_real_commit(key.oid),
-            shown: self.current_diff_key.as_ref() == Some(&key),
-            cached: self.diff_cache.contains(&key),
-        };
-        match arrival(facts) {
-            // The user is sitting on "Loading diff…" for exactly this key and the
-            // prefetch got there first (its head start beat the diff-load worker
-            // spawned alongside it, or the click adopted it) — install it now instead
-            // of waiting out the duplicate, and supersede that worker so its later
-            // result is cached rather than installed over this one.
-            //
-            // Awaited may mean "differs in span fields only" (`awaits`): `install`
-            // re-keys it to the current key, with spans coloured under old settings
-            // blanked.
-            Arrival::Install => self.install(&key, data),
-            Arrival::Cache => self.cache_diff(key, data),
-            Arrival::ClearPane => {
-                reaper::dispose(data);
-                self.clear_failed_load();
-            }
-            // Only an adopted warm is sent uncacheable, and only the reader moving away
-            // between adopting it — or the diff-shaping settings moving under it — and
-            // its delivery lands it here: it was never meant for the cache, so it is
-            // freed rather than kept.
-            Arrival::Drop(DropReason::Uncacheable) => {
-                log::debug!(
-                    "prefetch: drop uncacheable adopted result for {} — no longer awaited",
-                    key.oid
-                );
-                reaper::dispose(data);
-            }
-            // Logged: this completed prefetch was wasted work.
-            Arrival::Drop(DropReason::StaleKey) => {
-                log::debug!("prefetch: drop stale-keyed result for {}", key.oid);
-                reaper::dispose(data);
-            }
-            Arrival::Drop(DropReason::BuildFailed) => {
-                log_failed_build_not_cached(key.oid);
-                reaper::dispose(data);
-            }
-            // Only a foreground bail redispatches; a warm always carries rows. The key
-            // on screen is `load_selected_diff`'s, and needs no word.
-            Arrival::Redispatch
-            | Arrival::Drop(DropReason::Shown | DropReason::Superseded | DropReason::Bailed) => {
-                reaper::dispose(data);
-            }
-        }
-    }
-
-    fn waiting_on_adopted(&self) -> bool {
-        self.adopted_warm
-            .as_ref()
-            .is_some_and(|k| self.waiting_on_adopted_warm(k.oid))
-    }
-}
-
 impl eframe::App for GitkApp {
     /// Save egui's own memory blob, which is eframe's default and is stated here
     /// because the obvious reading of this app says otherwise. What the blob is
@@ -9377,7 +8677,7 @@ impl eframe::App for GitkApp {
                 // DIFF_PLACEHOLDER_DELAY do we blank to the "Loading diff…" placeholder.
                 // Snapshot the decision once so the sidebar and the diff pane agree even
                 // if the threshold is crossed mid-frame.
-                let diff_load_elapsed = self.diff_load.as_ref().map(|l| l.started.elapsed());
+                let diff_load_elapsed = self.pane.wait().map(|l| l.started.elapsed());
                 // A same-oid rebuild NEVER blanks. The outgoing diff is the same
                 // commit in a different shape, so holding it says strictly more than
                 // "Loading diff…" does — and pre-highlighting deliberately pushes
@@ -9387,7 +8687,7 @@ impl eframe::App for GitkApp {
                 // whole feature exists to remove for a placeholder flash instead.
                 // A commit switch still blanks: there the outgoing content belongs
                 // to a different commit, and holding it longer is the worse lie.
-                let can_blank = !self.diff_load.as_ref().is_some_and(|l| l.is_rebuild);
+                let can_blank = !self.pane.wait().is_some_and(|l| l.is_rebuild);
                 let showing_placeholder =
                     can_blank && diff_load_elapsed.is_some_and(|e| e >= DIFF_PLACEHOLDER_DELAY);
 
@@ -9426,8 +8726,8 @@ impl eframe::App for GitkApp {
                     // threshold to wake for.
                     if let Some(elapsed) = diff_load_elapsed {
                         if showing_placeholder {
-                            let report = self.diff_load.as_ref().map(|l| l.progress.report());
-                            let adopted = self.diff_load.as_ref().is_some_and(|l| l.adopted);
+                            let report = self.pane.wait().map(|l| l.progress.report());
+                            let adopted = self.pane.wait().is_some_and(|l| l.adopted);
                             let text = loading_diff_text(elapsed, report.as_ref(), adopted);
                             ui.centered_and_justified(|ui| {
                                 ui.label(egui::RichText::new(text).color(SUBTEXT));
@@ -9533,7 +8833,7 @@ impl eframe::App for GitkApp {
                         // O(1) read, derived here rather than mirrored in a field
                         // that a future write to `file_line_starts` could forget.
                         last_top_anchor: self.file_line_starts.last().map(|&(s, _)| s),
-                        menu_salt: diff_menu_salt(self.current_diff_key.as_ref()),
+                        menu_salt: diff_menu_salt(self.pane.shown()),
                         test_files: &self.file_is_test,
                     };
                     // One render path for both modes. Syntax-on takes row colours from
@@ -10032,7 +9332,7 @@ fn main() -> eframe::Result {
 mod tests {
 
     use super::*;
-    use crate::diff::{DiffLine, RowSpans, oid_uncommitted};
+    use crate::diff::{DiffLine, RowSpans};
     use crate::diff_highlight::{file_fully_highlighted, pending_files, pick_file, requeue_file};
     use crate::history::load_commits;
     use crate::test_repo::{
@@ -11511,7 +10811,7 @@ mod tests {
     /// running under the pre-edit map now MISSES instead of landing back in the cache
     /// the edit just cleared, `load_selected_diff` rebuilds the pane the reader is
     /// looking at instead of early-returning on an identical key, and
-    /// `install_preferring_cache` installs that rebuild instead of dropping it.
+    /// the install puts that rebuild on screen instead of keeping the old copy.
     /// The grammar map decides which syntax a file is tokenized with, so an edited
     /// `[diff.languages]` changes a cached diff's SPANS without moving its oid or any
     /// `DiffSettings` field. In the key it simply misses.
@@ -11596,54 +10896,6 @@ mod tests {
             !key(0).same_modulo_content(&key(7)),
             "and it is row identity, not a content hash: the virtual rows' eviction \
              sweep must not treat two driver maps as one row"
-        );
-    }
-
-    /// The invariant the range row's synchronous cache hit rests on: the key its worker
-    /// caches a result under is the key the UI already built before dispatching. Taking
-    /// its `content` from the computed diff would break that — the UI cannot know that
-    /// value — which is exactly why the working-tree rows miss on every visit.
-    #[test]
-    fn finalize_only_re_keys_the_rows_that_had_nothing_else_to_pin_them() {
-        use highlight::EmbeddedThemeName as T;
-        let data = DiffData::new(
-            vec![diff::DiffLine::new("+x", diff::LineKind::Add)],
-            Vec::new(),
-        );
-        let key = |o: git2::Oid, content: u64| DiffCacheKey {
-            oid: o,
-            settings: ds(),
-            theme: T::CatppuccinMocha,
-            enabled: true,
-            content,
-            drivers: 0,
-            languages: 0,
-        };
-
-        let ends = diff::RangeEnds {
-            base: oid(1),
-            head: oid(2),
-        };
-        let pinned = diff::hash_range_ends(ends);
-        assert_eq!(
-            finalize_diff_key(key(diff::oid_range(), pinned), CommitKind::Range, &data).content,
-            pinned,
-            "the endpoints already pinned it — finalize must leave the key alone"
-        );
-        assert_eq!(
-            finalize_diff_key(key(oid(3), 0), CommitKind::Real, &data).content,
-            0,
-            "a real commit's oid pins it"
-        );
-        assert_ne!(
-            finalize_diff_key(
-                key(diff::oid_uncommitted(), 0),
-                CommitKind::Uncommitted,
-                &data
-            )
-            .content,
-            0,
-            "nothing but the diff pins a working-tree row"
         );
     }
 
@@ -13048,326 +12300,6 @@ mod tests {
         );
     }
 
-    /// The fallback fires only when both halves hold: the warm's claim was already gone
-    /// before this frame drained (so anything it sent has been drained), and the reader
-    /// is still waiting on that key (so nothing it sent was installed).
-    #[test]
-    fn an_adopted_warm_is_undelivered_only_when_its_claim_went_and_the_reader_still_waits() {
-        assert!(adopted_warm_undelivered(true, true));
-        assert!(
-            !adopted_warm_undelivered(true, false),
-            "delivered, or the reader left"
-        );
-        assert!(!adopted_warm_undelivered(false, true), "still building");
-        assert!(!adopted_warm_undelivered(false, false));
-    }
-
-    fn adopted_load(oid: git2::Oid, adopted: bool) -> DiffLoadState {
-        DiffLoadState {
-            started: std::time::Instant::now(),
-            progress: Arc::new(DiffProgress::default()),
-            is_rebuild: false,
-            oid,
-            adopted,
-        }
-    }
-
-    /// "Still waiting" is a property of the LOAD STATE, not of the key: a span-settings
-    /// reload moves the current key under an adopted wait without dispatching anything,
-    /// so a key comparison would say the reader stopped waiting while the placeholder is
-    /// still up — and the fallback would never fire.
-    #[test]
-    fn waiting_on_an_adopted_warm_is_read_off_the_load_state() {
-        let (a, b) = (oid(1), oid(2));
-        assert!(waits_on_adopted(Some(&adopted_load(a, true)), Some(a), a));
-        assert!(
-            !waits_on_adopted(Some(&adopted_load(a, false)), Some(a), a),
-            "a foreground load is not an adopted wait"
-        );
-        assert!(
-            !waits_on_adopted(Some(&adopted_load(b, true)), Some(a), a),
-            "the load is for another row"
-        );
-        assert!(
-            !waits_on_adopted(Some(&adopted_load(a, true)), Some(b), a),
-            "the reader selected another row"
-        );
-        assert!(!waits_on_adopted(None, Some(a), a), "nothing is loading");
-    }
-
-    /// An adopted warm delivered under a key that only a span-settings reload moved is
-    /// still the diff the reader is waiting for — the span fields decide colour, not
-    /// content — so it is re-keyed and installed. Anything else that moved (settings,
-    /// drivers, content) means its rows are not that diff.
-    /// A load the reader is waiting on stays awaited across a span-settings reload
-    /// (theme, syntax, grammar map): the rows are still this view's diff, only their
-    /// colours are stale. Exact key equality left a bounced-back foreground load
-    /// neither installed nor cached, and nothing re-dispatched — "Loading…" for good.
-    #[test]
-    fn a_load_stays_awaited_across_a_span_only_reload_but_not_a_settings_change() {
-        use highlight::EmbeddedThemeName as T;
-        let current = DiffCacheKey {
-            oid: oid(1),
-            settings: ds(),
-            theme: T::CatppuccinLatte,
-            enabled: true,
-            content: 0,
-            drivers: 0,
-            languages: 0,
-        };
-        let built = |f: fn(&mut DiffCacheKey)| {
-            let mut k = current.clone();
-            f(&mut k);
-            k
-        };
-        let sel = Some(oid(1));
-        assert!(awaits(true, sel, &current, &current));
-        assert!(awaits(
-            true,
-            sel,
-            &built(|k| k.theme = T::CatppuccinMocha),
-            &current
-        ));
-        assert!(awaits(true, sel, &built(|k| k.languages = 3), &current));
-        assert!(!awaits(
-            true,
-            sel,
-            &built(|k| k.settings.context += 1),
-            &current
-        ));
-        assert!(!awaits(false, sel, &current, &current), "no load armed");
-        assert!(
-            !awaits(true, Some(oid(2)), &current, &current),
-            "reader moved on"
-        );
-    }
-
-    /// `arrival`'s table, row by row: each assertion is a baseline with the one
-    /// deciding fact flipped, so a row that stops deciding — or one that starts deciding
-    /// for another — fails on its own line. Then the precedence cases, where two rows
-    /// would match and the first must win, and the old `warm_disposition` truth table
-    /// over every combination of its four facts. A drop is asserted with its reason,
-    /// which is what the drains log from.
-    #[test]
-    fn arrival_decides_every_finished_diff() {
-        use Arrival::{Cache, ClearPane, Drop, Install, Redispatch};
-        use DropReason::{Bailed, BuildFailed, Shown, StaleKey, Superseded, Uncacheable};
-        let fg = |current_epoch| ArrivalFacts {
-            source: ArrivalSource::Foreground { current_epoch },
-            has_data: true,
-            build_failed: false,
-            awaited: false,
-            key_current: true,
-            real_commit: true,
-            shown: false,
-            cached: false,
-        };
-        let warm = |cacheable| ArrivalFacts {
-            source: ArrivalSource::Warm { cacheable },
-            ..fg(false)
-        };
-
-        // Foreground, rows arrived. A superseded result is the cache baseline.
-        let superseded = fg(false);
-        assert_eq!(arrival(superseded), Cache, "3: a valid superseded result");
-        assert_eq!(arrival(fg(true)), Install, "1: the latest dispatch");
-        let awaited = ArrivalFacts {
-            awaited: true,
-            ..superseded
-        };
-        assert_eq!(
-            arrival(awaited),
-            Install,
-            "1: a bounced-back adopted worker"
-        );
-        let failed = |f: ArrivalFacts| ArrivalFacts {
-            build_failed: true,
-            ..f
-        };
-        assert_eq!(arrival(failed(fg(true))), ClearPane, "2: current, failed");
-        assert_eq!(arrival(failed(awaited)), ClearPane, "2: awaited, failed");
-        assert_eq!(
-            arrival(failed(superseded)),
-            Drop(BuildFailed),
-            "4a: superseded, the build failed"
-        );
-        for (why, f) in [
-            (
-                "virtual",
-                ArrivalFacts {
-                    real_commit: false,
-                    ..superseded
-                },
-            ),
-            (
-                "stale key",
-                ArrivalFacts {
-                    key_current: false,
-                    ..superseded
-                },
-            ),
-            (
-                "on screen",
-                ArrivalFacts {
-                    shown: true,
-                    ..superseded
-                },
-            ),
-            (
-                "already cached",
-                ArrivalFacts {
-                    cached: true,
-                    ..superseded
-                },
-            ),
-        ] {
-            assert_eq!(arrival(f), Drop(Superseded), "4b: superseded, {why}");
-            assert_eq!(
-                arrival(failed(f)),
-                Drop(Superseded),
-                "4b before 4a: superseded, {why}, and the build failed"
-            );
-        }
-
-        // Foreground, nothing arrived (a bail or failure).
-        let bail = |f: ArrivalFacts| ArrivalFacts {
-            has_data: false,
-            ..f
-        };
-        assert_eq!(
-            arrival(bail(fg(true))),
-            ClearPane,
-            "5: the current load failed"
-        );
-        assert_eq!(
-            arrival(bail(awaited)),
-            Redispatch,
-            "6: the adopted worker bailed"
-        );
-        assert_eq!(
-            arrival(bail(superseded)),
-            Drop(Bailed),
-            "7: a superseded bail"
-        );
-
-        // Warms. A neighbour is the cache baseline.
-        let neighbour = warm(true);
-        assert_eq!(arrival(neighbour), Cache, "14: a useful neighbour");
-        let awaited_warm = ArrivalFacts {
-            awaited: true,
-            ..neighbour
-        };
-        assert_eq!(arrival(awaited_warm), Install, "9: the reader waits on it");
-        assert_eq!(
-            arrival(failed(awaited_warm)),
-            ClearPane,
-            "8: awaited, failed"
-        );
-        assert_eq!(
-            arrival(warm(false)),
-            Drop(Uncacheable),
-            "10: uncacheable, not awaited"
-        );
-        let stale = ArrivalFacts {
-            key_current: false,
-            ..neighbour
-        };
-        assert_eq!(arrival(stale), Drop(StaleKey), "11: stale key");
-        let live = ArrivalFacts {
-            shown: true,
-            ..neighbour
-        };
-        assert_eq!(arrival(live), Drop(Shown), "12: already on screen");
-        assert_eq!(
-            arrival(failed(neighbour)),
-            Drop(BuildFailed),
-            "13: build failed"
-        );
-        assert_eq!(
-            arrival(ArrivalFacts {
-                cached: true,
-                ..neighbour
-            }),
-            Cache,
-            "14: a warm overwrites a cached copy — never less coloured than it"
-        );
-
-        // First match wins.
-        assert_eq!(
-            arrival(ArrivalFacts {
-                awaited: true,
-                ..warm(false)
-            }),
-            Install,
-            "9 before 10: an adopted uncacheable warm the reader awaits is shown"
-        );
-        assert_eq!(
-            arrival(ArrivalFacts {
-                awaited: true,
-                ..fg(true)
-            }),
-            Install,
-            "1: current and awaited"
-        );
-        assert_eq!(
-            arrival(bail(ArrivalFacts {
-                awaited: true,
-                ..fg(true)
-            })),
-            ClearPane,
-            "5 before 6: a current failure clears rather than re-dispatching"
-        );
-        assert_eq!(
-            arrival(ArrivalFacts {
-                key_current: false,
-                ..failed(awaited_warm)
-            }),
-            ClearPane,
-            "8 before 11: awaited wins over a stale key"
-        );
-        for (why, f, reason) in [
-            ("10", warm(false), Uncacheable),
-            ("11", stale, StaleKey),
-            ("12", live, Shown),
-        ] {
-            assert_eq!(
-                arrival(failed(f)),
-                Drop(reason),
-                "{why} before 13: a failed build is not the reason it was dropped"
-            );
-        }
-
-        // The retired `warm_disposition` truth table, every combination of its facts:
-        // awaited wins (installed, cacheable or not); then uncacheable, stale key and
-        // live drop, in that order; otherwise cache.
-        for awaited in [false, true] {
-            for cacheable in [false, true] {
-                for key_current in [false, true] {
-                    for shown in [false, true] {
-                        let f = ArrivalFacts {
-                            awaited,
-                            key_current,
-                            shown,
-                            ..warm(cacheable)
-                        };
-                        let want = if awaited {
-                            Install
-                        } else if !cacheable {
-                            Drop(Uncacheable)
-                        } else if !key_current {
-                            Drop(StaleKey)
-                        } else if shown {
-                            Drop(Shown)
-                        } else {
-                            Cache
-                        };
-                        assert_eq!(arrival(f), want, "{f:?}");
-                    }
-                }
-            }
-        }
-    }
-
     /// An install that swapped the diff on screen holds the prefetch band shut until
     /// `ensure_diff_highlighted` has looked at it; one that kept the identical on-screen
     /// copy leaves nothing for that call to look at, so it must not shut the band, which
@@ -13388,244 +12320,10 @@ mod tests {
         );
     }
 
-    /// A diff's span fields follow a reload; what it was BUILT under does not. The
-    /// regression: a toolbar toggle had already moved `diff_settings` while its rebuild
-    /// was in flight, a theme reload re-keyed the displayed (old-settings) diff with the
-    /// NEW settings, and the rebuild then looked "already shown" and was dropped — the
-    /// old content stayed on screen under the new settings' key.
-    #[test]
-    fn respan_moves_only_the_span_fields_of_a_built_diffs_key() {
-        use highlight::EmbeddedThemeName as T;
-        let built = DiffCacheKey {
-            oid: oid(1),
-            settings: ds(),
-            theme: T::CatppuccinMocha,
-            enabled: true,
-            content: 5,
-            drivers: 6,
-            languages: 0,
-        };
-        let mut now = ds();
-        now.context += 1; // the toolbar moved the settings; the rebuild is in flight
-        let fresh = DiffCacheKey {
-            oid: oid(1),
-            settings: now,
-            theme: T::CatppuccinLatte,
-            enabled: false,
-            content: 0,
-            drivers: 9,
-            languages: 7,
-        };
-        let respanned = respan(&built, &fresh);
-        assert!(respanned.settings == built.settings, "built under, so kept");
-        assert_eq!(respanned.drivers, built.drivers, "built under, so kept");
-        assert_eq!(respanned.content, built.content, "its content, so kept");
-        assert_eq!(respanned.oid, built.oid);
-        assert_eq!(respanned.theme, T::CatppuccinLatte, "span field follows");
-        assert!(!respanned.enabled, "span field follows");
-        assert_eq!(respanned.languages, 7, "span field follows");
-    }
-
-    #[test]
-    fn only_a_key_moved_by_span_settings_alone_is_rekeyed_for_an_adopted_wait() {
-        use highlight::EmbeddedThemeName as T;
-        let current = DiffCacheKey {
-            oid: oid(1),
-            settings: ds(),
-            theme: T::CatppuccinMocha,
-            enabled: true,
-            content: 0,
-            drivers: 0,
-            languages: 0,
-        };
-        let moved = |f: fn(&mut DiffCacheKey)| {
-            let mut k = current.clone();
-            f(&mut k);
-            k
-        };
-        assert!(spans_alone_moved(&current, &current));
-        assert!(spans_alone_moved(
-            &moved(|k| k.theme = T::CatppuccinLatte),
-            &current
-        ));
-        assert!(spans_alone_moved(&moved(|k| k.enabled = false), &current));
-        assert!(spans_alone_moved(&moved(|k| k.languages = 7), &current));
-        assert!(!spans_alone_moved(
-            &moved(|k| k.settings.context += 1),
-            &current
-        ));
-        assert!(!spans_alone_moved(&moved(|k| k.drivers = 7), &current));
-        assert!(!spans_alone_moved(&moved(|k| k.content = 7), &current));
-        assert!(!spans_alone_moved(&moved(|k| k.oid = oid(2)), &current));
-
-        // Which re-keys blank the arriving spans: the foreground drain's rule, shared.
-        assert!(spans_outlived(
-            &moved(|k| k.theme = T::CatppuccinLatte),
-            &current
-        ));
-        assert!(spans_outlived(&moved(|k| k.enabled = false), &current));
-        // A grammar-map change alone: spans tokenized with the old grammar are wrong.
-        assert!(spans_outlived(&moved(|k| k.languages = 7), &current));
-        assert!(!spans_outlived(&current, &current));
-    }
-
-    /// A scripted warm on the far side of `prefetch_rx`, for `drain_warms`. Each poll
-    /// first takes what is already in the channel, THEN lets the warm act — the
-    /// instant after the drain looked, which is the window the frame order exists for.
-    #[derive(Default)]
-    struct ScriptedWarm {
-        adopted: bool,
-        claimed: bool,
-        waiting: bool,
-        channel: VecDeque<u32>,
-        /// At this poll (1-based, counted across frames) the warm sends its result.
-        sends_at: Option<usize>,
-        /// At this poll the warm releases its claim.
-        releases_at: Option<usize>,
-        polls: usize,
-        installed: Vec<u32>,
-    }
-
-    /// The adopted warm's own result; anything else in the channel is a neighbour.
-    const ADOPTED: u32 = 7;
-
-    impl WarmDrain for ScriptedWarm {
-        type Warm = u32;
-        fn adopted_claim_gone(&self) -> bool {
-            self.adopted && !self.claimed
-        }
-        fn next_warm(&mut self) -> Option<u32> {
-            let got = self.channel.pop_front();
-            self.polls += 1;
-            if self.sends_at == Some(self.polls) {
-                self.channel.push_back(ADOPTED);
-            }
-            if self.releases_at == Some(self.polls) {
-                self.claimed = false;
-            }
-            got
-        }
-        fn take_warm(&mut self, warm: u32) {
-            if warm == ADOPTED && self.waiting {
-                self.installed.push(warm);
-                self.waiting = false;
-            }
-        }
-        fn waiting_on_adopted(&self) -> bool {
-            self.adopted && self.waiting
-        }
-    }
-
-    fn adopted_and_building() -> ScriptedWarm {
-        ScriptedWarm {
-            adopted: true,
-            claimed: true,
-            waiting: true,
-            ..ScriptedWarm::default()
-        }
-    }
-
-    /// The warm sends and releases its claim in the instant after this frame's drain
-    /// looked at the channel. The claim was read BEFORE the drain, so this frame does
-    /// not fall back; the next one drains the result and installs it. Reading the claim
-    /// after the drain instead would have seen it gone with the result still in flight,
-    /// and built the diff a second time.
-    #[test]
-    fn a_warm_that_sends_and_releases_mid_drain_is_installed_not_rebuilt() {
-        let mut w = ScriptedWarm {
-            sends_at: Some(1),
-            releases_at: Some(1),
-            ..adopted_and_building()
-        };
-        assert!(
-            !drain_warms(&mut w),
-            "the claim was held when this frame read it"
-        );
-        assert!(
-            w.installed.is_empty(),
-            "the send landed after the drain looked"
-        );
-        assert!(
-            adopted_warm_undelivered(!w.claimed, w.waiting_on_adopted()),
-            "control: a claim read AFTER the drain would have fallen back here"
-        );
-        assert!(!drain_warms(&mut w), "the next frame installs instead");
-        assert_eq!(w.installed, [ADOPTED]);
-    }
-
-    /// The same, but the send lands while a neighbour is being drained: the drain's
-    /// next poll takes it in the same frame.
-    #[test]
-    fn a_warm_that_sends_while_the_drain_runs_is_installed_that_frame() {
-        let mut w = ScriptedWarm {
-            channel: VecDeque::from([1]),
-            sends_at: Some(1),
-            releases_at: Some(1),
-            ..adopted_and_building()
-        };
-        assert!(!drain_warms(&mut w));
-        assert_eq!(w.installed, [ADOPTED]);
-    }
-
-    /// A warm released without sending (it failed, or was dropped before it built)
-    /// strands nothing: the frame that first sees the claim gone falls back.
-    #[test]
-    fn a_warm_released_without_sending_falls_back_to_a_real_load() {
-        let mut w = ScriptedWarm {
-            releases_at: Some(1),
-            ..adopted_and_building()
-        };
-        assert!(
-            !drain_warms(&mut w),
-            "the claim was held when this frame read it"
-        );
-        assert!(
-            drain_warms(&mut w),
-            "gone, nothing delivered, still waiting"
-        );
-        assert_eq!(w.installed, [] as [u32; 0]);
-
-        let mut gone = ScriptedWarm {
-            claimed: false,
-            ..adopted_and_building()
-        };
-        assert!(drain_warms(&mut gone), "already gone when the frame began");
-    }
-
-    /// Nothing adopted, nothing to fall back from — whatever the channel holds.
-    #[test]
-    fn without_an_adopted_warm_the_drain_never_falls_back() {
-        let mut w = ScriptedWarm {
-            channel: VecDeque::from([1, 2]),
-            ..ScriptedWarm::default()
-        };
-        assert!(!drain_warms(&mut w));
-        assert!(w.channel.is_empty(), "the neighbours were drained");
-    }
-
     /// A real app over `repo`, its history walked and no frame run, so nothing has
     /// been dispatched: what a test then does is the only thing that happens.
     fn idle_app(dir: &tempfile::TempDir) -> HeadlessApp {
         HeadlessApp::new(dir.path().to_str().unwrap(), cli::Scope::default())
-    }
-
-    /// Select `oid`'s row without loading it — what the search debounce does.
-    fn select_row(app: &mut GitkApp, oid: git2::Oid) {
-        app.selected = Some(app.commit_index_by_oid[&oid]);
-    }
-
-    /// A prefetch warm building `oid`'s diff under the key the app would give it now,
-    /// claimed adoptable (one blob dominates the row). Held by the returned claim.
-    fn adoptable_warm(app: &GitkApp, oid: git2::Oid) -> InflightClaim {
-        InflightClaim::try_claim(
-            &app.inflight_diffs,
-            app.diff_cache_key(oid),
-            ClaimKind::Warm {
-                adoptable: true,
-                adopted: false,
-            },
-        )
-        .expect("nothing else claims the key")
     }
 
     /// `oid`'s diff as a build under the app's current settings produces it.
@@ -13661,8 +12359,7 @@ mod tests {
         app.highlight_service = None;
         app.highlighter = Some(Arc::new(highlight::test_highlighter()));
         let data = built_diff(&repo, app, tip);
-        let key = app.diff_cache_key(tip);
-        app.set_diff_content(Some(key), data);
+        app.set_diff_content(data);
         assert!(
             app.diff_needs_highlight,
             "control: the install asks for a pass"
@@ -13689,135 +12386,6 @@ mod tests {
             app.highlight_settled && !app.diff_needs_highlight,
             "no worker will report this pass's end, so it is settled here"
         );
-    }
-
-    /// The reader adopted the warm building a row, and a span-settings reload then moved
-    /// the current key in span fields alone. Every history drain calls
-    /// `load_selected_diff`, and that call must still see the same diff: unadopting the
-    /// warm there, and missing `adopt_warm` under the new key, started a foreground
-    /// build of the very diff the warm was building — both holding the blob at once,
-    /// one result thrown away. The warm's result, under the key it was claimed with,
-    /// then installs re-keyed to the current one.
-    #[test]
-    fn a_span_only_key_move_keeps_the_adopted_warm() {
-        let (dir, repo) = temp_repo();
-        commit_file(&repo, "a.txt", "1\n", "base");
-        let tip = commit_file(&repo, "a.txt", "1\n2\n", "grow");
-        let mut h = idle_app(&dir);
-        let app = &mut h.app;
-        select_row(app, tip);
-        let claim = adoptable_warm(app, tip);
-        app.load_selected_diff();
-        let adopted = app.diff_cache_key(tip);
-        assert!(
-            app.adopted_warm.as_ref() == Some(&adopted),
-            "the click adopted it"
-        );
-        assert!(claim.adopted());
-
-        // Syntax on/off: a span field, reloaded without dispatching anything.
-        app.span_settings.enabled = !app.span_settings.enabled;
-        let current = app.diff_cache_key(tip);
-        assert!(
-            current != adopted && spans_alone_moved(&adopted, &current),
-            "control: the key moved, in span fields alone"
-        );
-
-        app.load_selected_diff();
-        assert!(claim.adopted(), "the warm is still the one being waited on");
-        assert!(app.adopted_warm.as_ref() == Some(&adopted));
-        assert!(
-            app.diff_load.as_ref().is_some_and(|l| l.adopted),
-            "still an adopted wait"
-        );
-        assert!(
-            !is_claimed(&app.inflight_diffs, &current),
-            "no foreground build of the same diff"
-        );
-
-        // The warm delivers under its own key, then releases its claim.
-        let data = built_diff(&repo, app, tip);
-        app.take_warm(WarmResult {
-            key: adopted,
-            data,
-            cacheable: true,
-        });
-        drop(claim);
-        assert!(
-            app.current_diff_key.as_ref() == Some(&current),
-            "installed, re-keyed to now"
-        );
-        assert!(app.diff_load.is_none(), "the wait is over");
-        assert!(app.adopted_warm.is_none());
-    }
-
-    /// A re-keyed install of the adopted warm is the same diff: ending the wait with the
-    /// current key, which differs from the adopted one in span fields alone, leaves the
-    /// warm adopted, while an install of any other diff releases it.
-    #[test]
-    fn a_re_keyed_install_ends_only_an_adoption_for_another_diff() {
-        let (dir, repo) = temp_repo();
-        commit_file(&repo, "a.txt", "1\n", "base");
-        let tip = commit_file(&repo, "a.txt", "1\n2\n", "grow");
-        let mut h = idle_app(&dir);
-        let app = &mut h.app;
-        select_row(app, tip);
-        let claim = adoptable_warm(app, tip);
-        app.load_selected_diff();
-        let adopted = app.diff_cache_key(tip);
-        assert!(app.adopted_warm.as_ref() == Some(&adopted) && claim.adopted());
-
-        app.span_settings.enabled = !app.span_settings.enabled;
-        let current = app.diff_cache_key(tip);
-        assert!(
-            current != adopted && spans_alone_moved(&adopted, &current),
-            "control: the key moved, in span fields alone"
-        );
-        app.end_adoption(Some(&current));
-        assert!(app.adopted_warm.is_none(), "the wait is over");
-        assert!(claim.adopted(), "the same diff: the warm stays adopted");
-
-        // Control: an install of a diff-shaping different key does release it.
-        app.adopted_warm = Some(adopted);
-        let mut other = current;
-        other.settings.context += 1;
-        app.end_adoption(Some(&other));
-        assert!(!claim.adopted(), "another diff: the warm is released");
-    }
-
-    /// An install can land on the key already on screen while a warm is adopted for
-    /// another row: here the reader clicked B (adopting its warm), the search debounce
-    /// moved the selection back to A without a load, and A's diff arrived again. That
-    /// ends the wait, so it must end the adoption too — left adopted, B's warm keeps
-    /// skipping colour and ships an oversized row to the UI thread for nobody.
-    #[test]
-    fn an_install_of_the_key_on_screen_ends_the_adoption() {
-        let (dir, repo) = temp_repo();
-        let a = commit_file(&repo, "a.txt", "1\n", "base");
-        let b = commit_file(&repo, "a.txt", "1\n2\n", "grow");
-        let mut h = idle_app(&dir);
-        let app = &mut h.app;
-        select_row(app, a);
-        let key_a = app.diff_cache_key(a);
-        let data = built_diff(&repo, app, a);
-        app.install(&key_a, data);
-        assert!(app.current_diff_key.as_ref() == Some(&key_a), "A on screen");
-
-        select_row(app, b);
-        let claim = adoptable_warm(app, b);
-        app.load_selected_diff();
-        assert!(claim.adopted(), "the click on B adopted its warm");
-
-        select_row(app, a);
-        let data = built_diff(&repo, app, a);
-        app.install(&key_a, data);
-        assert!(
-            app.current_diff_key.as_ref() == Some(&key_a),
-            "A kept on screen"
-        );
-        assert!(app.diff_load.is_none(), "the wait is over");
-        assert!(!claim.adopted(), "so B's warm is speculative again");
-        assert!(app.adopted_warm.is_none());
     }
 
     /// egui's default `InputOptions::zoom_modifier`, which is what the app reads
@@ -14089,35 +12657,6 @@ mod tests {
         let kinetic = gitkay_style(egui::Style::default()).spacing.scroll.kinetic;
         assert_eq!(kinetic.decay_time, 0.0);
         assert!(!kinetic.rubber_band);
-    }
-
-    /// A pending anchor may only ever be captured on `Anchor`, and `Restore`
-    /// must drop one: it would name a line in a diff the user has navigated away
-    /// from, and firing it against the incoming commit would yank the view to a
-    /// row that means nothing there. `ScrollPlan::of` is the single place that
-    /// distinction is made, so it is the single place worth pinning.
-    #[test]
-    fn scroll_plan_anchors_only_on_the_same_oid() {
-        let a = git2::Oid::from_bytes(&[1u8; 20]).unwrap();
-        let b = git2::Oid::from_bytes(&[2u8; 20]).unwrap();
-
-        assert_eq!(ScrollPlan::of(Some(a), a), ScrollPlan::Anchor);
-        assert_eq!(
-            ScrollPlan::of(Some(b), a),
-            ScrollPlan::Restore,
-            "a commit switch restores the remembered position instead"
-        );
-        assert_eq!(
-            ScrollPlan::of(None, a),
-            ScrollPlan::Restore,
-            "nothing on screen means nothing to anchor to"
-        );
-        // The virtual rows keep one sentinel oid forever, so a working-tree
-        // refresh is a same-oid rebuild and anchors like any other.
-        assert_eq!(
-            ScrollPlan::of(Some(oid_uncommitted()), oid_uncommitted()),
-            ScrollPlan::Anchor
-        );
     }
 
     /// The diff-shaping settings the `build_or_load` tests share.
@@ -15363,11 +13902,8 @@ mod tests {
             let started = std::time::Instant::now();
             h.frame();
             let took = started.elapsed();
-            let installed = h.app.diff_load.is_none()
-                && h.app
-                    .current_diff_key
-                    .as_ref()
-                    .is_some_and(|k| k.oid == oid);
+            let installed =
+                h.app.pane.wait().is_none() && h.app.pane.shown().is_some_and(|k| k.oid == oid);
             match installed_at {
                 None if installed => {
                     installed_at = Some(n);

@@ -88,7 +88,7 @@ pub struct PreHighlight {
     pub hl: Arc<Highlighter>,
     /// The pending scroll anchor, for deciding which file to colour FIRST and how
     /// far to colour before stopping (`diff::anchor_hint`). Both are scheduling
-    /// hints; `apply_loaded_diff` resolves the anchor itself and owns the scroll
+    /// hints; `show_installed` resolves the anchor itself and owns the scroll
     /// position, and nothing here may become that.
     pub anchor: Option<DiffAnchor>,
     /// The diff pane's height in rows, which is what bounds the pass: colour the
@@ -118,7 +118,7 @@ pub struct DiffLoadJob {
 
 /// Deliver a `data: None` result for a diff-load worker exiting without a diff
 /// (superseded, discover failure, panic) — the single form of the "every worker
-/// exit reports" invariant. The UI tracks the worker in `inflight_loads`, and a
+/// exit reports" invariant. The pane loader tracks the worker, and a
 /// silent exit would strand the key there: a later bounce-back to this commit
 /// would then wait on a worker that no longer exists. The drain clears the
 /// tracking and, if the user is by then waiting on exactly this key,

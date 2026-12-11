@@ -413,7 +413,7 @@ same reason: what it still saves is the spans and the cache's entries with their
 rows' `forget` is kept because it costs nothing and keeps the exit path one rule. So `insert` and
 `retain_keys` hand back what they evict, overwrite or purge instead of dropping it, and
 every place the app lets a diff go — those values, a dropped or refused arrival, the copy
-`install_preferring_cache` declines, the outgoing content `set_diff_content` replaces, the
+`show_installed` declines, the outgoing content `set_diff_content` replaces, the
 spans a re-key or theme change blanks (`PerRow::take_all`) — passes it to
 `reaper::dispose`, unconditionally rather than above a size: a send is ~100ns, and a
 threshold would be one more rule to keep right. What the cache hands back goes through
@@ -521,6 +521,112 @@ longer than a frame's budget would restart every frame and never finish. A later
 the next install, a revisit, a span-settings reload — finds the rest through
 `pending_files` and asks for a thread again first. It reports settled itself, nothing
 else being left to.),
+`src/pane_loader.rs` (`PaneLoader`, the diff pane's **wait**: which diff the pane shows
+(`shown`, plus whether that content is still right for it — `mark_shown_stale`), which one
+it waits for (`Wait` — when the wait began, the progress handle the build reports into,
+whether it is a rebuild of the row on screen, its row, and whether it is an adopted warm),
+the foreground loads running per key, the adopted warm's key, and the epoch every dispatch
+and install bumps. Pure in `stats_ledger`'s way: events go in — `select`, `dispatch` and
+its acknowledgement `queued`, `arrive`, `install`, `fail`, `abandon`, the warm drain's
+`open_warm_drain`/`close_warm_drain`, `respan_shown` — and what the app carries out comes
+back as a value (`Select`, `Dispatch`/`Ticket`, `Arrival`, `Installed`). It names WHICH
+diff; the app moves the bytes (`DiffData`, the LRU, the stash), the scroll position and
+the highlighting. The one shared thing it touches is the prefetch pool's claim map,
+through `prefetch`'s own functions. Every rule below was once spread across `GitkApp`'s
+methods, each of which changed the wait, the content, the stats ledger and the scroll in
+one body.
+**The click adopts an adoptable warm instead of building the diff twice**: `dispatch`,
+right after its check for a foreground load of the key still running, calls `adopt_warm`
+for a real commit and, when it adopts, arms an adopted wait with a fresh progress handle
+(the placeholder says "already being built in the background" rather than a phase nothing
+reports), records the adopted key, and answers `Dispatch::Waiting` — no claim, no job.
+Limited to rows one blob dominates (parallel ceiling < `ADOPT_MAX_CEILING`) because that
+is where waiting costs nothing: elsewhere the foreground's split patch pass gains up to
+4.5x over the single-threaded warm (see **Startup & timing**), so a multi-delta or cheap
+row keeps the old behaviour — the foreground proceeds and the duplicate is accepted.
+**The fallback is structural**: `open_warm_drain` reads whether the adopted key is still
+claimed BEFORE the app drains `prefetch_rx`, and `close_warm_drain` decides AFTER, on the
+token only `open_warm_drain` makes; since every warm sends before it releases its claim, a
+claim seen gone means its result, if any, has been drained — and installed (or, a failed
+build, cleared), unless it was not this view's diff — so a reader still waiting means it
+ended undelivered and `load_selected_diff` dispatches the real foreground load
+(`adopt_warm` cannot adopt a released claim). Reading the claim after the drain would race
+a warm that sends and releases in between, and build the key twice; the token pair is the
+one place that order lives, and the suite drives it against a real claim map.
+**"Still waiting" is read off the wait, never off a key** (`waiting_on_adopted`: the wait
+is adopted, for that row, and the row is still selected). A span-settings reload — theme,
+syntax on/off, `[diff.languages]` — moves the current key under the wait without
+dispatching anything, so `awaiting`'s key equality would leave the placeholder up for
+good. The same reload is why `awaiting` (`awaits`) still accepts an adopted result whose
+key moved in span fields alone (`spans_alone_moved`), and `install` re-keys it — the same
+re-key every install takes (spans blanked when theme, syntax or the grammar map moved);
+there is no separate re-key ahead of the decision. A key moved in anything diff-shaping
+(settings, drivers) is not this view's diff, is dropped, and the claim-gone fallback
+builds the real one.
+**Every re-key of a built diff goes through `respan`** — `respan_shown` (the config
+reload's re-key of the displayed diff) and `install` alike: span fields follow the current
+state, and what the rows were BUILT under (settings, drivers, content hash) stays. The
+reload once re-keyed the displayed diff wholesale from `diff_cache_key`, which gave
+old-settings rows the settings of a still-pending toolbar rebuild; that rebuild then looked
+already shown and was dropped, leaving the old content up. `respan` destructures the key
+exhaustively, so a new `DiffCacheKey` field must be classified there to compile. The same
+holds for a FOREGROUND load the reader is waiting on: `awaiting` accepts a result whose key
+differs from the current one in span fields only, and `install` re-keys it. It does NOT ask
+whether the wait is for that row: during the search debounce row X's wait is still armed
+when a stale result for the newly selected row Y lands, and installing Y there is right —
+the install supersedes X's worker (the epoch bump), so X's result is cached rather than
+flashing in over Y, and the debounced dispatch of Y then finds Y on screen. Requiring the
+wait's own row was tried, and cached Y instead, letting X's current result install while
+Y was selected; with exact equality a bounced-back load hit by a theme or grammar reload
+was neither installed nor cached, and nothing re-dispatched it.
+**What happens to a finished diff is one decision**: `arrive` gathers the facts and
+answers from `arrival`, one table (`src/pane_loader.rs`) — read it there. Its doc gives
+each row's reason, among them why a superseded result is cached only for a real commit
+under an exactly current key (row 3: a virtual row's content-keyed result may already be
+stale, and a stale-keyed one could never be hit) and never as a second copy of the key on
+screen, and why a warm overwrites a cached entry where a superseded foreground result does
+not (row 14). A dropped result carries its `DropReason` out of the table, and the drains
+log from that rather than re-deriving it from the facts. A foreground result stops being
+tracked as it arrives, before anything its answer leads to can re-dispatch — or that
+dispatch would take over the dead worker.
+**Every install goes through `GitkApp::install`** — the foreground drain's, the prefetch
+drain's and `load_selected_diff`'s synchronous cache hit: `PaneLoader::install` re-keys,
+supersedes every other in-flight load and ends the wait, answering `Installed`;
+`show_installed` moves the content (an identical key on screen keeps that copy; otherwise
+an LRU copy of the key is preferred, the outgoing diff stashed and a pending anchor
+resolved); and colouring is marked unsettled while `ensure_diff_highlighted` has yet to
+look at the diff (`settled_after_install`; this also covers a pending highlight with an
+unchanged diff). That last step exists because an install can land after the frame's
+`ensure_diff_highlighted` — the prefetch drain runs after it — and the previous diff's
+`highlight_settled` would otherwise let the band dispatch in that same frame, before the
+new diff's colour pass has started. It is conditional because an install that kept the
+identical on-screen copy leaves nothing for `ensure_diff_highlighted` to look at, so
+nothing would write `true` back and the band would stay shut.
+While the reader waits on an adopted warm the drain asks for a repaint every
+`LOADING_TICK`, because a claim released without a send wakes nothing. **Every end of a
+wait goes through the loader's `end_wait`**, the one place the wait is cleared: it ends the
+adoption too (`end_adoption`, which unadopts a warm adopted for any diff but the one
+installed — a key moved in span fields alone (`spans_alone_moved`) is the same diff). So an
+install, an identical-key install (`Installed::Kept`), a failure (`fail`), a selection
+finding the diff already on screen or nothing selected, and the dispatch fallback that
+finds no repository (`abandon`) all end it alike. The identical-key return once cleared the
+wait alone, so an install landing on the key on screen while a warm was adopted for
+another row (the search debounce moving the selection back) left that warm adopted for
+nobody — skipping colour and shipping oversized rows to the UI thread. The adopted key is
+otherwise cleared by `select` when the reader left it, by `dispatch` when it finds a
+foreground load of the key still running (the wait is on that worker instead), and by
+`close_warm_drain` when it falls back. When `select` finds the reader LEFT it — the
+selection moved, or its key moved in anything diff-shaping — it also `unadopt_warm`s the
+claim, so the warm goes back to colouring and to dropping an oversized row on the worker
+instead of shipping it to the UI thread to be freed; a return to the row adopts it again.
+**A key moved in span fields alone has not left it**, by the same predicate `awaits`
+installs the warm's result by (`spans_alone_moved` — one definition, not a second
+"span-only" rule): the adoption is kept, and `dispatch` asks `adopt_warm` for the ADOPTED
+key, the one the warm is claimed under, rather than the moved one. Every history drain
+calls `load_selected_diff`, so comparing exactly there meant a theme, syntax or grammar
+reload followed by a scroll page unadopted the warm, missed it under the new key and built
+the same diff in the foreground beside it — both holding the blob, one result thrown away.
+The kept warm's result installs re-keyed like any span-moved arrival),
 `src/workers.rs` (the four persistent foreground workers and the three jobs they
 run — a clicked diff, a history extension, the reload's driver re-resolution. The
 distinction from `prefetch` is simply that someone is waiting; see **Startup &
@@ -551,93 +657,7 @@ progress. An uncacheable result is installed if still awaited and otherwise drop
 reader's diff, cached on stash like any diff they opened. An adopted `Unconverted` result is
 installed as the raw-content fallback (`textconv_failed` set), not retried — what a
 foreground build would have shown. A warm nobody adopted still drops its oversized and
-unconverted rows on the worker. **The click adopts an adoptable warm instead of building the
-diff twice**: `dispatch_diff_load`, right after its `inflight_loads` check, calls
-`adopt_warm` for a real commit and, when it adopts, arms the loading state with a fresh
-handle and `DiffLoadState::adopted` (the placeholder says "already being built in the
-background" rather than a phase nothing reports), records the key in
-`GitkApp::adopted_warm`, and claims nothing and queues no foreground job. Limited to rows
-one blob dominates (parallel ceiling < `ADOPT_MAX_CEILING`) because that is where waiting
-costs nothing: elsewhere the foreground's split patch pass gains up to 4.5x over the
-single-threaded warm (see **Startup & timing**), so a multi-delta or cheap row keeps the old
-behaviour — the foreground proceeds and the duplicate is accepted. **The fallback is
-structural**: `drain_warms` reads whether the adopted key is still claimed BEFORE it drains
-`prefetch_rx` and decides AFTER (`adopted_warm_undelivered`); since every warm sends before
-it releases its claim, a claim seen gone means its result, if any, has been drained — and
-installed (or, a failed build, cleared), unless it was not this view's diff — so a reader still waiting means it ended
-undelivered and `load_selected_diff` dispatches the real foreground load (`adopt_warm`
-cannot adopt a released claim). Reading the claim after the drain would race a warm that
-sends and releases in between, and build the key twice; `drain_warms` is the one place that
-order lives, behind a `WarmDrain` trait so the tests drive it with a scripted warm. **"Still
-waiting" is read off the load state, never off a key** (`waits_on_adopted`: the armed load
-is adopted, for that row, and the row is still selected). A span-settings reload — theme,
-syntax on/off, `[diff.languages]` — moves the current key under the wait without dispatching
-anything, so `awaiting`'s key equality would leave the placeholder up for good. The same
-reload is why `awaiting` (`awaits`) still accepts an adopted result whose key moved in span
-fields alone (`spans_alone_moved`), and the install re-keys it through `rekey_for_install`,
-the same re-key every install takes (spans blanked when theme, syntax or the grammar map
-moved) — there is no separate re-key ahead of the decision; a key moved in anything
-diff-shaping (settings, drivers) is not this view's diff, is dropped, and the claim-gone
-fallback builds the real one. **Every re-key of a built diff goes through `respan`** — the config reload's
-re-key of the displayed diff and `rekey_for_install` alike: span fields follow the current
-state, and what the rows were BUILT under (settings, drivers, content hash) stays. The
-reload once re-keyed the displayed diff wholesale from `diff_cache_key`, which gave
-old-settings rows the settings of a still-pending toolbar rebuild; that rebuild then looked
-already shown and was dropped, leaving the old content up. `respan` destructures the key
-exhaustively, so a new `DiffCacheKey` field must be classified there to compile. The
-same holds for a FOREGROUND load the reader is waiting on: `awaiting` (`awaits`) accepts a
-result whose key differs from the current one in span fields only, and both drains install
-it re-keyed through `rekey_for_install`. It does NOT ask whether the armed load is for that
-row: during the search debounce row X's load is still armed when a stale result for the
-newly selected row Y lands, and installing Y there is right — the install supersedes X's
-worker (the epoch bump), so X's result is cached rather than flashing in over Y, and the
-debounced dispatch of Y then finds Y on screen. Requiring the load's own row was tried, and
-cached Y instead, letting X's current result install while Y was selected; with exact equality a bounced-back load hit by a theme or
-grammar reload was neither installed nor cached, and nothing re-dispatched it.
-**What happens to a finished diff is one decision**: both drains gather `ArrivalFacts` and
-act on `arrival()`, one table (src/main.rs) — read it there. Its doc gives each row's
-reason, among them why a superseded result is cached only for a real commit under an
-exactly current key (row 3: a virtual row's content-keyed result may already be stale, and
-a stale-keyed one could never be hit) and never as a second copy of the key on screen, and
-why a warm overwrites a cached entry where a superseded foreground result does not (row 14).
-A dropped result carries its `DropReason` out of the table, and the drains log from that
-rather than re-deriving it from the facts.
-**Every install goes through `GitkApp::install`** — the foreground drain's, the prefetch
-drain's and `load_selected_diff`'s synchronous cache hit: re-key (`rekey_for_install`),
-supersede every other in-flight load (bump `diff_load_epoch`), install
-(`install_preferring_cache`), and mark colouring unsettled while `ensure_diff_highlighted`
-has yet to look at the diff (`settled_after_install`; this also covers a pending highlight
-with an unchanged diff). That last step exists because an install can land after the
-frame's `ensure_diff_highlighted` — the prefetch drain runs after it — and the previous
-diff's `highlight_settled` would otherwise let the band dispatch in that same frame, before
-the new diff's colour pass has started. It is conditional because an install that kept the
-identical on-screen copy leaves nothing for `ensure_diff_highlighted` to look at, so nothing
-would write `true` back and the band would stay shut.
-While the reader waits on an adopted warm the drain asks for a repaint every
-`LOADING_TICK`, because a claim released without a send wakes nothing. **Every end of a
-wait goes through `GitkApp::end_wait`**, the one place `diff_load` is cleared: it ends the
-adoption too (`end_adoption`, which unadopts a warm adopted for any diff but the one
-installed — a key moved in span fields alone (`spans_alone_moved`) is the same diff). So an install (`apply_loaded_diff`), a failed load (`clear_failed_load`), the
-identical-key return of `install_preferring_cache`, `load_selected_diff` finding the diff
-already on screen or nothing selected, and the dispatch fallback that finds no repository
-all end it alike. The identical-key return once cleared the load alone, so an install
-landing on the key on screen while a warm was adopted for another row (the search debounce
-moving the selection back) left that warm adopted for nobody — skipping colour and shipping
-oversized rows to the UI thread. `adopted_warm` is otherwise cleared by `load_selected_diff`
-when the reader left it, by `dispatch_diff_load` when it finds a foreground worker already
-building the key (the wait is on that worker instead), and by the claim-gone fallback itself
-(which `take`s it before dispatching the real load). When `load_selected_diff` finds the reader LEFT it — the selection moved, or its key moved
-in anything diff-shaping —
-it also `unadopt_warm`s the claim, so the warm goes back to colouring and to dropping an
-oversized row on the worker instead of shipping it to the UI thread to be freed; a return to
-the row adopts it again. **A key moved in span fields alone has not left it**, by the same
-predicate `awaits` installs the warm's result by (`spans_alone_moved` — one definition,
-not a second "span-only" rule): the adoption is kept, and `dispatch_diff_load` asks
-`adopt_warm` for the ADOPTED key, the one the warm is claimed under, rather than the moved
-one. Every history drain calls `load_selected_diff`, so comparing exactly there meant a theme,
-syntax or grammar reload followed by a scroll page unadopted the warm, missed it under the
-new key and built the same diff in the foreground beside it — both holding the blob, one
-result thrown away. The kept warm's result installs re-keyed like any span-moved arrival. A warm's colour pass is handed to the `gitkay-colour-{k}` tokenizer
+unconverted rows on the worker. The PANE's side of adoption — when a click adopts a warm, how a wait on one ends, and the fallback when it ends undelivered — is `pane_loader`'s; see that module. A warm's colour pass is handed to the `gitkay-colour-{k}` tokenizer
 (`SPECULATIVE_TOKENIZERS`) together with the built diff and the row's in-flight claim, and
 the worker returns at once. The tokenizer keeps up to `TOKENIZER_QUEUE_CAP` warms ordered
 nearest to where the reader is NOW (`PrefetchTarget::row` against the anchor — `prefetch_anchor`,
@@ -1116,10 +1136,10 @@ The invariants:
   folds in the git dir, an attributes fingerprint, the diff-affecting config and the
   crate version. That list has been wrong three times — extend it, don't trust it.
 - **Every diff-load worker exit reports a `DiffLoadResult`** — success, failure,
-  supersession or panic. The loading state and `inflight_loads` both depend on it. An
-  adopted load has no worker to report: it relies on the warm's claim instead, the drain
-  dispatching the foreground load once that claim is gone with nothing installed (see
-  `prefetch.rs` under **Architecture**).
+  supersession or panic. The pane loader's wait and its record of running loads both
+  depend on it. An adopted wait has no worker to report: it relies on the warm's claim
+  instead, the drain dispatching the foreground load once that claim is gone with nothing
+  installed (see `pane_loader.rs` under **Architecture**).
 
 ### The commit order
 
@@ -1505,7 +1525,7 @@ sorted drivers keep the same rows with the same rewritten parents.
   numbers are always the recorded content's, and a reload that found the same content
   still answers the row. `diff_built` stays real-commits-only: it also runs for
   the diff being REPLACED (`cache_diff`), which may predate an edit. And while the pane
-  is loading a virtual row — `DiffLoadState::oid` — the dispatch leaves it out
+  is loading a virtual row — `Wait::oid` — the dispatch leaves it out
   (`pane_loading`): its stats job would be a second full worktree diff built only to
   count what the install is about to count.
   A row the pane never shows still gets its stats job, as before.
@@ -1773,15 +1793,16 @@ sorted drivers keep the same rows with the same rewritten parents.
   (`LOADING_TICK`): the worker only repaints when it FINISHES, and a long build
   produces no input, so without it the counter freezes at whatever the blanking frame
   read — precisely the "is it stuck?" impression it exists to remove. And the handle
-  lives on `GitkApp::diff_load` (`DiffLoadState`) **beside the start instant and the
-  is-this-a-rebuild flag, in one `Option`**, so "a diff is loading" stays one answer;
-  `inflight_loads` maps each running key to its handle so a bounce-back adopts the
-  worker AND its progress instead of resetting the display to "comparing trees". The
+  lives on the pane loader's `Wait` **beside the start instant and the
+  is-this-a-rebuild flag, in one `Option`**, so "the pane is waiting" stays one answer;
+  the loader maps each running foreground key to its handle so a bounce-back takes over
+  the worker AND its progress instead of resetting the display to "comparing trees". The
   rebuild flag (which suppresses the placeholder — see the delay above) belongs in
-  there for the same reason the other two do: it is meaningful only while a load runs,
-  and as a bare `bool` beside the `Option` it was a third thing to reset in lockstep.
-  `arm_diff_load` writes all three, on every dispatch rather than the first of a burst,
-  so a load that changes character mid-flight is classified by its latest dispatch.
+  there for the same reason the other two do: it is meaningful only while a wait is
+  armed, and as a bare `bool` beside the `Option` it was a third thing to reset in
+  lockstep. Every dispatch re-aims all three rather than the first of a burst only — and
+  keeps the start instant — so a load that changes character mid-flight is classified by
+  its latest dispatch.
 - **Diffstat block** (`src/diffstat.rs`): the `--stat` summary drawn above the patch,
   formatted from counts the build already has instead of asked of libgit2. `Diff::stats`
   is a COMPLETE second pass — it regenerates every patch, takes its line counts and
@@ -1917,7 +1938,7 @@ sorted drivers keep the same rows with the same rewritten parents.
   rename detection collapses two entries into one), so `load_selected_diff`
   captures a `DiffAnchor` — byte path, side, git line number, and rows below
   the viewport's top — from the content still on screen, and
-  `apply_loaded_diff` resolves it back to a row through a five-rung ladder
+  `show_installed` resolves it back to a row through a five-rung ladder
   (the line, the next surviving line at or after it, its file's header, the
   nearest surviving file's header, the top) into the existing
   `diff_scroll_to`. Rung 4 finds that neighbour by taking the last entry whose
@@ -1947,11 +1968,11 @@ sorted drivers keep the same rows with the same rewritten parents.
   wiring — and it must stay ABOVE the synchronous cache-hit install, which
   resolves the anchor in the same call. `ScrollPlan::of` is the single place
   the switch-vs-rebuild distinction is made. A pending anchor is cleared at
-  three sites — `load_selected_diff`'s identical-key early return, its
-  unconditional clear ahead of the match (which also covers the no-selection
-  bail-out), and `install_preferring_cache`'s identical-content early return
-  — but what actually keeps a stale one from firing against the wrong diff is
-  the oid it is tagged with: `apply_loaded_diff` drops any anchor whose tag
+  three sites — `load_selected_diff`'s unconditional clear after the pane
+  loader's `select` (which covers the identical-key and no-selection
+  bail-out), and `show_installed`'s `Installed::Kept` arm (the identical key
+  already on screen) — but what actually keeps a stale one from firing against the
+  wrong diff is the oid it is tagged with: `show_installed` drops any anchor whose tag
   doesn't match the oid it is installing. The resolve writes `diff_scroll_to`
   only when one was pending (a commit switch sets that field before the
   content arrives, and the render preserves it across the in-flight load).
@@ -2452,7 +2473,7 @@ The invariants:
   including a same-line-count rewrite, and `…_follows_git_adds_rules`). The cost probe
   charges any side whose blob is not in the odb — the worktree side of every
   uncommitted delta, modified or untracked — at its `stat` size.
-- **The context menu takes its oid from `current_diff_key`, never `selected_oid()`**, and
+- **The context menu takes its oid from the diff on screen (`PaneLoader::shown`), never `selected_oid()`**, and
   is pinned to the diff it was opened over by `diff_menu_salt` — otherwise an open menu
   survives the diff being replaced and writes a file the user never right-clicked.
 - **Each destructive guard is pinned by a test demonstrated to fail without it.** A new
@@ -2533,6 +2554,18 @@ there ends at the same chunk count), and an over-long row cut on a char boundary
 holds the summary to a brute-force recount from the text over about two and a half
 blocks of every row shape and over a `gather`ed permutation of them, and `tab_count` to
 the true count of a saturated row,
+`pane_loader` (driven through its events alone, over a real claim map and no repository:
+the row on screen not loaded again and an abandoned wait superseded, the pane cleared to
+nothing, the scroll plan, a bounce-back waiting on the foreground load still running —
+its progress included — and one that bailed redispatched, an unqueued or virtual load
+never waited on, the wait's clock kept across a burst, a wait surviving a span-only
+reload, a respanned or stale diff on screen, the install's two outcomes and its
+supersession, adoption — leaving and returning, a span-only key move keeping it, an
+install of another diff or of the key on screen ending it — the warm drain's frame order
+(a warm that sends and releases mid-drain installed, never rebuilt; one released without
+sending falling back), and `arrival`'s table row by row — each row a baseline with its one
+deciding fact flipped, every drop with its reason, the precedence where two rows match,
+and the retired `warm_disposition` truth table ported whole),
 `stats_ledger` (driven through its events alone, never its fields: the two-phase offer,
 the reflog dedupe, the pane leaving its own virtual row out, an invalidation re-opening the
 gate before anything lands, a stale or short result re-opening it and a failure not, the
@@ -2622,13 +2655,8 @@ binaries, symlinks, modes, and every refusal the write layer owes the user), and
 layout, diff integration over temp repos, and UI helpers — including
 `loading_diff_text`, whose cases (three phases, and an adopted warm building in the
 background) are each a sentence the reader will stare at while they wait;
-`arrival`'s table row by row — each row a baseline with its one deciding fact flipped, every
-drop with its reason, the precedence where two rows match, and the retired
-`warm_disposition` truth table ported whole — `settled_after_install` against
-`band_warmable` (an install that kept the on-screen copy must not shut the band),
-`adopted_warm_undelivered`'s truth table and `drain_warms`' frame order against a scripted
-warm (one that sends and releases mid-drain is installed, never rebuilt; one released without
-sending falls back), the load-state "still waiting" predicate and the span-only re-key; and
+`settled_after_install` against `band_warmable` (an install that kept the on-screen copy
+must not shut the band); and
 the soft-wrap seam: a wrapped line's rows tiling it under one gutter,
 the spans rebased to the window each row draws, and — headless, through
 `show_virtualized_diff` itself — the pane laying out VISUAL rows while reporting

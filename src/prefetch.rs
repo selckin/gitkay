@@ -2332,7 +2332,7 @@ fn send_row_stats(ctx: &WorkerCtx, epoch: u64, oid: git2::Oid, data: &DiffData) 
 ///
 /// Carries no span generation: every setting that shapes a span is now either in
 /// `DiffCacheKey` — `theme`, `enabled`, and `[diff.languages]` through its
-/// fingerprint — or shapes none at all, which is `diff_bg`. So `key_is_current`
+/// fingerprint — or shapes none at all, which is `diff_bg`. So the key being current
 /// answers the staleness question for the spans as well as for the diff, and a
 /// result built under an edited grammar map is dropped as stale-KEYED.
 pub struct WarmResult {

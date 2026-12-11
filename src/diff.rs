@@ -964,7 +964,7 @@ pub struct DiffData {
     pub lines: Arc<DiffLines>,
     /// The rows' syntax spans, indexed alongside `lines`. Part of the diff because the
     /// LRU deliberately hands a revisited commit its colour back (see
-    /// `install_preferring_cache`); deliberately NOT part of the persistent store,
+    /// `GitkApp::show_installed`); deliberately NOT part of the persistent store,
     /// whose entries are theme-independent.
     pub spans: RowSpans,
     pub files: Arc<Vec<FileEntry>>,

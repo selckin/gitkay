@@ -183,7 +183,144 @@ pub const fn respan(built: &DiffCacheKey, fresh: &DiffCacheKey) -> DiffCacheKey 
 
 /// Whether a result built under `from` carries spans that are wrong under `to`: the
 /// theme, syntax on/off, or the grammar map moved between them. Shared by both
-/// re-keying installs (`GitkApp::rekey_for_install`).
+/// re-keying install (`PaneLoader::install`).
 pub fn spans_outlived(from: &DiffCacheKey, to: &DiffCacheKey) -> bool {
     from.theme != to.theme || from.enabled != to.enabled || from.languages != to.languages
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::diff;
+    use crate::diff::tests::base_settings as ds;
+    use crate::tests::oid;
+
+    /// The invariant the range row's synchronous cache hit rests on: the key its worker
+    /// caches a result under is the key the UI already built before dispatching. Taking
+    /// its `content` from the computed diff would break that — the UI cannot know that
+    /// value — which is exactly why the working-tree rows miss on every visit.
+    #[test]
+    fn finalize_only_re_keys_the_rows_that_had_nothing_else_to_pin_them() {
+        use highlight::EmbeddedThemeName as T;
+        let data = DiffData::new(
+            vec![diff::DiffLine::new("+x", diff::LineKind::Add)],
+            Vec::new(),
+        );
+        let key = |o: git2::Oid, content: u64| DiffCacheKey {
+            oid: o,
+            settings: ds(),
+            theme: T::CatppuccinMocha,
+            enabled: true,
+            content,
+            drivers: 0,
+            languages: 0,
+        };
+
+        let ends = diff::RangeEnds {
+            base: oid(1),
+            head: oid(2),
+        };
+        let pinned = diff::hash_range_ends(ends);
+        assert_eq!(
+            finalize_diff_key(key(diff::oid_range(), pinned), CommitKind::Range, &data).content,
+            pinned,
+            "the endpoints already pinned it — finalize must leave the key alone"
+        );
+        assert_eq!(
+            finalize_diff_key(key(oid(3), 0), CommitKind::Real, &data).content,
+            0,
+            "a real commit's oid pins it"
+        );
+        assert_ne!(
+            finalize_diff_key(
+                key(diff::oid_uncommitted(), 0),
+                CommitKind::Uncommitted,
+                &data
+            )
+            .content,
+            0,
+            "nothing but the diff pins a working-tree row"
+        );
+    }
+
+    /// A diff's span fields follow a reload; what it was BUILT under does not. The
+    /// regression: a toolbar toggle had already moved `diff_settings` while its rebuild
+    /// was in flight, a theme reload re-keyed the displayed (old-settings) diff with the
+    /// NEW settings, and the rebuild then looked "already shown" and was dropped — the
+    /// old content stayed on screen under the new settings' key.
+    #[test]
+    fn respan_moves_only_the_span_fields_of_a_built_diffs_key() {
+        use highlight::EmbeddedThemeName as T;
+        let built = DiffCacheKey {
+            oid: oid(1),
+            settings: ds(),
+            theme: T::CatppuccinMocha,
+            enabled: true,
+            content: 5,
+            drivers: 6,
+            languages: 0,
+        };
+        let mut now = ds();
+        now.context += 1; // the toolbar moved the settings; the rebuild is in flight
+        let fresh = DiffCacheKey {
+            oid: oid(1),
+            settings: now,
+            theme: T::CatppuccinLatte,
+            enabled: false,
+            content: 0,
+            drivers: 9,
+            languages: 7,
+        };
+        let respanned = respan(&built, &fresh);
+        assert!(respanned.settings == built.settings, "built under, so kept");
+        assert_eq!(respanned.drivers, built.drivers, "built under, so kept");
+        assert_eq!(respanned.content, built.content, "its content, so kept");
+        assert_eq!(respanned.oid, built.oid);
+        assert_eq!(respanned.theme, T::CatppuccinLatte, "span field follows");
+        assert!(!respanned.enabled, "span field follows");
+        assert_eq!(respanned.languages, 7, "span field follows");
+    }
+
+    #[test]
+    fn only_a_key_moved_by_span_settings_alone_is_rekeyed_for_an_adopted_wait() {
+        use highlight::EmbeddedThemeName as T;
+        let current = DiffCacheKey {
+            oid: oid(1),
+            settings: ds(),
+            theme: T::CatppuccinMocha,
+            enabled: true,
+            content: 0,
+            drivers: 0,
+            languages: 0,
+        };
+        let moved = |f: fn(&mut DiffCacheKey)| {
+            let mut k = current.clone();
+            f(&mut k);
+            k
+        };
+        assert!(spans_alone_moved(&current, &current));
+        assert!(spans_alone_moved(
+            &moved(|k| k.theme = T::CatppuccinLatte),
+            &current
+        ));
+        assert!(spans_alone_moved(&moved(|k| k.enabled = false), &current));
+        assert!(spans_alone_moved(&moved(|k| k.languages = 7), &current));
+        assert!(!spans_alone_moved(
+            &moved(|k| k.settings.context += 1),
+            &current
+        ));
+        assert!(!spans_alone_moved(&moved(|k| k.drivers = 7), &current));
+        assert!(!spans_alone_moved(&moved(|k| k.content = 7), &current));
+        assert!(!spans_alone_moved(&moved(|k| k.oid = oid(2)), &current));
+
+        // Which re-keys blank the arriving spans: the foreground drain's rule, shared.
+        assert!(spans_outlived(
+            &moved(|k| k.theme = T::CatppuccinLatte),
+            &current
+        ));
+        assert!(spans_outlived(&moved(|k| k.enabled = false), &current));
+        // A grammar-map change alone: spans tokenized with the old grammar are wrong.
+        assert!(spans_outlived(&moved(|k| k.languages = 7), &current));
+        assert!(!spans_outlived(&current, &current));
+    }
 }
