@@ -5044,6 +5044,71 @@ impl GitkApp {
         }
     }
 
+    /// Install, cache, clear or drop one finished foreground load
+    /// (`PaneLoader::arrive`) — a worker's, or the synchronous fallback's.
+    fn take_foreground(&mut self, result: DiffLoadResult) {
+        let DiffLoadResult { epoch, key, data } = result;
+        let arrival = self.pane.arrive(
+            Arriving::Foreground {
+                epoch,
+                key: &key,
+                has_data: data.is_some(),
+                build_failed: data.as_ref().is_some_and(DiffData::build_failed),
+            },
+            self.selected_oid(),
+            &self.key_basis(),
+            self.diff_cache.contains(&key),
+        );
+        match (arrival, data) {
+            // Only its key can be behind (span fields; `arrival`, row 1), which
+            // `install` re-keys.
+            (Arrival::Install, Some(data)) => self.install(&key, data),
+            (Arrival::Cache, Some(data)) => {
+                // Superseded but successfully computed, and still a valid entry
+                // (`arrival`, row 3). Logged: this compute never reached the
+                // screen — repeats of this line are the duplicate-work signal that
+                // exposed the pre-dedupe stacking.
+                log_superseded_result(&key, &data);
+                self.cache_diff(key, data);
+            }
+            // The current load failed (the repo was momentarily unavailable, or the
+            // build itself failed). Stop the spinner and clear the pane — keeping
+            // the previous commit's diff would misattribute it to the now-selected
+            // commit. Stashed first so a revisit is instant; re-selecting this
+            // commit retries.
+            (Arrival::ClearPane, data) => {
+                reaper::dispose(data);
+                self.clear_failed_load();
+            }
+            // The adopted worker turned out to have bailed pre-compute (it was
+            // superseded before it started, then the user bounced back). Nothing
+            // else will deliver this diff — dispatch a fresh load. No retry loop:
+            // that fresh load runs under the current epoch, so its failure clears.
+            (Arrival::Redispatch, data) => {
+                reaper::dispose(data);
+                self.load_selected_diff();
+            }
+            // A superseded failure or pre-compute bail: nothing to install,
+            // but log it — during the dedupe diagnosis the open question was
+            // "did that worker ever report?", and this line is the answer.
+            (Arrival::Drop(DropReason::Bailed), data) => {
+                reaper::dispose(data);
+                log::debug!("diff-load: superseded bail/failure for {}", key.oid);
+            }
+            (Arrival::Drop(reason), Some(data)) => {
+                log_superseded_result(&key, &data);
+                reaper::dispose(data);
+                // `cache_diff` used to be the one refusing this, and said so.
+                if reason == DropReason::BuildFailed {
+                    log_failed_build_not_cached(key.oid);
+                }
+            }
+            (Arrival::Install | Arrival::Cache | Arrival::Drop(_), None) => {
+                unreachable!("arrival installs, caches or drops rows only when they arrived")
+            }
+        }
+    }
+
     /// Install, cache or drop one finished warm (`PaneLoader::arrive`).
     fn take_warm(&mut self, warm: WarmResult) {
         let WarmResult {
@@ -5196,8 +5261,14 @@ impl GitkApp {
                     );
                     let key =
                         finalize_diff_key(self.diff_cache_key(oid), scope.source.kind(), &data);
-                    let installed = self.pane.place(key);
-                    self.show_installed(installed, data);
+                    // Decided and installed like a worker's result, under the epoch
+                    // this dispatch issued: a failed build clears the pane rather than
+                    // becoming the key on screen, and an install unsettles colouring.
+                    self.take_foreground(DiffLoadResult {
+                        epoch,
+                        key,
+                        data: Some(data),
+                    });
                 }
                 // No repo and no worker — end the just-armed wait so the pane doesn't
                 // stick on the placeholder; the previous diff stays on screen.
@@ -8109,66 +8180,7 @@ impl GitkApp {
         // (the user moved on) fails the epoch check — but if it computed successfully we
         // still cache it, so returning to that commit is instant instead of recomputing.
         while let Ok(result) = self.diff_load_rx.try_recv() {
-            let DiffLoadResult { epoch, key, data } = result;
-            let arrival = self.pane.arrive(
-                Arriving::Foreground {
-                    epoch,
-                    key: &key,
-                    has_data: data.is_some(),
-                    build_failed: data.as_ref().is_some_and(DiffData::build_failed),
-                },
-                self.selected_oid(),
-                &self.key_basis(),
-                self.diff_cache.contains(&key),
-            );
-            match (arrival, data) {
-                // Only its key can be behind (span fields; `arrival`, row 1), which
-                // `install` re-keys.
-                (Arrival::Install, Some(data)) => self.install(&key, data),
-                (Arrival::Cache, Some(data)) => {
-                    // Superseded but successfully computed, and still a valid entry
-                    // (`arrival`, row 3). Logged: this compute never reached the
-                    // screen — repeats of this line are the duplicate-work signal that
-                    // exposed the pre-dedupe stacking.
-                    log_superseded_result(&key, &data);
-                    self.cache_diff(key, data);
-                }
-                // The current load failed (the repo was momentarily unavailable, or the
-                // build itself failed). Stop the spinner and clear the pane — keeping
-                // the previous commit's diff would misattribute it to the now-selected
-                // commit. Stashed first so a revisit is instant; re-selecting this
-                // commit retries.
-                (Arrival::ClearPane, data) => {
-                    reaper::dispose(data);
-                    self.clear_failed_load();
-                }
-                // The adopted worker turned out to have bailed pre-compute (it was
-                // superseded before it started, then the user bounced back). Nothing
-                // else will deliver this diff — dispatch a fresh load. No retry loop:
-                // that fresh load runs under the current epoch, so its failure clears.
-                (Arrival::Redispatch, data) => {
-                    reaper::dispose(data);
-                    self.load_selected_diff();
-                }
-                // A superseded failure or pre-compute bail: nothing to install,
-                // but log it — during the dedupe diagnosis the open question was
-                // "did that worker ever report?", and this line is the answer.
-                (Arrival::Drop(DropReason::Bailed), data) => {
-                    reaper::dispose(data);
-                    log::debug!("diff-load: superseded bail/failure for {}", key.oid);
-                }
-                (Arrival::Drop(reason), Some(data)) => {
-                    log_superseded_result(&key, &data);
-                    reaper::dispose(data);
-                    // `cache_diff` used to be the one refusing this, and said so.
-                    if reason == DropReason::BuildFailed {
-                        log_failed_build_not_cached(key.oid);
-                    }
-                }
-                (Arrival::Install | Arrival::Cache | Arrival::Drop(_), None) => {
-                    unreachable!("arrival installs, caches or drops rows only when they arrived")
-                }
-            }
+            self.take_foreground(result);
         }
 
         // Apply finished background-highlight results (one batch per file) for
@@ -12324,6 +12336,55 @@ mod tests {
     /// been dispatched: what a test then does is the only thing that happens.
     fn idle_app(dir: &tempfile::TempDir) -> HeadlessApp {
         HeadlessApp::new(dir.path().to_str().unwrap(), cli::Scope::default())
+    }
+
+    /// With no foreground worker to take it, a load is built synchronously on the frame
+    /// loop. A build that fails there is no more an answer than a worker's failure is:
+    /// installed, the empty diff became the key on screen, and every later selection of
+    /// the row took the identical-key return and never built it again.
+    #[test]
+    fn a_failed_synchronous_build_is_not_installed() {
+        let (dir, repo) = temp_repo();
+        commit_file(&repo, "a.txt", "1\n", "base");
+        let tip = commit_file(&repo, "a.txt", "1\n2\n", "grow");
+        let mut h = idle_app(&dir);
+        let app = &mut h.app;
+        app.foreground = None;
+        app.selected = Some(app.commit_index_by_oid[&tip]);
+        // Unreadable now, as a pruned odb would leave it: the list was walked before.
+        drop(repo);
+        crate::test_repo::remove_loose_object(dir.path(), tip);
+        let repo = crate::test_repo::open_repo(dir.path());
+        assert!(
+            built_diff(&repo, app, tip).build_failed(),
+            "control: the build does fail"
+        );
+        app.load_selected_diff();
+        assert!(app.pane.wait().is_none(), "the wait is over");
+        assert!(
+            app.pane.shown().is_none(),
+            "nothing on screen, so selecting the row again rebuilds it"
+        );
+    }
+
+    /// A synchronous build that succeeds is installed like any other: in particular the
+    /// prefetch band waits for its colour pass, as it does after every install.
+    #[test]
+    fn a_synchronous_build_is_installed_like_any_other() {
+        let (dir, repo) = temp_repo();
+        commit_file(&repo, "a.txt", "1\n", "base");
+        let tip = commit_file(&repo, "a.txt", "1\n2\n", "grow");
+        let mut h = idle_app(&dir);
+        let app = &mut h.app;
+        app.foreground = None;
+        app.highlight_settled = true;
+        app.selected = Some(app.commit_index_by_oid[&tip]);
+        app.load_selected_diff();
+        assert!(app.pane.shown().is_some_and(|k| k.oid == tip), "installed");
+        assert!(
+            !app.highlight_settled,
+            "the band waits for the new diff's colour pass"
+        );
     }
 
     /// `oid`'s diff as a build under the app's current settings produces it.

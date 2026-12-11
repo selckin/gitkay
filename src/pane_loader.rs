@@ -506,9 +506,8 @@ impl PaneLoader {
         self.place(fresh)
     }
 
-    /// `key` goes on screen, as it is: no re-key and no supersession. Only the
-    /// synchronous fallback comes here directly.
-    pub fn place(&mut self, key: DiffCacheKey) -> Installed {
+    /// `key` goes on screen, as it is: the half of `install` after the re-key.
+    fn place(&mut self, key: DiffCacheKey) -> Installed {
         if self.shows_current(&key) {
             self.end_wait(Some(&key));
             return Installed::Kept { key };

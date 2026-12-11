@@ -590,7 +590,13 @@ log from that rather than re-deriving it from the facts. A foreground result sto
 tracked as it arrives, before anything its answer leads to can re-dispatch — or that
 dispatch would take over the dead worker.
 **Every install goes through `GitkApp::install`** — the foreground drain's, the prefetch
-drain's and `load_selected_diff`'s synchronous cache hit: `PaneLoader::install` re-keys,
+drain's and `load_selected_diff`'s synchronous cache hit — and every finished FOREGROUND
+build reaches it through `arrive` first, the synchronous fallback (no foreground worker to
+take the job) included: it hands its result to the same handler a worker's goes to
+(`take_foreground`), under the epoch its own dispatch issued. Placed on screen directly,
+as it once was, a failed build became the key on screen and the row was never rebuilt,
+and a successful one left the band free to dispatch before the diff's colour pass
+started. `install`: `PaneLoader::install` re-keys,
 supersedes every other in-flight load and ends the wait, answering `Installed`;
 `show_installed` moves the content (an identical key on screen keeps that copy; otherwise
 an LRU copy of the key is preferred, the outgoing diff stashed and a pending anchor
@@ -2656,7 +2662,8 @@ layout, diff integration over temp repos, and UI helpers — including
 `loading_diff_text`, whose cases (three phases, and an adopted warm building in the
 background) are each a sentence the reader will stare at while they wait;
 `settled_after_install` against `band_warmable` (an install that kept the on-screen copy
-must not shut the band); and
+must not shut the band); the synchronous fallback's result decided like a worker's (a
+failed build not installed, a successful one unsettling colour); and
 the soft-wrap seam: a wrapped line's rows tiling it under one gutter,
 the spans rebased to the window each row draws, and — headless, through
 `show_virtualized_diff` itself — the pane laying out VISUAL rows while reporting
