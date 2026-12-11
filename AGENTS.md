@@ -495,9 +495,12 @@ own module beside it, so what remains in `main.rs` is the UI and the wiring.
     there to compile.
   - **What happens to a finished diff is one decision**: `arrive` answers from
     `arrival`, one table — read it in `src/pane_loader.rs`, where each row gives its
-    reason. A dropped result carries its `DropReason` out, and the drains log from that.
-    A foreground result stops being tracked as it arrives, before anything its answer
-    leads to can re-dispatch.
+    reason. The rows travel through it: `Arriving` carries them in and the `Arrival`
+    answer hands them back on its arm, so the app never re-pairs a decision with its
+    rows, and both drains carry it out in one place (`take_arrival`). A dropped result
+    carries its `DropReason` out, and the drains log from that, in one wording
+    (`DropReason::why`). A foreground result stops being tracked as it arrives, before
+    anything its answer leads to can re-dispatch.
   - **Every install goes through `GitkApp::install`**, and every finished foreground
     build reaches it through `arrive` first, the synchronous fallback included
     (`take_foreground`, under its own dispatch's epoch) — placed on screen directly, a

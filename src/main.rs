@@ -3412,63 +3412,19 @@ impl GitkApp {
             Arriving::Foreground {
                 epoch,
                 key: &key,
-                has_data: data.is_some(),
-                build_failed: data
-                    .as_ref()
-                    .is_some_and(|d| d.outcome() == BuildOutcome::Failed),
+                data,
             },
             self.selected_oid(),
             &self.key_basis(),
             self.diff_cache.contains(&key),
         );
-        match (arrival, data) {
-            // Only its key can be behind (span fields; `arrival`, row 1), which
-            // `install` re-keys.
-            (Arrival::Install, Some(data)) => self.install(&key, data),
-            (Arrival::Cache, Some(data)) => {
-                // Superseded but successfully computed, and still a valid entry
-                // (`arrival`, row 3). Logged: this compute never reached the
-                // screen — repeats of this line are the duplicate-work signal that
-                // exposed the pre-dedupe stacking.
-                log_superseded_result(&key, &data);
-                self.cache_diff(key, data);
-            }
-            // The current load failed (the repo was momentarily unavailable, or the
-            // build itself failed). Stop the spinner and clear the pane — keeping
-            // the previous commit's diff would misattribute it to the now-selected
-            // commit. Stashed first so a revisit is instant; re-selecting this
-            // commit retries.
-            (Arrival::ClearPane, data) => {
-                reaper::dispose(data);
-                self.clear_failed_load();
-            }
-            // The adopted worker turned out to have bailed pre-compute (it was
-            // superseded before it started, then the user bounced back). Nothing
-            // else will deliver this diff — dispatch a fresh load. No retry loop:
-            // that fresh load runs under the current epoch, so its failure clears.
-            (Arrival::Redispatch, data) => {
-                reaper::dispose(data);
-                self.load_selected_diff();
-            }
-            // A superseded failure or pre-compute bail: nothing to install,
-            // but log it — during the dedupe diagnosis the open question was
-            // "did that worker ever report?", and this line is the answer.
-            (Arrival::Drop(DropReason::Bailed), data) => {
-                reaper::dispose(data);
-                log::debug!("diff-load: superseded bail/failure for {}", key.oid);
-            }
-            (Arrival::Drop(reason), Some(data)) => {
-                log_superseded_result(&key, &data);
-                reaper::dispose(data);
-                // `cache_diff` used to be the one refusing this, and said so.
-                if reason == DropReason::BuildFailed {
-                    log_not_cached(key.oid, BuildOutcome::Failed);
-                }
-            }
-            (Arrival::Install | Arrival::Cache | Arrival::Drop(_), None) => {
-                unreachable!("arrival installs, caches or drops rows only when they arrived")
-            }
+        // A superseded result that was computed (`arrival`, rows 3, 4a and 4b) never
+        // reaches the screen — repeats of this line are the duplicate-work signal that
+        // exposed the pre-dedupe stacking.
+        if let Arrival::Cache(data) | Arrival::Drop(_, Some(data)) = &arrival {
+            log_superseded_result(&key, data);
         }
+        self.take_arrival("diff-load", key, arrival);
     }
 
     /// Install, cache or drop one finished warm (`PaneLoader::arrive`).
@@ -3482,45 +3438,53 @@ impl GitkApp {
             Arriving::Warm {
                 key: &key,
                 cacheable,
-                build_failed: data.outcome() == BuildOutcome::Failed,
+                data,
             },
             self.selected_oid(),
             &self.key_basis(),
             self.diff_cache.contains(&key),
         );
+        self.take_arrival("prefetch", key, arrival);
+    }
+
+    /// Carry out what `PaneLoader::arrive` decided for a finished diff — `source` is
+    /// the drain it came from (`"diff-load"`, `"prefetch"`), for the log. Every arm that
+    /// lets the rows go hands them to the reaper.
+    fn take_arrival(&mut self, source: &'static str, key: DiffCacheKey, arrival: Arrival) {
         match arrival {
-            // The user is sitting on "Loading diff…" for exactly this key and the
-            // prefetch got there first (its head start beat the diff-load worker
-            // spawned alongside it, or the click adopted it) — install it now instead
-            // of waiting out the duplicate, and supersede that worker so its later
-            // result is cached rather than installed over this one. Awaited may mean
-            // "differs in span fields only": the install re-keys it.
-            Arrival::Install => self.install(&key, data),
-            Arrival::Cache => self.cache_diff(key, data),
-            Arrival::ClearPane => {
+            // The reader's diff. Only its key can be behind (span fields; `arrival`,
+            // rows 1 and 9), which `install` re-keys. A warm that lands here beat (or
+            // was adopted instead of) the foreground job: installing it supersedes that
+            // worker, so its later result is cached rather than installed over this.
+            Arrival::Install(data) => self.install(&key, data),
+            // A useful neighbour, or a superseded result still a valid entry
+            // (`arrival`, rows 3 and 14).
+            Arrival::Cache(data) => self.cache_diff(key, data),
+            // The reader's load ended with nothing to show (the repo was momentarily
+            // unavailable, or the build itself failed). Stop the spinner and clear the
+            // pane — keeping the previous commit's diff would misattribute it to the
+            // now-selected commit. Stashed first so a revisit is instant; re-selecting
+            // this commit retries.
+            Arrival::ClearPane(data) => {
                 reaper::dispose(data);
                 self.clear_failed_load();
             }
-            Arrival::Drop(DropReason::Uncacheable) => {
-                log::debug!(
-                    "prefetch: drop uncacheable adopted result for {} — no longer awaited",
-                    key.oid
-                );
+            // The adopted worker turned out to have bailed pre-compute (it was
+            // superseded before it started, then the user bounced back). Nothing
+            // else will deliver this diff — dispatch a fresh load. No retry loop:
+            // that fresh load runs under the current epoch, so its failure clears.
+            Arrival::Redispatch(data) => {
                 reaper::dispose(data);
+                self.load_selected_diff();
             }
-            // Logged: this completed prefetch was wasted work.
-            Arrival::Drop(DropReason::StaleKey) => {
-                log::debug!("prefetch: drop stale-keyed result for {}", key.oid);
-                reaper::dispose(data);
-            }
-            Arrival::Drop(DropReason::BuildFailed) => {
-                log_not_cached(key.oid, BuildOutcome::Failed);
-                reaper::dispose(data);
-            }
-            // Only a foreground bail redispatches; a warm always carries rows. The key
-            // on screen is the pane's own, and needs no word.
-            Arrival::Redispatch
-            | Arrival::Drop(DropReason::Shown | DropReason::Superseded | DropReason::Bailed) => {
+            // Logged, every reason: a drop is wasted work, and for a superseded bail the
+            // line answers "did that worker ever report?".
+            Arrival::Drop(reason, data) => {
+                log::debug!("{source}: drop {}: {}", key.oid, reason.why());
+                // `cache_diff` used to be the one refusing this, and said so.
+                if reason == DropReason::BuildFailed {
+                    log_not_cached(key.oid, BuildOutcome::Failed);
+                }
                 reaper::dispose(data);
             }
         }

@@ -9,8 +9,9 @@
 //! is adopted is a fact both sides read.
 //!
 //! What it does NOT hold is the diff itself (`DiffData` stays on the app, which shows,
-//! stashes and caches it), the scroll position, or the highlighting: it names which
-//! diff, and the app moves the bytes.
+//! stashes and caches it — a finished diff's rows only pass through `arrive`, handed
+//! back on its answer), the scroll position, or the highlighting: it names which diff,
+//! and the app moves the bytes.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -134,40 +135,79 @@ pub struct Ticket {
     pub progress: Arc<DiffProgress>,
 }
 
-/// A finished diff, as the pane needs to see it to decide its fate. The rows stay
-/// with the app; only facts about them come in.
-#[derive(Clone, Copy)]
+/// A finished diff, with its rows. `arrive` reads what it needs off them and hands
+/// them back on its answer (`Arrival`), so the rows and the decision never part.
 pub enum Arriving<'a> {
-    /// A foreground load's result. `has_data` is false for a bail or a failure.
+    /// A foreground load's result. `data` is `None` for a bail or a failure.
     Foreground {
         epoch: u64,
         key: &'a DiffCacheKey,
-        has_data: bool,
-        build_failed: bool,
+        data: Option<DiffData>,
     },
     /// A warm's result; `cacheable` is false for an adopted oversized or unconverted
     /// row (`WarmResult::cacheable`).
     Warm {
         key: &'a DiffCacheKey,
         cacheable: bool,
-        build_failed: bool,
+        data: DiffData,
     },
 }
 
-/// What the app does with a finished diff.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What the app does with a finished diff, carrying the rows that arrived. Every arm
+/// but `Install` and `Cache` lets them go, and the app hands those to the reaper.
 pub enum Arrival {
     /// The reader's diff: install it (`PaneLoader::install`).
-    Install,
+    Install(DiffData),
     /// A useful neighbour: cache it.
-    Cache,
+    Cache(DiffData),
     /// The reader's diff, and there is none to show: end the wait (`PaneLoader::fail`),
     /// stash what is on screen and blank the pane, so re-selecting the row retries.
-    ClearPane,
+    ClearPane(Option<DiffData>),
     /// A foreground load the wait took over bailed before computing: load the
     /// selection again.
-    Redispatch,
+    Redispatch(Option<DiffData>),
     /// Nothing to do but log why.
+    Drop(DropReason, Option<DiffData>),
+}
+
+impl Arrival {
+    /// The rows a decision is paired with. The table never installs or caches rows
+    /// that did not arrive (`no_rows_never_install_or_cache`), which is the one thing
+    /// this mapping has to prove.
+    fn of(decision: Decision, data: Option<DiffData>) -> Self {
+        match (decision, data) {
+            (Decision::Install, Some(data)) => Self::Install(data),
+            (Decision::Cache, Some(data)) => Self::Cache(data),
+            (Decision::ClearPane, data) => Self::ClearPane(data),
+            (Decision::Redispatch, data) => Self::Redispatch(data),
+            (Decision::Drop(reason), data) => Self::Drop(reason, data),
+            (Decision::Install | Decision::Cache, None) => {
+                unreachable!("arrival installs or caches rows only when they arrived")
+            }
+        }
+    }
+
+    /// The table's answer this carries, for the suite.
+    #[cfg(test)]
+    const fn decision(&self) -> Decision {
+        match self {
+            Self::Install(_) => Decision::Install,
+            Self::Cache(_) => Decision::Cache,
+            Self::ClearPane(_) => Decision::ClearPane,
+            Self::Redispatch(_) => Decision::Redispatch,
+            Self::Drop(reason, _) => Decision::Drop(*reason),
+        }
+    }
+}
+
+/// `arrival`'s answer, before the rows are paired with it: what `Arrival` is, minus
+/// the payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Decision {
+    Install,
+    Cache,
+    ClearPane,
+    Redispatch,
     Drop(DropReason),
 }
 
@@ -189,6 +229,20 @@ pub enum DropReason {
     Shown,
     /// Rows 4a and 13: a cache entry but for the failed build.
     BuildFailed,
+}
+
+impl DropReason {
+    /// The reason, as the drains' one log line words it (`"{source}: drop {oid}: {why}"`).
+    pub const fn why(self) -> &'static str {
+        match self {
+            Self::Superseded => "superseded, and no cache entry",
+            Self::Bailed => "superseded, and the worker reported no rows",
+            Self::Uncacheable => "an uncacheable adopted result, no longer awaited",
+            Self::StaleKey => "built under settings that moved",
+            Self::Shown => "the key on screen",
+            Self::BuildFailed => "the build failed",
+        }
+    }
 }
 
 /// What an install means for the pane (`PaneLoader::install`).
@@ -450,27 +504,17 @@ impl PaneLoader {
         basis: &KeyBasis,
         cached: bool,
     ) -> Arrival {
-        let (source, key, has_data, build_failed) = match arriving {
-            Arriving::Foreground {
-                epoch,
-                key,
-                has_data,
-                build_failed,
-            } => {
+        let (source, key, data) = match arriving {
+            Arriving::Foreground { epoch, key, data } => {
                 self.inflight.remove(key);
                 let current_epoch = self.epoch.is_current(epoch);
-                (
-                    ArrivalSource::Foreground { current_epoch },
-                    key,
-                    has_data,
-                    build_failed,
-                )
+                (ArrivalSource::Foreground { current_epoch }, key, data)
             }
             Arriving::Warm {
                 key,
                 cacheable,
-                build_failed,
-            } => (ArrivalSource::Warm { cacheable }, key, true, build_failed),
+                data,
+            } => (ArrivalSource::Warm { cacheable }, key, Some(data)),
         };
         // Asked only where some row reads it: every row a current-epoch foreground
         // result can reach is decided by `current_epoch` first.
@@ -480,16 +524,19 @@ impl PaneLoader {
                 current_epoch: true
             }
         ) && self.awaiting(key, selected, basis);
-        arrival(ArrivalFacts {
+        let decision = arrival(ArrivalFacts {
             source,
-            has_data,
-            build_failed,
+            has_data: data.is_some(),
+            build_failed: data
+                .as_ref()
+                .is_some_and(|d| d.outcome() == BuildOutcome::Failed),
             awaited,
             key_current: *key == basis.key(key.oid),
             real_commit: is_real_commit(key.oid),
             shown: self.shown.as_ref() == Some(key),
             cached,
-        })
+        });
+        Arrival::of(decision, data)
     }
 
     /// Put `key`'s diff (`data`) on screen — the pane's half of every install.
@@ -798,50 +845,50 @@ struct ArrivalFacts {
 ///   because a warm is never less coloured than a superseded foreground copy: the pool
 ///   colours it speculatively before delivery, where a foreground build colours at most
 ///   a pre-highlight window.
-const fn arrival(f: ArrivalFacts) -> Arrival {
+const fn arrival(f: ArrivalFacts) -> Decision {
     match f.source {
         ArrivalSource::Foreground { current_epoch } => {
             if !f.has_data {
                 if current_epoch {
-                    Arrival::ClearPane
+                    Decision::ClearPane
                 } else if f.awaited {
-                    Arrival::Redispatch
+                    Decision::Redispatch
                 } else {
-                    Arrival::Drop(DropReason::Bailed)
+                    Decision::Drop(DropReason::Bailed)
                 }
             } else if current_epoch || f.awaited {
                 if f.build_failed {
-                    Arrival::ClearPane
+                    Decision::ClearPane
                 } else {
-                    Arrival::Install
+                    Decision::Install
                 }
             } else if f.real_commit && f.key_current && !f.shown && !f.cached {
                 if f.build_failed {
-                    Arrival::Drop(DropReason::BuildFailed)
+                    Decision::Drop(DropReason::BuildFailed)
                 } else {
-                    Arrival::Cache
+                    Decision::Cache
                 }
             } else {
-                Arrival::Drop(DropReason::Superseded)
+                Decision::Drop(DropReason::Superseded)
             }
         }
         ArrivalSource::Warm { cacheable } => {
             if f.awaited {
                 if f.build_failed {
-                    Arrival::ClearPane
+                    Decision::ClearPane
                 } else {
-                    Arrival::Install
+                    Decision::Install
                 }
             } else if !cacheable {
-                Arrival::Drop(DropReason::Uncacheable)
+                Decision::Drop(DropReason::Uncacheable)
             } else if !f.key_current {
-                Arrival::Drop(DropReason::StaleKey)
+                Decision::Drop(DropReason::StaleKey)
             } else if f.shown {
-                Arrival::Drop(DropReason::Shown)
+                Decision::Drop(DropReason::Shown)
             } else if f.build_failed {
-                Arrival::Drop(DropReason::BuildFailed)
+                Decision::Drop(DropReason::BuildFailed)
             } else {
-                Arrival::Cache
+                Decision::Cache
             }
         }
     }
@@ -874,7 +921,6 @@ mod tests {
     fn data() -> DiffData {
         DiffData::empty()
     }
-
     /// `oid`'s diff, put on screen under `b` as an install from any drain would.
     fn show(l: &mut PaneLoader, b: &KeyBasis, o: Oid) {
         let installed = l.install(&b.key(o), &mut data(), b, |_| false);
@@ -909,31 +955,32 @@ mod tests {
         key: &DiffCacheKey,
         sel: Oid,
         has_data: bool,
-    ) -> Arrival {
+    ) -> Decision {
         l.arrive(
             Arriving::Foreground {
                 epoch: ticket_epoch,
                 key,
-                has_data,
-                build_failed: false,
+                data: has_data.then(|| rows(false)),
             },
             Some(sel),
             &basis(),
             false,
         )
+        .decision()
     }
 
-    fn warm(l: &mut PaneLoader, key: &DiffCacheKey, sel: Option<Oid>, b: &KeyBasis) -> Arrival {
+    fn warm(l: &mut PaneLoader, key: &DiffCacheKey, sel: Option<Oid>, b: &KeyBasis) -> Decision {
         l.arrive(
             Arriving::Warm {
                 key,
                 cacheable: true,
-                build_failed: false,
+                data: rows(false),
             },
             sel,
             b,
             false,
         )
+        .decision()
     }
 
     /// A warm building `key`, claimed adoptable (one blob dominates the row).
@@ -963,7 +1010,7 @@ mod tests {
         assert!(l.wait().is_none(), "the wait for row 2 is over");
         assert_eq!(
             foreground(&mut l, ticket.epoch, &ticket.key, oid(1), true),
-            Arrival::Cache,
+            Decision::Cache,
             "row 2's result is superseded: kept for a revisit, not installed"
         );
     }
@@ -1060,7 +1107,7 @@ mod tests {
         );
         assert_eq!(
             foreground(&mut l, first.epoch, &first.key, oid(1), true),
-            Arrival::Install
+            Decision::Install
         );
     }
 
@@ -1076,7 +1123,7 @@ mod tests {
         waits(&mut l, &b, oid(1));
         assert_eq!(
             foreground(&mut l, first.epoch, &first.key, oid(1), false),
-            Arrival::Redispatch
+            Decision::Redispatch
         );
         let _ = build(&mut l, &b, oid(1));
     }
@@ -1128,15 +1175,15 @@ mod tests {
         let second = build(&mut l, &b, oid(2));
         assert_eq!(
             foreground(&mut l, first.epoch, &first.key, oid(2), true),
-            Arrival::Cache
+            Decision::Cache
         );
         assert_eq!(
             foreground(&mut l, second.epoch, &second.key, oid(2), true),
-            Arrival::Install
+            Decision::Install
         );
         assert_eq!(
             foreground(&mut l, second.epoch, &second.key, oid(2), false),
-            Arrival::ClearPane
+            Decision::ClearPane
         );
     }
 
@@ -1162,23 +1209,23 @@ mod tests {
         ] {
             assert_eq!(
                 warm(&mut l, &built, Some(oid(1)), &span_only),
-                Arrival::Install
+                Decision::Install
             );
         }
         let shaped = reloaded(|n| n.settings.context += 1);
         assert_eq!(
             warm(&mut l, &built, Some(oid(1)), &shaped),
-            Arrival::Drop(DropReason::StaleKey)
+            Decision::Drop(DropReason::StaleKey)
         );
         assert_eq!(
             warm(&mut l, &built, Some(oid(2)), &b),
-            Arrival::Cache,
+            Decision::Cache,
             "reader moved on"
         );
         let _ = l.fail();
         assert_eq!(
             warm(&mut l, &built, Some(oid(1)), &b),
-            Arrival::Cache,
+            Decision::Cache,
             "no wait armed"
         );
     }
@@ -1405,7 +1452,7 @@ mod tests {
 
         assert_eq!(
             warm(&mut l, &adopted, Some(oid(1)), &reloaded),
-            Arrival::Install
+            Decision::Install
         );
         let installed = l.install(&adopted, &mut data(), &reloaded, |_| false);
         assert!(*installed.key() == current, "re-keyed to now");
@@ -1474,7 +1521,7 @@ mod tests {
         );
 
         let drain = l.open_warm_drain();
-        assert_eq!(warm(&mut l, &key, Some(oid(1)), &b), Arrival::Install);
+        assert_eq!(warm(&mut l, &key, Some(oid(1)), &b), Decision::Install);
         let _ = l.install(&key, &mut data(), &b, |_| false);
         assert!(!l.close_warm_drain(drain, Some(oid(1))), "delivered");
     }
@@ -1528,6 +1575,46 @@ mod tests {
         assert!(!l.waiting_on_adopted(Some(oid(1))));
     }
 
+    /// What `arrive`'s mapping relies on: the table never installs or caches rows that
+    /// did not arrive. Every combination of the facts with `has_data` false, under both
+    /// epochs. Only a foreground result can arrive without rows: a warm's are not
+    /// optional (`Arriving::Warm::data`), so `arrive` always reports them, and the
+    /// table's warm half — which never reads `has_data` — is never asked otherwise.
+    #[test]
+    fn no_rows_never_install_or_cache() {
+        let sources = [
+            ArrivalSource::Foreground {
+                current_epoch: false,
+            },
+            ArrivalSource::Foreground {
+                current_epoch: true,
+            },
+        ];
+        let mut seen = 0;
+        for source in sources {
+            for bits in 0u8..64 {
+                let bit = |n: u8| bits & (1 << n) != 0;
+                let facts = ArrivalFacts {
+                    source,
+                    has_data: false,
+                    build_failed: bit(0),
+                    awaited: bit(1),
+                    key_current: bit(2),
+                    real_commit: bit(3),
+                    shown: bit(4),
+                    cached: bit(5),
+                };
+                assert!(
+                    !matches!(arrival(facts), Decision::Install | Decision::Cache),
+                    "no rows arrived, yet {:?} for {facts:?}",
+                    arrival(facts)
+                );
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, 2 * 64, "control: every combination was asked");
+    }
+
     /// `arrival`'s table, row by row: each assertion is a baseline with the one
     /// deciding fact flipped, so a row that stops deciding — or one that starts deciding
     /// for another — fails on its own line. Then the precedence cases, where two rows
@@ -1536,7 +1623,7 @@ mod tests {
     /// which is what the drains log from.
     #[test]
     fn arrival_decides_every_finished_diff() {
-        use Arrival::{Cache, ClearPane, Drop, Install, Redispatch};
+        use Decision::{Cache, ClearPane, Drop, Install, Redispatch};
         use DropReason::{Bailed, BuildFailed, Shown, StaleKey, Superseded, Uncacheable};
         let fg = |current_epoch| ArrivalFacts {
             source: ArrivalSource::Foreground { current_epoch },
