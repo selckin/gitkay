@@ -51,7 +51,7 @@ mod textconv;
 mod topo;
 mod word_diff;
 mod workers;
-use claims::{InflightKeys, lock_inflight};
+use claims::ClaimMap;
 use commit_list::CommitList;
 use config::{FileListLayout, Fonts, Role};
 use config_reload::{ConfigSettings, Reload};
@@ -2184,8 +2184,8 @@ struct GitkApp {
     prefetch_pool: Option<PoolHandle>,
     /// Diff keys some worker (prefetch or diff-load) is computing right now — the
     /// shared claim set that stops overlapping dispatches from recomputing the
-    /// same diff concurrently. See `InflightKeys`.
-    inflight_diffs: InflightKeys,
+    /// same diff concurrently. See `ClaimMap`.
+    inflight_diffs: ClaimMap,
     commit_view_range: std::ops::Range<usize>, // visible commit-list rows (set each frame)
     /// Which commits the commit-list column has answered and which it still owes.
     /// Every write to the column's numbers goes through it.
@@ -2703,7 +2703,7 @@ impl GitkApp {
         // load_selected_diff on the StartupDiff::NeedsLoad pass. With no commits
         // there's nothing to load, so go straight to Done — and the install below
         // re-decides it for the list it brings.
-        let inflight_diffs = InflightKeys::default();
+        let inflight_diffs = ClaimMap::default();
 
         // Watch .git for changes — refs, HEAD, index (see make_git_watcher).
         let needs_reload = Arc::new(AtomicBool::new(false));
@@ -2859,7 +2859,7 @@ impl GitkApp {
             prefetch_tx,
             prefetch_rx,
             prefetch_pool: None,
-            pane: PaneLoader::new(Arc::clone(&inflight_diffs)),
+            pane: PaneLoader::new(inflight_diffs.clone()),
             inflight_diffs,
             // Empty until the panel has rendered once, NOT a generous estimate: the
             // band is derived from this length, so an over-guess is tripled. The old
@@ -3966,7 +3966,6 @@ impl GitkApp {
             // Also drop targets some worker is already computing — their results
             // arrive regardless (the workers re-check at claim time; this filter is
             // just the early cut).
-            let inflight = lock_inflight(&self.inflight_diffs);
             prefetch_targets(self.commit_list.commits(), sel, &view)
                 .into_iter()
                 .map(|(oid, depth, row)| PrefetchTarget {
@@ -3979,7 +3978,7 @@ impl GitkApp {
                 .filter(|t| {
                     !self.diff_cache.contains(&t.key)
                         && self.pane.shown() != Some(&t.key)
-                        && !inflight.contains_key(&t.key)
+                        && !self.inflight_diffs.is_claimed(&t.key)
                 })
                 .collect()
         };
@@ -4008,7 +4007,7 @@ impl GitkApp {
             spawn_prefetch_pool(
                 &self.repo_path,
                 self.prefetch_budget,
-                Arc::clone(&self.inflight_diffs),
+                self.inflight_diffs.clone(),
                 &self.prefetch_tx,
                 &self.stats_tx,
                 ctx,
@@ -6092,7 +6091,7 @@ impl GitkApp {
         // undelivered — it failed or was dropped before it built, or it was delivered
         // under a key whose diff-shaping inputs moved after it was adopted, which
         // `take_warm` declines to install — so build it in the foreground. With the
-        // claim gone `adopt_warm` cannot adopt again, so this is a real load.
+        // claim gone `ClaimMap::adopt` cannot adopt again, so this is a real load.
         let drain = self.pane.open_warm_drain();
         while let Ok(warm) = self.prefetch_rx.try_recv() {
             self.take_warm(warm);

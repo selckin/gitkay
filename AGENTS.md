@@ -457,6 +457,14 @@ prefetch pool's claims and a worker's result — with `KeyBasis`, everything a r
 is made of apart from the row, as a value: `GitkApp::key_basis().key(oid)` is the one
 way a key is made before its diff exists. The re-keying rules live beside it: `respan`,
 `spans_alone_moved`, `spans_outlived`, `finalize_diff_key`),
+`src/claims.rs` (`ClaimMap`, the **claim map**: which diffs some worker is building right
+now, shared by the prefetch pool, the foreground workers and the pane loader. A build
+claims its key before it starts (`try_claim`, which never overwrites a holder) and the
+`InflightClaim` releases it on drop, a panicking holder's unwind included. Each claim
+is a `ClaimKind` — `Foreground`, or `Warm { adoptable, adopted }` — not just a key:
+`adopt` / `InflightClaim::adopted` are the UI's and the holder's two sides of the
+adoption flag, `unadopt` the UI's way back. The map is a newtype with private state, so
+nothing outside can hold its lock across other work, as the prefetch filter once did),
 `src/epoch.rs` (`Epoch`, the supersession token a dispatcher bumps and its workers
 only compare),
 `src/diffstat.rs` (the `--stat` block above a patch, formatted from the counts the
@@ -618,12 +626,12 @@ its acknowledgement `queued`, `arrive`, `install`, `fail`, `abandon`, the warm d
 `open_warm_drain`/`close_warm_drain`, `respan_shown` — and what the app carries out comes
 back as a value (`Select`, `Dispatch`/`Ticket`, `Arrival`, `Installed`). It names WHICH
 diff; the app moves the bytes (`DiffData`, the LRU, the stash), the scroll position and
-the highlighting. The one shared thing it touches is the prefetch pool's claim map,
-through `prefetch`'s own functions. Every rule below was once spread across `GitkApp`'s
+the highlighting. The one shared thing it touches is the claim map (`src/claims.rs`),
+through `ClaimMap`'s methods. Every rule below was once spread across `GitkApp`'s
 methods, each of which changed the wait, the content, the stats ledger and the scroll in
 one body.
 **The click adopts an adoptable warm instead of building the diff twice**: `dispatch`,
-right after its check for a foreground load of the key still running, calls `adopt_warm`
+right after its check for a foreground load of the key still running, calls `ClaimMap::adopt`
 for a real commit and, when it adopts, arms an adopted wait with a fresh progress handle
 (the placeholder says "already being built in the background" rather than a phase nothing
 reports), records the adopted key, and answers `Dispatch::Waiting` — no claim, no job.
@@ -637,7 +645,7 @@ token only `open_warm_drain` makes; since every warm sends before it releases it
 claim seen gone means its result, if any, has been drained — and installed (or, a failed
 build, cleared), unless it was not this view's diff — so a reader still waiting means it
 ended undelivered and `load_selected_diff` dispatches the real foreground load
-(`adopt_warm` cannot adopt a released claim). Reading the claim after the drain would race
+(`ClaimMap::adopt` cannot adopt a released claim). Reading the claim after the drain would race
 a warm that sends and releases in between, and build the key twice; the token pair is the
 one place that order lives, and the suite drives it against a real claim map.
 **"Still waiting" is read off the wait, never off a key** (`waiting_on_adopted`: the wait
@@ -709,12 +717,12 @@ nobody — skipping colour and shipping oversized rows to the UI thread. The ado
 otherwise cleared by `select` when the reader left it, by `dispatch` when it finds a
 foreground load of the key still running (the wait is on that worker instead), and by
 `close_warm_drain` when it falls back. When `select` finds the reader LEFT it — the
-selection moved, or its key moved in anything diff-shaping — it also `unadopt_warm`s the
+selection moved, or its key moved in anything diff-shaping — it also `ClaimMap::unadopt`s the
 claim, so the warm goes back to colouring and to dropping an oversized row on the worker
 instead of shipping it to the UI thread to be freed; a return to the row adopts it again.
 **A key moved in span fields alone has not left it**, by the same predicate `awaits`
 installs the warm's result by (`spans_alone_moved` — one definition, not a second
-"span-only" rule): the adoption is kept, and `dispatch` asks `adopt_warm` for the ADOPTED
+"span-only" rule): the adoption is kept, and `dispatch` asks `ClaimMap::adopt` for the ADOPTED
 key, the one the warm is claimed under, rather than the moved one. Every history drain
 calls `load_selected_diff`, so comparing exactly there meant a theme, syntax or grammar
 reload followed by a scroll page unadopted the warm, missed it under the new key and built
@@ -740,13 +748,10 @@ boundary now enforces rather than merely asserting; see **Startup & timing**. A 
 thread ends it — except that an outcome the coordinator must RECORD (`TooBig`, `Oversized`,
 `Unconverted`) carries the claim back, and `finish` drops it only after the record, so a
 band re-submitted while the report is queued can never find the row free and unrecorded and
-hand it out twice. The in-flight set is a map from key to `ClaimKind` (`Foreground`, or
-`Warm { adoptable, adopted }`), not a bare set: a warm is claimed adoptable when its
-measured `RowCost::parallel_ceiling` is under `ADOPT_MAX_CEILING` (one blob dominates, so
-the foreground's split patch pass cannot beat it), and `adopt_warm` /
-`InflightClaim::adopted` are the UI's and the holder's two sides of that flag,
-`unadopt_warm` the UI's way back; `try_claim` goes through the map's `entry`, so it never
-overwrites a holder. **A warm the reader adopted skips speculative colour and is delivered
+hand it out twice. The claim map itself is `src/claims.rs`; the pool's rule is that a
+warm is claimed adoptable when its measured `RowCost::parallel_ceiling` is under
+`ADOPT_MAX_CEILING` (one blob dominates, so the foreground's split patch pass cannot
+beat it). **A warm the reader adopted skips speculative colour and is delivered
 even when it cannot be cached**: the worker sends it at once, uncoloured (no hand-off, no
 inline pass — the highlight thread colours it on install), and an oversized or unconverted
 row it would otherwise drop is sent too, as `WarmResult { cacheable: false }`, BEFORE the
@@ -2782,7 +2787,8 @@ eviction + temp sweep),
 alignment), `testcode` (test-path classification per convention, including the
 negatives a looser rule would catch — a test-SUPPORT package under `src/main/`, a
 directory merely containing `test`, an API `spec/` — and the Maven directory parse),
-`prefetch` (the coordinator's scheduling decisions, driven through its message
+`claims` (a duplicate claim refused and released on drop, a panicking holder
+included, only an adoptable warm adopted, and unadopting keeping the claim), `prefetch` (the coordinator's scheduling decisions, driven through its message
 protocol rather than by reaching into its fields: the heavy lane's two admission
 bounds and the stampede a whole dispatch would otherwise commit, the deferral round
 trip — and the band boundary it must not cross, the one way a superseded target can

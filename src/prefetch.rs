@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use git2::Repository;
 
-use crate::claims::{ClaimKind, InflightClaim, InflightKeys};
+use crate::claims::{ClaimKind, ClaimMap, InflightClaim};
 use crate::diff::{
     self, BuildOutcome, CommitStats, DiffData, DiffSettings, FileEntry, RowScope, StatsWant,
     commit_stats, is_real_commit,
@@ -936,7 +936,7 @@ struct Coordinator {
     /// straight on from the pool's, so `id >= mailboxes.len()` names the lane.
     mailboxes: Vec<mpsc::Sender<Job>>,
     heavy: Vec<mpsc::Sender<Job>>,
-    inflight: InflightKeys,
+    inflight: ClaimMap,
 }
 
 impl Coordinator {
@@ -1365,7 +1365,7 @@ impl Coordinator {
                 .is_some_and(|c| c.parallel_ceiling() < ADOPT_MAX_CEILING),
             adopted: false,
         };
-        let claim = InflightClaim::try_claim(&self.inflight, target.key.clone(), kind)?;
+        let claim = self.inflight.try_claim(target.key.clone(), kind)?;
         Some(Job::Warm {
             target,
             stats_epoch: self.band_stats_epoch,
@@ -1429,7 +1429,7 @@ impl Coordinator {
 pub fn spawn_prefetch_pool(
     repo_path: &str,
     budget: PrefetchBudget,
-    inflight: InflightKeys,
+    inflight: ClaimMap,
     tx: &mpsc::Sender<WarmResult>,
     stats_tx: &mpsc::Sender<StatsResult>,
     ctx: &egui::Context,
@@ -2551,7 +2551,6 @@ fn warm_row(
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use crate::claims::{adopt_warm, is_claimed, lock_inflight};
     use crate::diff::{DiffSource, LineStats};
     use crate::stats_ledger::StatsLedger;
     use crate::test_repo::temp_repo;
@@ -2649,7 +2648,7 @@ pub mod tests {
         rx: mpsc::Receiver<WarmResult>,
         /// The sender the worker had, for a tokenizer a test builds by hand.
         tx: mpsc::Sender<WarmResult>,
-        inflight: InflightKeys,
+        inflight: ClaimMap,
         key: DiffCacheKey,
         _dir: tempfile::TempDir,
     }
@@ -2744,18 +2743,18 @@ pub mod tests {
         target.depth = WarmDepth::Highlighted;
         target.probed = fx.probed;
         let key = target.key.clone();
-        let inflight = InflightKeys::default();
-        let claim = InflightClaim::try_claim(
-            &inflight,
-            key.clone(),
-            ClaimKind::Warm {
-                adoptable: true,
-                adopted: false,
-            },
-        )
-        .unwrap();
+        let inflight = ClaimMap::default();
+        let claim = inflight
+            .try_claim(
+                key.clone(),
+                ClaimKind::Warm {
+                    adoptable: true,
+                    adopted: false,
+                },
+            )
+            .unwrap();
         if adopted {
-            assert!(adopt_warm(&inflight, &key), "an adoptable warm is adopted");
+            assert!(inflight.adopt(&key), "an adoptable warm is adopted");
         }
         let outcome = warm_row(&ctx, &fx.repo, target, Some(&hl), 0, claim);
         StartedWarm {
@@ -2777,9 +2776,9 @@ pub mod tests {
 
     /// Whether `key`'s claim is let go within `limit`. Polled, because the claim drops
     /// just AFTER the send the caller has seen arrive.
-    fn released_within(inflight: &InflightKeys, key: &DiffCacheKey, limit: Duration) -> bool {
+    fn released_within(inflight: &ClaimMap, key: &DiffCacheKey, limit: Duration) -> bool {
         let t = std::time::Instant::now();
-        while lock_inflight(inflight).contains_key(key) {
+        while inflight.is_claimed(key) {
             if t.elapsed() > limit {
                 return false;
             }
@@ -2838,7 +2837,7 @@ pub mod tests {
             "the inline fallback coloured the code rows"
         );
         assert!(
-            !lock_inflight(&warm.inflight).contains_key(&warm.key),
+            !warm.inflight.is_claimed(&warm.key),
             "released by the worker, after its send"
         );
     }
@@ -2852,10 +2851,7 @@ pub mod tests {
         let warm = start_highlighted_warm(|_| colour);
         assert!(matches!(warm.outcome, Outcome::Warmed { .. }));
         assert!(warm.rx.try_recv().is_err(), "the worker did not deliver it");
-        assert!(
-            lock_inflight(&warm.inflight).contains_key(&warm.key),
-            "held while it waits"
-        );
+        assert!(warm.inflight.is_claimed(&warm.key), "held while it waits");
         drop(Tokenizer {
             rx: Arc::new(Mutex::new(waiting)),
             queue: ColourQueue::default(),
@@ -2869,12 +2865,12 @@ pub mod tests {
             .expect("delivered as the tokenizer went")
             .data;
         assert_eq!(coloured_rows(&data), 0, "uncoloured");
-        assert!(!lock_inflight(&warm.inflight).contains_key(&warm.key));
+        assert!(!warm.inflight.is_claimed(&warm.key));
     }
 
     /// A built warm of commit-list row `row`, as a worker hands it off, holding an
     /// adoptable (not yet adopted) warm claim on `key` in `inflight`.
-    fn colour_job(inflight: &InflightKeys, key: &DiffCacheKey, row: usize) -> ColourJob {
+    fn colour_job(inflight: &ClaimMap, key: &DiffCacheKey, row: usize) -> ColourJob {
         ColourJob {
             key: key.clone(),
             data: rust_diff(),
@@ -2883,15 +2879,15 @@ pub mod tests {
             row,
             built: Duration::ZERO,
             handed_at: std::time::Instant::now(),
-            claim: InflightClaim::try_claim(
-                inflight,
-                key.clone(),
-                ClaimKind::Warm {
-                    adoptable: true,
-                    adopted: false,
-                },
-            )
-            .unwrap(),
+            claim: inflight
+                .try_claim(
+                    key.clone(),
+                    ClaimKind::Warm {
+                        adoptable: true,
+                        adopted: false,
+                    },
+                )
+                .unwrap(),
         }
     }
 
@@ -2899,7 +2895,7 @@ pub mod tests {
     /// there is nowhere to deliver it, and the claim still goes.
     #[test]
     fn an_evicted_warm_is_delivered_uncoloured_and_its_claim_released() {
-        let inflight = InflightKeys::default();
+        let inflight = ClaimMap::default();
         let key = heavy_target(1).key;
         let (tx, rx) = mpsc::channel();
         let ctx = egui::Context::default();
@@ -2912,10 +2908,7 @@ pub mod tests {
         let got = rx.try_recv().expect("an evicted warm is still delivered");
         assert!(got.key == key, "the warm handed off is the one delivered");
         assert_eq!(coloured_rows(&got.data), 0, "uncoloured");
-        assert!(
-            !lock_inflight(&inflight).contains_key(&key),
-            "released after"
-        );
+        assert!(!inflight.is_claimed(&key), "released after");
 
         drop(rx);
         deliver(
@@ -2925,7 +2918,7 @@ pub mod tests {
             Delivered::Evicted(9),
         );
         assert!(
-            !lock_inflight(&inflight).contains_key(&key),
+            !inflight.is_claimed(&key),
             "the UI gone, the claim is not leaked"
         );
     }
@@ -2947,7 +2940,7 @@ pub mod tests {
     /// kept stay claimed.
     #[test]
     fn a_warm_evicted_from_the_tokenizers_queue_arrives_uncoloured_and_unclaimed() {
-        let inflight = InflightKeys::default();
+        let inflight = ClaimMap::default();
         let (tx, rx) = mpsc::channel();
         let mut tokenizer = idle_tokenizer(&tx, 0);
         let kept: Vec<DiffCacheKey> = (0..TOKENIZER_QUEUE_CAP)
@@ -2965,14 +2958,10 @@ pub mod tests {
         let got = rx.try_recv().expect("the evicted warm is delivered");
         assert!(got.key == far, "the farthest warm is the one evicted");
         assert_eq!(coloured_rows(&got.data), 0, "uncoloured");
-        assert!(
-            !lock_inflight(&inflight).contains_key(&far),
-            "and unclaimed"
-        );
+        assert!(!inflight.is_claimed(&far), "and unclaimed");
         assert!(rx.try_recv().is_err(), "exactly one delivered");
         assert!(
-            kept.iter()
-                .all(|k| lock_inflight(&inflight).contains_key(k)),
+            kept.iter().all(|k| inflight.is_claimed(k)),
             "the queued warms stay claimed"
         );
     }
@@ -2981,7 +2970,7 @@ pub mod tests {
     /// delivers each of them, uncoloured, and lets each claim go.
     #[test]
     fn an_exiting_tokenizer_delivers_the_warms_in_its_queue() {
-        let inflight = InflightKeys::default();
+        let inflight = ClaimMap::default();
         let (tx, rx) = mpsc::channel();
         let mut tokenizer = idle_tokenizer(&tx, 0);
         let keys: Vec<DiffCacheKey> = (1..=3).map(|n| heavy_target(n).key).collect();
@@ -2995,7 +2984,7 @@ pub mod tests {
         for key in &keys {
             let result = got.iter().find(|r| r.key == *key).expect("delivered");
             assert_eq!(coloured_rows(&result.data), 0, "uncoloured");
-            assert!(!lock_inflight(&inflight).contains_key(key), "and unclaimed");
+            assert!(!inflight.is_claimed(key), "and unclaimed");
         }
     }
 
@@ -3029,11 +3018,11 @@ pub mod tests {
             "control: the whole diff was sent"
         );
         assert!(
-            is_claimed(&warm.inflight, &warm.key),
+            warm.inflight.is_claimed(&warm.key),
             "the claim travels back with the record"
         );
         drop(claim);
-        assert!(!is_claimed(&warm.inflight, &warm.key));
+        assert!(!warm.inflight.is_claimed(&warm.key));
     }
 
     /// The same for a row whose textconv driver failed: adopted, it is delivered
@@ -3056,11 +3045,11 @@ pub mod tests {
         );
         assert!(!got.cacheable, "the cache must never hold it");
         assert!(
-            is_claimed(&warm.inflight, &warm.key),
+            warm.inflight.is_claimed(&warm.key),
             "the claim travels back with the record"
         );
         drop(claim);
-        assert!(!is_claimed(&warm.inflight, &warm.key));
+        assert!(!warm.inflight.is_claimed(&warm.key));
     }
 
     /// Control: NOT adopted, an oversized or unconverted row is dropped on the worker as
@@ -3133,7 +3122,7 @@ pub mod tests {
             "uncoloured: the highlight thread colours it on install"
         );
         assert!(
-            !is_claimed(&warm.inflight, &warm.key),
+            !warm.inflight.is_claimed(&warm.key),
             "released by the worker, after its send"
         );
     }
@@ -3142,14 +3131,14 @@ pub mod tests {
     /// uncoloured — ahead of the nearer warm the tokenizer would otherwise colour first.
     #[test]
     fn a_warm_adopted_in_the_tokenizers_queue_is_delivered_ahead_of_the_pass() {
-        let inflight = InflightKeys::default();
+        let inflight = ClaimMap::default();
         let (tx, rx) = mpsc::channel();
         let mut tokenizer = idle_tokenizer(&tx, 0);
         let (ahead, adopted) = (heavy_target(1).key, heavy_target(2).key);
         tokenizer.accept(colour_job(&inflight, &ahead, 0));
         tokenizer.accept(colour_job(&inflight, &adopted, 50));
         assert!(rx.try_recv().is_err(), "control: both are queued");
-        assert!(adopt_warm(&inflight, &adopted));
+        assert!(inflight.adopt(&adopted));
         // Returns once its queue is empty: the idle tokenizer has no worker left.
         tokenizer.run();
         let got: Vec<WarmResult> = rx.try_iter().collect();
@@ -3165,27 +3154,27 @@ pub mod tests {
             coloured_rows(&got[1].data) > 0,
             "control: the pass ran on the warm ahead"
         );
-        assert!(!is_claimed(&inflight, &adopted) && !is_claimed(&inflight, &ahead));
+        assert!(!inflight.is_claimed(&adopted) && !inflight.is_claimed(&ahead));
     }
 
     /// A warm adopted before the tokenizer even accepts it is delivered on the spot,
     /// uncoloured, however far down the queue it would have ranked.
     #[test]
     fn a_warm_adopted_before_the_tokenizer_accepts_it_is_delivered_at_once() {
-        let inflight = InflightKeys::default();
+        let inflight = ClaimMap::default();
         let (tx, rx) = mpsc::channel();
         let mut tokenizer = idle_tokenizer(&tx, 0);
         let (ahead, adopted) = (heavy_target(1).key, heavy_target(2).key);
         tokenizer.accept(colour_job(&inflight, &ahead, 0));
         let job = colour_job(&inflight, &adopted, 50);
-        assert!(adopt_warm(&inflight, &adopted));
+        assert!(inflight.adopt(&adopted));
         tokenizer.accept(job);
         let got = rx.try_recv().expect("delivered as it is accepted");
         assert!(got.key == adopted);
         assert_eq!(coloured_rows(&got.data), 0, "uncoloured");
-        assert!(!is_claimed(&inflight, &adopted), "released after the send");
+        assert!(!inflight.is_claimed(&adopted), "released after the send");
         assert!(
-            is_claimed(&inflight, &ahead),
+            inflight.is_claimed(&ahead),
             "control: the other one still waits"
         );
     }
@@ -3273,7 +3262,7 @@ pub mod tests {
                 band_settings: None,
                 mailboxes,
                 heavy,
-                inflight: Arc::default(),
+                inflight: ClaimMap::default(),
             },
             rxs,
         )
@@ -3367,7 +3356,7 @@ pub mod tests {
                 },
                 line_budget: usize::MAX,
             },
-            Arc::default(),
+            ClaimMap::default(),
             &tx,
             &stats_tx,
             &egui::Context::default(),
@@ -3441,12 +3430,9 @@ pub mod tests {
             target.key.oid = oid;
             target.scope = RowScope::new(DiffSource::Commit(oid));
             target.depth = WarmDepth::Highlighted;
-            let claim = InflightClaim::try_claim(
-                &InflightKeys::default(),
-                target.key.clone(),
-                ClaimKind::Foreground,
-            )
-            .unwrap();
+            let claim = ClaimMap::default()
+                .try_claim(target.key.clone(), ClaimKind::Foreground)
+                .unwrap();
             let outcome = warm_row(&ctx, &repo, target, Some(&hl), 0, claim);
             let data = rx.recv().expect("the diff comes back either way").data;
             let coloured = (0..data.lines.len())
@@ -3504,12 +3490,9 @@ pub mod tests {
         target.key.oid = oid;
         target.scope = RowScope::new(DiffSource::Commit(oid));
         target.depth = WarmDepth::Highlighted;
-        let claim = InflightClaim::try_claim(
-            &InflightKeys::default(),
-            target.key.clone(),
-            ClaimKind::Foreground,
-        )
-        .unwrap();
+        let claim = ClaimMap::default()
+            .try_claim(target.key.clone(), ClaimKind::Foreground)
+            .unwrap();
         warm_row(&ctx, &repo, target, Some(&hl), 7, claim);
 
         let sent = stats_rx
@@ -3530,13 +3513,14 @@ pub mod tests {
     /// Whether `key` is claimed in the set the coordinator shares with the foreground
     /// diff-load — i.e. whether either side may start building it right now.
     fn held(coord: &Coordinator, key: &DiffCacheKey) -> bool {
-        lock_inflight(&coord.inflight).contains_key(key)
+        coord.inflight.is_claimed(key)
     }
 
     /// A claim on `key` in a set of its own, for a test that hands `finish` an outcome
     /// without dispatching the row first.
     fn loose_claim(key: &DiffCacheKey) -> InflightClaim {
-        InflightClaim::try_claim(&InflightKeys::default(), key.clone(), ClaimKind::Foreground)
+        ClaimMap::default()
+            .try_claim(key.clone(), ClaimKind::Foreground)
             .expect("a fresh set")
     }
 
@@ -3570,7 +3554,7 @@ pub mod tests {
             tx: coord_tx,
             anchor: Arc::default(),
         };
-        let inflight = InflightKeys::default();
+        let inflight = ClaimMap::default();
         let (tx, _rx) = mpsc::channel();
         let mut tokenizer = idle_tokenizer(&tx, 0);
         tokenizer.anchor = Arc::clone(&pool.anchor);

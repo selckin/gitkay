@@ -5,7 +5,8 @@
 //! adopted it.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::collections::hash_map::Entry;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::diff_key::DiffCacheKey;
 
@@ -20,12 +21,13 @@ use crate::diff_key::DiffCacheKey;
 /// exactly-raced dispatch can still duplicate — harmless, the cache insert is
 /// idempotent.
 ///
-/// The set records WHAT each claim is (`ClaimKind`), not only that it exists: the
+/// The map records WHAT each claim is (`ClaimKind`), not only that it exists: the
 /// UI may adopt a warm that one blob dominates instead of building the same diff
 /// a second time.
-pub type InflightKeys = Arc<Mutex<HashMap<DiffCacheKey, ClaimKind>>>;
+#[derive(Clone, Default)]
+pub struct ClaimMap(Arc<Mutex<HashMap<DiffCacheKey, ClaimKind>>>);
 
-/// What holds a key in an `InflightKeys` set.
+/// What holds a key in the claim map.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClaimKind {
     /// The clicked diff's own load; the user is waiting on it.
@@ -35,70 +37,72 @@ pub enum ClaimKind {
     Warm { adoptable: bool, adopted: bool },
 }
 
-/// Lock an `InflightKeys` set, recovering the guard from poisoning. The set is
-/// never poisoned in practice (holders only insert/remove), but a poisoned
-/// dedupe set must degrade to duplicate work, not panic every worker.
-pub fn lock_inflight(
-    set: &InflightKeys,
-) -> std::sync::MutexGuard<'_, HashMap<DiffCacheKey, ClaimKind>> {
-    set.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// The UI's side: adopt the warm holding `key`, if it is adoptable. `true` once adopted.
-pub fn adopt_warm(set: &InflightKeys, key: &DiffCacheKey) -> bool {
-    match lock_inflight(set).get_mut(key) {
-        Some(ClaimKind::Warm {
-            adoptable: true,
-            adopted,
-        }) => {
-            *adopted = true;
-            true
-        }
-        _ => false,
+impl ClaimMap {
+    /// Lock the map, recovering the guard from poisoning. It is never poisoned in
+    /// practice (holders only insert/remove), but a poisoned dedupe map must degrade to
+    /// duplicate work, not panic every worker.
+    fn lock(&self) -> MutexGuard<'_, HashMap<DiffCacheKey, ClaimKind>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
-}
 
-/// The UI's side again: the reader left an adopted warm, so it is speculative once
-/// more — coloured, ranked, and an oversized or unconverted row dropped on the worker
-/// rather than sent. A no-op on anything but a `Warm` claim. The claim itself stays, so
-/// a return to the row adopts it again.
-pub fn unadopt_warm(set: &InflightKeys, key: &DiffCacheKey) {
-    if let Some(ClaimKind::Warm { adopted, .. }) = lock_inflight(set).get_mut(key) {
-        *adopted = false;
-    }
-}
-
-/// Is anything claiming `key`?
-pub fn is_claimed(set: &InflightKeys, key: &DiffCacheKey) -> bool {
-    lock_inflight(set).contains_key(key)
-}
-
-/// RAII claim on one `DiffCacheKey` in an `InflightKeys` set.
-pub struct InflightClaim {
-    pub set: InflightKeys,
-    pub key: DiffCacheKey,
-}
-
-impl InflightClaim {
-    /// Claim `key` as `kind`, or `None` when another worker already holds it.
-    pub fn try_claim(set: &InflightKeys, key: DiffCacheKey, kind: ClaimKind) -> Option<Self> {
-        match lock_inflight(set).entry(key.clone()) {
-            std::collections::hash_map::Entry::Occupied(_) => None,
-            std::collections::hash_map::Entry::Vacant(slot) => {
+    /// Claim `key` as `kind`, or `None` when another worker already holds it. Never
+    /// overwrites a holder.
+    pub fn try_claim(&self, key: DiffCacheKey, kind: ClaimKind) -> Option<InflightClaim> {
+        match self.lock().entry(key.clone()) {
+            Entry::Occupied(_) => None,
+            Entry::Vacant(slot) => {
                 slot.insert(kind);
-                Some(Self {
-                    set: Arc::clone(set),
+                Some(InflightClaim {
+                    map: self.clone(),
                     key,
                 })
             }
         }
     }
 
+    /// The UI's side: adopt the warm holding `key`, if it is adoptable. `true` once
+    /// adopted.
+    pub fn adopt(&self, key: &DiffCacheKey) -> bool {
+        match self.lock().get_mut(key) {
+            Some(ClaimKind::Warm {
+                adoptable: true,
+                adopted,
+            }) => {
+                *adopted = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The UI's side again: the reader left an adopted warm, so it is speculative once
+    /// more — coloured, ranked, and an oversized or unconverted row dropped on the
+    /// worker rather than sent. A no-op on anything but a `Warm` claim. The claim
+    /// itself stays, so a return to the row adopts it again.
+    pub fn unadopt(&self, key: &DiffCacheKey) {
+        if let Some(ClaimKind::Warm { adopted, .. }) = self.lock().get_mut(key) {
+            *adopted = false;
+        }
+    }
+
+    /// Is anything claiming `key`?
+    pub fn is_claimed(&self, key: &DiffCacheKey) -> bool {
+        self.lock().contains_key(key)
+    }
+}
+
+/// RAII claim on one `DiffCacheKey` in a `ClaimMap`, released when dropped — a
+/// panicking holder's unwind included.
+pub struct InflightClaim {
+    map: ClaimMap,
+    key: DiffCacheKey,
+}
+
+impl InflightClaim {
     /// Has the UI adopted this (warm) claim? `false` for a foreground claim.
     pub fn adopted(&self) -> bool {
         matches!(
-            lock_inflight(&self.set).get(&self.key),
+            self.map.lock().get(&self.key),
             Some(ClaimKind::Warm { adopted: true, .. })
         )
     }
@@ -106,7 +110,7 @@ impl InflightClaim {
 
 impl Drop for InflightClaim {
     fn drop(&mut self) {
-        lock_inflight(&self.set).remove(&self.key);
+        self.map.lock().remove(&self.key);
     }
 }
 
@@ -117,38 +121,38 @@ mod tests {
 
     #[test]
     fn only_an_adoptable_warm_can_be_adopted_and_adoption_is_visible_to_its_holder() {
-        let set = InflightKeys::default();
+        let set = ClaimMap::default();
         let (fg, warm_one, warm_many) = (test_key(1), test_key(2), test_key(3));
-        let _f = InflightClaim::try_claim(&set, fg.clone(), ClaimKind::Foreground).unwrap();
-        let one = InflightClaim::try_claim(
-            &set,
-            warm_one.clone(),
-            ClaimKind::Warm {
-                adoptable: true,
-                adopted: false,
-            },
-        )
-        .unwrap();
-        let _m = InflightClaim::try_claim(
-            &set,
-            warm_many.clone(),
-            ClaimKind::Warm {
-                adoptable: false,
-                adopted: false,
-            },
-        )
-        .unwrap();
-        assert!(!adopt_warm(&set, &fg), "a foreground load is never adopted");
+        let _f = set.try_claim(fg.clone(), ClaimKind::Foreground).unwrap();
+        let one = set
+            .try_claim(
+                warm_one.clone(),
+                ClaimKind::Warm {
+                    adoptable: true,
+                    adopted: false,
+                },
+            )
+            .unwrap();
+        let _m = set
+            .try_claim(
+                warm_many.clone(),
+                ClaimKind::Warm {
+                    adoptable: false,
+                    adopted: false,
+                },
+            )
+            .unwrap();
+        assert!(!set.adopt(&fg), "a foreground load is never adopted");
         assert!(
-            !adopt_warm(&set, &warm_many),
+            !set.adopt(&warm_many),
             "a warm the split could beat is not adopted"
         );
         assert!(!one.adopted());
-        assert!(adopt_warm(&set, &warm_one));
+        assert!(set.adopt(&warm_one));
         assert!(one.adopted(), "the warm's holder sees it was adopted");
-        assert!(!adopt_warm(&set, &test_key(9)), "nothing to adopt");
+        assert!(!set.adopt(&test_key(9)), "nothing to adopt");
         drop(one);
-        assert!(!is_claimed(&set, &warm_one));
+        assert!(!set.is_claimed(&warm_one));
     }
 
     /// A reader who leaves an adopted warm takes the adoption with them: the warm goes
@@ -156,42 +160,42 @@ mod tests {
     /// worker), keeps its claim, and can be adopted again by a return to the row.
     #[test]
     fn unadopting_a_warm_returns_it_to_speculative_and_it_can_be_adopted_again() {
-        let set = InflightKeys::default();
+        let set = ClaimMap::default();
         let (fg, warm) = (test_key(1), test_key(2));
-        let _f = InflightClaim::try_claim(&set, fg.clone(), ClaimKind::Foreground).unwrap();
-        let held = InflightClaim::try_claim(
-            &set,
-            warm.clone(),
-            ClaimKind::Warm {
-                adoptable: true,
-                adopted: false,
-            },
-        )
-        .unwrap();
-        assert!(adopt_warm(&set, &warm));
+        let _f = set.try_claim(fg.clone(), ClaimKind::Foreground).unwrap();
+        let held = set
+            .try_claim(
+                warm.clone(),
+                ClaimKind::Warm {
+                    adoptable: true,
+                    adopted: false,
+                },
+            )
+            .unwrap();
+        assert!(set.adopt(&warm));
         assert!(held.adopted());
 
-        unadopt_warm(&set, &warm);
+        set.unadopt(&warm);
         assert!(!held.adopted(), "the holder sees the reader left");
         assert_eq!(
-            lock_inflight(&set).get(&warm),
+            set.lock().get(&warm),
             Some(&ClaimKind::Warm {
                 adoptable: true,
                 adopted: false
             }),
             "still claimed, still adoptable"
         );
-        assert!(adopt_warm(&set, &warm), "a return to the row re-adopts it");
+        assert!(set.adopt(&warm), "a return to the row re-adopts it");
         assert!(held.adopted());
 
-        unadopt_warm(&set, &fg);
+        set.unadopt(&fg);
         assert_eq!(
-            lock_inflight(&set).get(&fg),
+            set.lock().get(&fg),
             Some(&ClaimKind::Foreground),
             "a foreground claim is untouched"
         );
-        unadopt_warm(&set, &test_key(9));
-        assert!(!is_claimed(&set, &test_key(9)), "nothing is claimed by it");
+        set.unadopt(&test_key(9));
+        assert!(!set.is_claimed(&test_key(9)), "nothing is claimed by it");
     }
 
     /// The shared in-flight claim set: one claim per key at a time, released on
@@ -199,34 +203,36 @@ mod tests {
     /// diff-load dispatches dedupe without ever leaking a claim.
     #[test]
     fn inflight_claim_excludes_duplicates_and_releases_on_drop() {
-        let set: InflightKeys = Arc::default();
+        let set = ClaimMap::default();
 
-        let claim = InflightClaim::try_claim(&set, test_key(1), ClaimKind::Foreground)
+        let claim = set
+            .try_claim(test_key(1), ClaimKind::Foreground)
             .expect("first claim wins");
         assert!(
-            InflightClaim::try_claim(&set, test_key(1), ClaimKind::Foreground).is_none(),
+            set.try_claim(test_key(1), ClaimKind::Foreground).is_none(),
             "second claim on the same key must be refused"
         );
         assert!(
-            InflightClaim::try_claim(&set, test_key(2), ClaimKind::Foreground).is_some(),
+            set.try_claim(test_key(2), ClaimKind::Foreground).is_some(),
             "a different key is independent"
         );
         drop(claim);
         assert!(
-            InflightClaim::try_claim(&set, test_key(1), ClaimKind::Foreground).is_some(),
+            set.try_claim(test_key(1), ClaimKind::Foreground).is_some(),
             "dropping the claim must release the key"
         );
 
         // A worker that panics mid-compute still releases its claim on unwind.
-        let panicked: InflightKeys = Arc::default();
-        let inner = Arc::clone(&panicked);
+        let panicked = ClaimMap::default();
+        let inner = panicked.clone();
         let _ = std::panic::catch_unwind(move || {
-            let _claim =
-                InflightClaim::try_claim(&inner, test_key(1), ClaimKind::Foreground).unwrap();
+            let _claim = inner.try_claim(test_key(1), ClaimKind::Foreground).unwrap();
             panic!("worker died");
         });
         assert!(
-            InflightClaim::try_claim(&panicked, test_key(1), ClaimKind::Foreground).is_some(),
+            panicked
+                .try_claim(test_key(1), ClaimKind::Foreground)
+                .is_some(),
             "a panicked holder must not leak its claim"
         );
     }

@@ -18,7 +18,7 @@ use std::time::Instant;
 
 use git2::Oid;
 
-use crate::claims::{ClaimKind, InflightClaim, InflightKeys, adopt_warm, is_claimed, unadopt_warm};
+use crate::claims::{ClaimKind, ClaimMap, InflightClaim};
 use crate::diff::{CommitKind, DiffData, DiffProgress, is_real_commit};
 use crate::diff_key::{
     DiffCacheKey, KeyBasis, finalize_diff_key, respan, spans_alone_moved, spans_outlived,
@@ -273,11 +273,11 @@ pub struct PaneLoader {
     /// results issued before it.
     epoch: Epoch,
     /// The prefetch pool's claim map, shared with it.
-    claims: InflightKeys,
+    claims: ClaimMap,
 }
 
 impl PaneLoader {
-    pub fn new(claims: InflightKeys) -> Self {
+    pub fn new(claims: ClaimMap) -> Self {
         Self {
             shown: None,
             shown_stale: false,
@@ -325,7 +325,7 @@ impl PaneLoader {
             !selected.is_some_and(|oid| spans_alone_moved(adopted, &basis.key(oid)))
         });
         if left && let Some(adopted) = self.adopted.take() {
-            unadopt_warm(&self.claims, &adopted);
+            self.claims.unadopt(&adopted);
         }
         let Some(oid) = selected else {
             self.epoch.bump();
@@ -357,7 +357,7 @@ impl PaneLoader {
     /// load of this very key still running (the reader bounced back to it) is taken over
     /// with its progress, rather than restarting the build and resetting the display;
     /// an adoptable warm of it is adopted (the reader waits on it instead of building
-    /// the diff twice — `prefetch::adopt_warm` decides adoptable, and declines a
+    /// the diff twice — `ClaimMap::adopt` decides adoptable, and declines a
     /// released claim); otherwise a foreground load is claimed and asked for.
     ///
     /// The running worker's own progress handle is taken over with it — which is why the
@@ -365,7 +365,7 @@ impl PaneLoader {
     /// park the placeholder on "comparing trees" for a build already most of the way
     /// through its files. Taking a worker over releases a warm kept adopted across a
     /// span-only key move; should that worker then bail before building and the drain
-    /// re-dispatch, `adopt_warm` misses the warm (claimed under the old key) and the diff
+    /// re-dispatch, `ClaimMap::adopt` misses the warm (claimed under the old key) and the diff
     /// is built twice — accepted, because `try_claim` never lets a foreground load and a
     /// warm hold the same key.
     ///
@@ -387,7 +387,7 @@ impl PaneLoader {
         // Under the key the warm was CLAIMED with, when one is adopted: a span-settings
         // reload may have moved the current key since (see `select`).
         let warm = self.adopted.take().unwrap_or_else(|| key.clone());
-        if is_real_commit(key.oid) && adopt_warm(&self.claims, &warm) {
+        if is_real_commit(key.oid) && self.claims.adopt(&warm) {
             log::debug!(
                 "diff-load: {} is already being built by a warm; waiting for it",
                 key.oid
@@ -398,7 +398,7 @@ impl PaneLoader {
         }
         let progress = Arc::new(DiffProgress::default());
         self.arm(key.oid, Arc::clone(&progress), rebuild, false);
-        let claim = InflightClaim::try_claim(&self.claims, key.clone(), ClaimKind::Foreground);
+        let claim = self.claims.try_claim(key.clone(), ClaimKind::Foreground);
         Dispatch::Build(Ticket {
             key,
             epoch,
@@ -554,13 +554,13 @@ impl PaneLoader {
             claim_gone: self
                 .adopted
                 .as_ref()
-                .is_some_and(|key| !is_claimed(&self.claims, key)),
+                .is_some_and(|key| !self.claims.is_claimed(key)),
         }
     }
 
     /// Close the drain: `true` when the adopted warm ended undelivered — its claim had
     /// gone before the drain and the reader still waits on it — so the app must load
-    /// the selection in the foreground. With the claim gone `adopt_warm` cannot adopt
+    /// the selection in the foreground. With the claim gone `ClaimMap::adopt` cannot adopt
     /// it again, so that load is a real one.
     #[expect(
         clippy::needless_pass_by_value,
@@ -667,7 +667,7 @@ impl PaneLoader {
         if let Some(adopted) = self.adopted.take()
             && !installed.is_some_and(|key| spans_alone_moved(&adopted, key))
         {
-            unadopt_warm(&self.claims, &adopted);
+            self.claims.unadopt(&adopted);
         }
     }
 }
@@ -845,7 +845,7 @@ mod tests {
     }
 
     fn loader() -> PaneLoader {
-        PaneLoader::new(InflightKeys::default())
+        PaneLoader::new(ClaimMap::default())
     }
 
     /// A rows-bearing diff whose content the install does not inspect.
@@ -916,15 +916,15 @@ mod tests {
 
     /// A warm building `key`, claimed adoptable (one blob dominates the row).
     fn adoptable_warm(l: &PaneLoader, key: &DiffCacheKey) -> InflightClaim {
-        InflightClaim::try_claim(
-            &l.claims,
-            key.clone(),
-            ClaimKind::Warm {
-                adoptable: true,
-                adopted: false,
-            },
-        )
-        .expect("nothing else claims the key")
+        l.claims
+            .try_claim(
+                key.clone(),
+                ClaimKind::Warm {
+                    adoptable: true,
+                    adopted: false,
+                },
+            )
+            .expect("nothing else claims the key")
     }
 
     /// The row on screen is not loaded again. Selecting it while another row's load is
@@ -1304,7 +1304,7 @@ mod tests {
         waits(&mut l, &reloaded, oid(1));
         assert!(claim.adopted(), "the warm is still the one being waited on");
         assert!(
-            !is_claimed(&l.claims, &current),
+            !l.claims.is_claimed(&current),
             "no foreground build of the same diff"
         );
         assert!(
