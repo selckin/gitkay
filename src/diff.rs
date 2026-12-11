@@ -2673,6 +2673,16 @@ pub fn source_diff<'r>(
     }
 }
 
+/// What a build holds per byte of the blobs it reads: both sides of a delta, doubled
+/// for xdiff's own line records and the rows built from them, which scale with the same
+/// content.
+///
+/// The ONE charge for that, read by both admissions that ask how much memory a build
+/// will hold — the split patch pass's per-worker charge (`workers_within_memory`) and
+/// the heavy lane's (`Coordinator::heavy_need`). It was a literal 2 in each, kept equal
+/// by a comment.
+pub const BLOB_HOLD_MULTIPLE: u64 = 2;
+
 /// What a row's diff will cost to build, measured **without loading any blob**.
 ///
 /// Three dimensions rather than one because the first attempt measured the wrong thing.

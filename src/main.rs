@@ -25,6 +25,7 @@ mod diff;
 mod diff_cache;
 mod diff_highlight;
 mod diff_key;
+mod diff_provider;
 mod diff_store;
 mod diffstat;
 mod epoch;
@@ -48,9 +49,9 @@ mod workers;
 use config::{FileListLayout, Fonts, Role};
 use datefmt::{RELATIVE_DATE_SAMPLE, format_commit_time, format_relative_time};
 use diff::{
-    BuildEnv, CommitKind, DiffData, DiffLines, DiffPhase, DiffProgressReport, DiffSettings,
-    DiffSource, FileEntry, LineKind, LineNoGutter, LineRef, RowScope, emphasize_rows,
-    file_index_at_line, file_index_at_line_opt, file_line_starts, get_diff_data, is_real_commit,
+    CommitKind, DiffData, DiffLines, DiffPhase, DiffProgressReport, DiffSettings, DiffSource,
+    FileEntry, LineKind, LineNoGutter, LineRef, RowScope, emphasize_rows, file_index_at_line,
+    file_index_at_line_opt, file_line_starts, is_real_commit,
 };
 use diff_cache::DiffCache;
 use diff_highlight::{
@@ -58,6 +59,7 @@ use diff_highlight::{
     highlight_worker, pending_files, spawn_prewarm,
 };
 use diff_key::{DiffCacheKey, KeyBasis, built_under, finalize_diff_key};
+use diff_provider::{DiffProvider, StoreSlot};
 use diff_store::DiffStore;
 use epoch::Epoch;
 use graph::{GraphLayoutState, GraphRow, layout_graph_rows};
@@ -1734,158 +1736,6 @@ fn spawn_font_build(
     .map(|_| rx)
 }
 
-/// The persistent diff store, shared by every thread that builds a diff and
-/// published once — by the `gitkay-cache-prune` thread, which fingerprints the
-/// repo off the window-creation critical path.
-///
-/// A `OnceLock` rather than a channel: there is exactly one value, it never
-/// changes, and every consumer (the pool's workers, the diff-load worker, the UI
-/// fallback) wants it without any of them being responsible for receiving it.
-/// "Not yet published" and "no store at all" collapse to the same `None`
-/// deliberately — both mean "build it yourself", which is what every caller did
-/// before this feature existed.
-type StoreSlot = Arc<std::sync::OnceLock<DiffStore>>;
-
-/// The store, if there is one yet. One relaxed atomic load.
-fn store_of(slot: &StoreSlot) -> Option<&DiffStore> {
-    slot.get()
-}
-
-/// The two process-wide values a diff build needs and no worker may own: the
-/// persistent store (published once the repo has been fingerprinted, off the
-/// window-creation path) and the textconv drivers (whose warn-once set and
-/// notes-cache lock are only meaningful shared).
-///
-/// One value rather than two parameters because they travel together everywhere —
-/// `WorkerCtx`, `DiffLoadJob`, `GitkApp`, the pool spawn — and a new one of the
-/// same shape then reaches every builder by construction, as `PrefetchBudget`'s
-/// two bounds do.
-#[derive(Clone, Default)]
-struct DiffDeps {
-    store: StoreSlot,
-    textconv: Arc<Textconv>,
-}
-
-/// Build a row's diff, or load it from the persistent store if an earlier run
-/// already paid for it — and record it if it was slow.
-///
-/// The single funnel every diff build passes through, so the store cannot reach
-/// one path and miss another. The key is derived from `scope` and `settings`
-/// alone (plus the store's own repo context), i.e. exactly `get_diff_data`'s
-/// arguments, so it cannot drift from the value it keys.
-///
-/// `store_cap` is a WRITE-side parameter only — it gates the store, never the
-/// key — and it is `Some` for the SPECULATIVE path alone. The cap's whole
-/// justification ("an entry the in-memory cache refuses to hold is one nobody
-/// will ever hold") is `warm_row`'s: that path builds an over-cap row and drops
-/// it. The display path is deliberately uncapped — `cache_diff` inserts whatever
-/// the user opened, however large — so capping there would exclude exactly the
-/// slow diffs this store exists for.
-fn build_or_load(
-    store: Option<&DiffStore>,
-    repo: &Repository,
-    scope: &RowScope,
-    settings: DiffSettings,
-    env: BuildEnv<'_>,
-    store_cap: Option<usize>,
-) -> DiffData {
-    if let Some(store) = store
-        && let Some(data) = store.load(scope, settings)
-    {
-        log::debug!(
-            "diff store: hit {} ({} lines)",
-            scope.source.oid(),
-            data.lines.len()
-        );
-        return data;
-    }
-    // The driver fingerprint as it stood before the build, so a driver edit noticed
-    // WHILE this one ran can be seen below. A build takes its driver map once, at the
-    // start (`Textconv::resolved`), while the store's fingerprint is live — so without
-    // this a row still building when the reader fixed a command was written under the
-    // NEW key carrying the OLD command's output, which is the stale hit the fingerprint
-    // joined the key to prevent, arriving by the one route the key cannot see.
-    let drivers_before = store.map(DiffStore::drivers);
-    let t = std::time::Instant::now();
-    let data = get_diff_data(repo, scope, settings, env);
-    let built = t.elapsed();
-    if let Some(store) = store
-        && built >= store.min_build()
-        && drivers_before == Some(store.drivers())
-        && store_cap.is_none_or(|cap| data.lines.len() <= cap)
-        && worth_persisting(repo, scope, &data)
-    {
-        // Reported after the fact: the store has a cap of its own and may refuse, and
-        // a line claiming a save that did not happen is worse than no line at all.
-        if store.save(scope, settings, &data) {
-            log::debug!(
-                "diff store: saved {} ({} lines, built in {built:?})",
-                scope.source.oid(),
-                data.lines.len()
-            );
-        }
-    }
-    data
-}
-
-/// Is this diff a faithful answer, or the shape a FAILURE takes?
-///
-/// `get_diff_data` has no error channel — every display builder folds "could not
-/// read" into a benign-looking value, which is right for a pane and wrong for
-/// something written to disk and served for weeks. Two shapes to tell apart:
-///
-/// - **No lines at all** is `DiffData::empty()`, returned when `find_commit` or
-///   the diff build failed. A real commit diff always carries its header lines,
-///   so an empty one is never a legitimate result.
-/// - **An unreadable first parent** makes `commit_parent_diff` diff against the
-///   EMPTY tree, i.e. "this commit added every file" — exactly what a shallow
-///   clone's boundary commit produces. That answer is correct only while the repo
-///   stays shallow, so caching it means `git fetch --unshallow` never takes
-///   effect: the store keeps serving "adds everything" on every launch. It is
-///   also large and slow, so it sails straight past the build-time gate.
-///
-/// `parent_count` is what tells that apart from a ROOT commit, whose missing
-/// parent is legitimate and whose diff is perfectly reproducible — the same
-/// distinction `parent_tree_for_write` makes on the write path.
-///
-/// Asked only on the write path, which a slow build has already gated, so the
-/// extra `find_commit`/`parent` costs nothing measurable.
-fn worth_persisting(repo: &Repository, scope: &RowScope, data: &DiffData) -> bool {
-    // A textconv that could not be run is the third transient failure this guard
-    // covers, and the one that most looks like a result: the delta simply shows its
-    // raw body. Writing that to disk would serve "Binary files … differ" for weeks
-    // after the driver is installed.
-    if data.textconv_failed {
-        log::debug!(
-            "diff store: not storing {} — a textconv driver failed, so this diff \
-             fell back to raw content",
-            scope.source.oid()
-        );
-        return false;
-    }
-    if data.build_failed() {
-        log::debug!(
-            "diff store: not storing {} — the build failed",
-            scope.source.oid()
-        );
-        return false;
-    }
-    let DiffSource::Commit(oid) = scope.source else {
-        return true; // no other source is persistable; `entry_key` refuses them
-    };
-    let Ok(commit) = repo.find_commit(oid) else {
-        return false;
-    };
-    if commit.parent_count() > 0 && commit.parent(0).is_err() {
-        log::debug!(
-            "diff store: not storing {oid} — its first parent is unreadable, so this \
-             diff is against the empty tree (a shallow boundary?)"
-        );
-        return false;
-    }
-    true
-}
-
 /// One finished apply. Every worker exit reports one of these — success, failure,
 /// or panic — so the in-flight flag can never stick and wedge the menus off.
 struct ApplyResult {
@@ -2068,21 +1918,6 @@ const fn config_diff_settings(
         show_stats: diff.show_stats,
         textconv: diff.textconv,
     }
-}
-
-/// The textconv to run under `settings`, or `None` for "build the diff the way we
-/// always did".
-///
-/// The single place `[diff] textconv` becomes a decision. `None` covers both halves
-/// of "do not convert" — the reader turned it off, and the repo configures no
-/// drivers (which `Textconv::driver_for` answers for free) — so no builder below
-/// has to ask twice.
-///
-/// No toolbar checkbox to go with it: `ignore_ws`/`context` are toolbar-owned
-/// because they are read while reading a diff, and whether this machine may run
-/// external commands is not that kind of decision.
-fn textconv_for(tc: &Arc<Textconv>, settings: DiffSettings) -> Option<&Textconv> {
-    settings.textconv.then(|| tc.as_ref())
 }
 
 /// Word-diff highlight colour for a changed run on a `kind` line: `backdrop` pushed
@@ -2865,12 +2700,12 @@ struct GitkApp {
     diff_cache: DiffCache<DiffCacheKey, DiffData>, // diffs the user navigated away from
     /// The persistent diff store, once the `gitkay-cache-prune` thread has
     /// fingerprinted the repo, and the repo's `diff.<driver>.textconv` drivers —
-    /// see `DiffDeps`. The drivers are handed to each worker by `Arc` rather than
+    /// see `DiffProvider`. The drivers are handed to each worker by `Arc` rather than
     /// published through a global, so `get_diff_data` depends on nothing a caller
     /// cannot see, and so the test suite can give each case its own drivers over
     /// its own temp repo. Cheap to build: the driver map resolves lazily on the
     /// first worker to need it, which keeps a config parse off this path.
-    diff_deps: DiffDeps,
+    diff_deps: DiffProvider,
     /// The fingerprint of the repo's textconv drivers, as of the last CHANGE one of
     /// the workers reported (`Textconv::drivers_changed`), `0` until then. Read through
     /// `drivers_fingerprint`; see `DiffCacheKey::drivers`.
@@ -3621,7 +3456,7 @@ impl GitkApp {
             highlight_rx,
             highlight_priority: None,
             diff_cache: DiffCache::new(cache_byte_budget),
-            diff_deps: DiffDeps {
+            diff_deps: DiffProvider {
                 store: diff_store,
                 textconv: Arc::new(Textconv::new()),
             },
@@ -4497,14 +4332,13 @@ impl GitkApp {
             match Repository::discover(&self.repo_path) {
                 Ok(repo) => {
                     let scope = self.row_scope(oid);
-                    let data = build_or_load(
-                        store_of(&self.diff_deps.store),
+                    let data = self.diff_deps.build_or_load(
                         &repo,
                         &scope,
                         self.diff_settings,
                         // No progress sink: this path runs ON the frame loop, so
                         // nothing could paint a placeholder while it does.
-                        BuildEnv::of(textconv_for(&self.diff_deps.textconv, self.diff_settings)),
+                        None,
                         None,
                     );
                     let key =
@@ -7293,7 +7127,7 @@ impl GitkApp {
                 // template promises it, and the store is shared as an `Arc`, so
                 // the threshold moves in place rather than needing a reopen (which
                 // would re-fingerprint the repo on the UI thread).
-                if let Some(store) = store_of(&self.diff_deps.store) {
+                if let Some(store) = self.diff_deps.store() {
                     store.set_min_build(std::time::Duration::from_millis(cfg.cache.min_build_ms));
                 }
                 let new_settings =
@@ -8449,7 +8283,7 @@ fn main() -> eframe::Result {
 mod tests {
 
     use super::*;
-    use crate::diff::{DiffLine, RowSpans};
+    use crate::diff::{BuildEnv, DiffLine, RowSpans, get_diff_data};
     use crate::diff_highlight::{file_fully_highlighted, pending_files, pick_file, requeue_file};
     use crate::history::{SeekMiss, load_commits};
     use crate::history_loader::ShaReveal;
@@ -11638,323 +11472,6 @@ mod tests {
             textconv: false,
             hide_deleted: false,
         }
-    }
-
-    /// The store is read on every build and written only when the build was slow —
-    /// one rule for both the prefetch and the foreground path, so a heavy row
-    /// clicked before the band reaches it is recorded too. Using the blob probe
-    /// instead would leave that hole: the foreground caches the row in memory, and
-    /// every later prefetch then skips it via `diff_cache.contains`.
-    #[test]
-    fn build_or_load_writes_only_a_slow_build_and_reads_it_back() {
-        use crate::diff_store::{DiffStore, StoreContext};
-        let (_d, repo) = temp_repo();
-        commit_file(&repo, "a.rs", "fn main() {}\n", "one");
-        let oid = commit_file(&repo, "a.rs", "fn main() {\n    todo!()\n}\n", "two");
-        let scope = RowScope::new(DiffSource::Commit(oid));
-        let s = probe_settings();
-        let dir = tempfile::tempdir().unwrap();
-
-        // A threshold no real build can reach: nothing is written.
-        let never = DiffStore::at(
-            dir.path().to_path_buf(),
-            StoreContext::of(&repo).expect("hashable"),
-            std::time::Duration::from_hours(1),
-        );
-        let built = build_or_load(Some(&never), &repo, &scope, s, BuildEnv::NONE, None);
-        assert!(!built.lines.is_empty(), "control: the diff is real");
-        assert_eq!(
-            std::fs::read_dir(dir.path()).map_or(0, Iterator::count),
-            0,
-            "a fast build is not worth persisting"
-        );
-
-        // A zero threshold: written, and read back identically.
-        let always = DiffStore::at(
-            dir.path().to_path_buf(),
-            StoreContext::of(&repo).expect("hashable"),
-            std::time::Duration::ZERO,
-        );
-        let a = build_or_load(Some(&always), &repo, &scope, s, BuildEnv::NONE, None);
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "written");
-        let b = build_or_load(Some(&always), &repo, &scope, s, BuildEnv::NONE, None);
-        assert_eq!(a.lines.len(), b.lines.len());
-        assert_eq!(a.max_chars, b.max_chars);
-    }
-
-    /// A textconv that could not be run is the third transient failure
-    /// `worth_persisting` covers, and the one that most looks like a result: the
-    /// delta simply shows its raw body. Persisting it would serve "Binary files …
-    /// differ" from disk for weeks after the driver is installed.
-    ///
-    /// Two assertions, because the second is what stops the failure being cached.
-    #[test]
-    fn build_or_load_never_stores_a_diff_whose_textconv_failed() {
-        use crate::diff_store::{DiffStore, StoreContext};
-        use crate::test_repo::{commit_bytes, write_driver};
-        let (_d, repo) = temp_repo();
-        write_driver(&repo, "gktest", "/bin/false", false, "*.zip");
-        commit_bytes(&repo, "a.zip", &[0, 1, b'A', 0], "one");
-        let oid = commit_bytes(&repo, "a.zip", &[0, 1, b'A', b'B', 0], "two");
-        let scope = RowScope::new(DiffSource::Commit(oid));
-        let s = DiffSettings {
-            textconv: true,
-            ..probe_settings()
-        };
-        let tc = Textconv::new();
-
-        let data = get_diff_data(&repo, &scope, s, BuildEnv::of(Some(&tc)));
-        assert!(
-            !data.lines.is_empty(),
-            "control: the pane still shows the raw diff rather than blanking"
-        );
-        assert!(
-            !worth_persisting(&repo, &scope, &data),
-            "a fallen-back diff is not a faithful answer"
-        );
-
-        let store_dir = tempfile::tempdir().unwrap();
-        let store = DiffStore::at(
-            store_dir.path().to_path_buf(),
-            StoreContext::of(&repo).expect("hashable"),
-            std::time::Duration::ZERO,
-        );
-        build_or_load(
-            Some(&store),
-            &repo,
-            &scope,
-            s,
-            BuildEnv::of(Some(&tc)),
-            None,
-        );
-        assert_eq!(
-            std::fs::read_dir(store_dir.path()).unwrap().count(),
-            0,
-            "and nothing reaches the disk"
-        );
-    }
-
-    /// A diff built from a read that FAILED must not be persisted.
-    /// `get_diff_data` folds every failure into a benign-looking value — an
-    /// unreadable commit or a failed diff build becomes `DiffData::empty()` — so
-    /// `build_or_load` cannot tell one from a real result, and would cache the
-    /// failure forever.
-    #[test]
-    fn build_or_load_never_stores_a_diff_that_failed_to_build() {
-        use crate::diff_store::{DiffStore, StoreContext};
-        let (dir, repo) = temp_repo();
-        let oid = commit_file(&repo, "a.rs", "one\n", "one");
-        let scope = RowScope::new(DiffSource::Commit(oid));
-        let s = probe_settings();
-        let store_dir = tempfile::tempdir().unwrap();
-        let root = store_dir.path().to_path_buf();
-
-        // Make the commit unreadable, exactly as a pruned odb would.
-        let ctx = StoreContext::of(&repo).expect("hashable");
-        drop(repo);
-        crate::test_repo::remove_loose_object(dir.path(), oid);
-        let repo = crate::test_repo::open_repo(dir.path());
-        let store = DiffStore::at(root, ctx, std::time::Duration::ZERO);
-
-        let data = build_or_load(Some(&store), &repo, &scope, s, BuildEnv::NONE, None);
-        assert!(data.lines.is_empty(), "control: the build did fail");
-        assert_eq!(
-            std::fs::read_dir(store_dir.path()).map_or(0, Iterator::count),
-            0,
-            "a failed build must not become a permanent cache entry"
-        );
-    }
-
-    /// The empty-diff guard, isolated. Reached when the commit loads fine but the
-    /// DIFF build fails (an unreadable tree, a bad odb entry below the commit) —
-    /// `build_diff_data` logs and returns `DiffData::empty()`. The unreadable-
-    /// commit case is caught a line later by `find_commit`, so only a readable
-    /// commit with an empty result exercises this one.
-    #[test]
-    fn worth_persisting_refuses_an_empty_diff_from_a_readable_commit() {
-        let (_d, repo) = temp_repo();
-        let oid = commit_file(&repo, "a.rs", "one\n", "one");
-        let scope = RowScope::new(DiffSource::Commit(oid));
-        assert!(
-            repo.find_commit(oid).is_ok(),
-            "control: the commit itself reads fine"
-        );
-        assert!(
-            !worth_persisting(&repo, &scope, &DiffData::empty()),
-            "an empty diff is what a failed build looks like, never a real result"
-        );
-        // And the same commit's real diff IS worth persisting, so the guard is
-        // rejecting the failure rather than the commit.
-        let real = get_diff_data(&repo, &scope, probe_settings(), BuildEnv::NONE);
-        assert!(worth_persisting(&repo, &scope, &real));
-    }
-
-    /// A commit whose FIRST PARENT cannot be read diffs against the empty tree —
-    /// "this commit added every file" — which is what a shallow clone's boundary
-    /// commit looks like. That diff is correct only while the repo stays shallow,
-    /// so persisting it means `git fetch --unshallow` never takes effect: the
-    /// store keeps serving "adds everything" on every launch. A ROOT commit is
-    /// the legitimate no-parent case and must still be persisted.
-    #[test]
-    fn build_or_load_never_stores_a_commit_whose_parent_is_unreadable() {
-        use crate::diff_store::{DiffStore, StoreContext};
-        let (dir, repo) = temp_repo();
-        let root_oid = commit_file(&repo, "a.rs", "one\n", "one");
-        let child = commit_file(&repo, "a.rs", "two\n", "two");
-        let s = probe_settings();
-        let ctx = StoreContext::of(&repo).expect("hashable");
-
-        // A root commit has no parent legitimately — it must still be stored.
-        let store_dir = tempfile::tempdir().unwrap();
-        let store = DiffStore::at(
-            store_dir.path().to_path_buf(),
-            ctx,
-            std::time::Duration::ZERO,
-        );
-        build_or_load(
-            Some(&store),
-            &repo,
-            &RowScope::new(DiffSource::Commit(root_oid)),
-            s,
-            BuildEnv::NONE,
-            None,
-        );
-        assert_eq!(
-            std::fs::read_dir(store_dir.path()).unwrap().count(),
-            1,
-            "a root commit's diff is reproducible and must be stored"
-        );
-
-        // The child's parent, made unreadable: a degraded diff, not a root commit.
-        let ctx = StoreContext::of(&repo).expect("hashable");
-        drop(repo);
-        crate::test_repo::remove_loose_object(dir.path(), root_oid);
-        let repo = crate::test_repo::open_repo(dir.path());
-        let store_dir = tempfile::tempdir().unwrap();
-        let store = DiffStore::at(
-            store_dir.path().to_path_buf(),
-            ctx,
-            std::time::Duration::ZERO,
-        );
-        build_or_load(
-            Some(&store),
-            &repo,
-            &RowScope::new(DiffSource::Commit(child)),
-            s,
-            BuildEnv::NONE,
-            None,
-        );
-        assert_eq!(
-            std::fs::read_dir(store_dir.path()).map_or(0, Iterator::count),
-            0,
-            "an unreadable parent is a degraded diff, not a cacheable one"
-        );
-    }
-
-    /// The entry cap belongs to the SPECULATIVE path only. Its justification —
-    /// "a diff the in-memory cache refuses to hold is one nobody will ever hold"
-    /// — is `warm_row`'s: that path builds an over-cap row and drops it. The
-    /// display path is deliberately uncapped (`cache_diff` inserts whatever the
-    /// user opened), so applying the cap there excludes exactly the slow diffs
-    /// the store exists for.
-    #[test]
-    fn build_or_load_caps_only_the_speculative_path() {
-        use crate::diff_store::{DiffStore, StoreContext};
-        let (_d, repo) = temp_repo();
-        commit_file(&repo, "a.rs", "one\n", "one");
-        let oid = commit_file(&repo, "a.rs", "two\n", "two");
-        let scope = RowScope::new(DiffSource::Commit(oid));
-        let s = probe_settings();
-        let mk = |dir: &std::path::Path| {
-            DiffStore::at(
-                dir.to_path_buf(),
-                StoreContext::of(&repo).expect("hashable"),
-                std::time::Duration::ZERO,
-            )
-        };
-
-        // Speculative, cap of 1: any real diff exceeds it, nothing is written.
-        let spec = tempfile::tempdir().unwrap();
-        build_or_load(
-            Some(&mk(spec.path())),
-            &repo,
-            &scope,
-            s,
-            BuildEnv::NONE,
-            Some(1),
-        );
-        assert_eq!(
-            std::fs::read_dir(spec.path()).map_or(0, Iterator::count),
-            0,
-            "the prefetch would build and drop this row"
-        );
-
-        // Displayed: no cap, so the same diff IS worth keeping.
-        let shown = tempfile::tempdir().unwrap();
-        build_or_load(
-            Some(&mk(shown.path())),
-            &repo,
-            &scope,
-            s,
-            BuildEnv::NONE,
-            None,
-        );
-        assert_eq!(
-            std::fs::read_dir(shown.path()).unwrap().count(),
-            1,
-            "a diff the user opened is theirs to keep, however large"
-        );
-    }
-
-    /// `[cache] min_build_ms` is documented as applying live on save, like every
-    /// other key. The store is shared as an Arc by the pool and the diff-load
-    /// worker, so the threshold has to be updatable in place rather than fixed
-    /// when the store was opened.
-    #[test]
-    fn the_store_threshold_can_be_changed_after_opening() {
-        use crate::diff_store::{DiffStore, StoreContext};
-        let (_d, repo) = temp_repo();
-        commit_file(&repo, "a.rs", "one\n", "one");
-        let oid = commit_file(&repo, "a.rs", "two\n", "two");
-        let scope = RowScope::new(DiffSource::Commit(oid));
-        let s = probe_settings();
-        let dir = tempfile::tempdir().unwrap();
-        let store = DiffStore::at(
-            dir.path().to_path_buf(),
-            StoreContext::of(&repo).expect("hashable"),
-            std::time::Duration::from_hours(1),
-        );
-
-        build_or_load(Some(&store), &repo, &scope, s, BuildEnv::NONE, None);
-        assert_eq!(
-            std::fs::read_dir(dir.path()).map_or(0, Iterator::count),
-            0,
-            "control: nothing is worth an hour"
-        );
-        store.set_min_build(std::time::Duration::ZERO);
-        build_or_load(Some(&store), &repo, &scope, s, BuildEnv::NONE, None);
-        assert_eq!(
-            std::fs::read_dir(dir.path()).unwrap().count(),
-            1,
-            "the new threshold applies without reopening the store"
-        );
-    }
-
-    /// No store (no cache directory) is a no-op, not a failure.
-    #[test]
-    fn build_or_load_without_a_store_still_builds() {
-        let (_d, repo) = temp_repo();
-        commit_file(&repo, "a.rs", "one\n", "one");
-        let oid = commit_file(&repo, "a.rs", "two\n", "two");
-        let data = build_or_load(
-            None,
-            &repo,
-            &RowScope::new(DiffSource::Commit(oid)),
-            probe_settings(),
-            BuildEnv::NONE,
-            None,
-        );
-        assert!(!data.lines.is_empty());
     }
 
     /// Where a reveal fixture's target sits in the walk: past the startup window and

@@ -20,9 +20,10 @@ use std::sync::{Arc, Mutex, mpsc};
 use git2::Repository;
 
 use crate::cli;
-use crate::diff::{BuildEnv, DiffAnchor, DiffData, DiffProgress, RowScope, anchor_hint};
+use crate::diff::{DiffAnchor, DiffData, DiffProgress, RowScope, anchor_hint};
 use crate::diff_highlight::{HighlightBudget, highlight_diff_within};
 use crate::diff_key::DiffCacheKey;
+use crate::diff_provider::DiffProvider;
 use crate::epoch::Epoch;
 use crate::highlight::Highlighter;
 use crate::history::{
@@ -31,10 +32,7 @@ use crate::history::{
 };
 use crate::prefetch::InflightClaim;
 use crate::textconv::Textconv;
-use crate::{
-    DerivedHistory, DiffDeps, LOAD_BATCH, build_or_load, derive_from_commits, finalize_diff_key,
-    store_of, textconv_for,
-};
+use crate::{DerivedHistory, LOAD_BATCH, derive_from_commits, finalize_diff_key};
 
 /// Time backstop for the pre-highlight pass. The pass is bounded by **rows** —
 /// colour the landing screenful — and this only stops a pathological grammar, or
@@ -108,8 +106,8 @@ pub struct DiffLoadJob {
     pub tx: mpsc::Sender<DiffLoadResult>,
     pub ctx: egui::Context,
     pub prehighlight: Option<PreHighlight>,
-    /// The persistent store and the textconv drivers; see `DiffDeps`.
-    pub deps: DiffDeps,
+    /// The persistent store and the textconv drivers; see `DiffProvider`.
+    pub deps: DiffProvider,
     /// Where this build reports what it is doing, for the "Loading diff…"
     /// placeholder. The foreground load is the only build that carries one — it is
     /// the only one somebody is sitting in front of.
@@ -170,14 +168,7 @@ pub fn diff_load_job(repo: &Repository, job: DiffLoadJob) {
     // The user is waiting on this one, so it is stored uncapped — and it is the one
     // path a driver is deliberately unguarded on: a row the reader opened is theirs
     // to pay for, bounded by `TEXTCONV_TIMEOUT` and cheap on the second visit.
-    let mut data = build_or_load(
-        store_of(&deps.store),
-        repo,
-        &scope,
-        key.settings,
-        BuildEnv::tracked(textconv_for(&deps.textconv, key.settings), &progress),
-        None,
-    );
+    let mut data = deps.build_or_load(repo, &scope, key.settings, Some(&progress), None);
     // Content-key a working-tree row off-thread here so an unchanged working tree hits
     // the cache and reuses its highlighting.
     let key = finalize_diff_key(key, scope.source.kind(), &data);

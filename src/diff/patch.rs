@@ -14,9 +14,9 @@ use super::convert::{
     delta_path, emit_converted, header_prefixes, modes_from_header, move_to_end, side_path_bytes,
 };
 use super::{
-    BuildEnv, DETECT_SIMILAR_COST, DiffLine, DiffRows, DiffSettings, DiffSource, FileEntry,
-    LineKind, RowScope, RowsPart, SLOW_DETECT_SIMILAR, STAT_WIDTH, build_limits, delta_path_bytes,
-    detect_similar, probe_deltas, scoped_diff_opts, source_diff,
+    BLOB_HOLD_MULTIPLE, BuildEnv, DETECT_SIMILAR_COST, DiffLine, DiffRows, DiffSettings,
+    DiffSource, FileEntry, LineKind, RowScope, RowsPart, SLOW_DETECT_SIMILAR, STAT_WIDTH,
+    build_limits, delta_path_bytes, detect_similar, probe_deltas, scoped_diff_opts, source_diff,
 };
 use crate::diffstat;
 use crate::mem;
@@ -755,15 +755,11 @@ fn parallel_patch_workers(
     Some(workers)
 }
 
-/// What one more worker is charged against the memory the machine will admit to having.
-///
-/// The worst case for a worker is that it holds the LARGEST delta — both sides, since
-/// xdiff needs the pair — doubled for xdiff's own line records and the rows built from
-/// them, which is the same charge `Coordinator::heavy_need` makes for the same reason.
-const SPLIT_WORKER_BLOB_MULTIPLE: u64 = 2;
-
 /// How many workers this machine can afford for a diff whose largest delta is
 /// `max_delta_bytes`.
+///
+/// The worst case for a worker is that it holds the LARGEST delta, so each is charged
+/// that delta at `BLOB_HOLD_MULTIPLE`.
 ///
 /// **The split doubles peak memory on exactly the commits it is for, and this is what
 /// bounds that.** Measured on a 2.49GB commit: 3.82GB resident sequential against
@@ -804,7 +800,7 @@ fn workers_within_memory(max_delta_bytes: u64, usable: Option<u64>) -> usize {
     let (Some(usable), Some(per_worker)) = (
         usable,
         max_delta_bytes
-            .checked_mul(SPLIT_WORKER_BLOB_MULTIPLE)
+            .checked_mul(BLOB_HOLD_MULTIPLE)
             .filter(|b| *b > 0),
     ) else {
         return usize::MAX;

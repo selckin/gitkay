@@ -445,6 +445,13 @@ only compare),
 build already has — a port of libgit2's own formatter, which exists so `Diff::stats`
 (a whole second pass over every blob, 38% of a build) never runs; see **Diffstat
 block**),
+`src/diff_provider.rs` (`DiffProvider`, the ONE way a row's diff is obtained: looked
+up in the persistent store, or built and — slow, and a faithful answer
+(`worth_persisting`) — written there. It holds the store slot and the textconv drivers,
+which every builder shares and none may own, and `build_or_load` takes the build's
+settings once and derives the drivers from them; the prefetch pool, the foreground
+workers and the frame loop's fallback all call it, and none assembles a store or a
+driver set of its own),
 `src/diff_store.rs` (the persistent layer below that cache: a hand-rolled binary
 codec for a diff's structure — store `VERSION` 8: header, file table, then fixed 13 B
 row records and the rows' text as one block in row order, which decode validates with
@@ -1125,7 +1132,8 @@ The invariants:
   7.59GB split, because the workers hold their deltas' blobs at once where the
   sequential pass holds one at a time — and the foreground build is deliberately not
   admitted against memory, being the row the reader clicked, which was safe while it
-  read one delta at a time. Every worker is charged the largest delta doubled, against
+  read one delta at a time. Every worker is charged the largest delta doubled (`diff::BLOB_HOLD_MULTIPLE`, the
+  one charge the heavy lane's `heavy_need` makes too), against
   the same live `mem::usable_bytes` reading the heavy lane uses, so a constrained
   machine degrades toward the sequential pass. **It is not a cap on the peak**: six
   workers and eight both peaked at 7.59GB there, the commit's bytes sitting in three
@@ -2633,7 +2641,9 @@ gate before anything lands, a stale or short result re-opening it and a failure 
 install rule's refusals, the harvest refusing a diff counted another way — the shared
 driver cell read live — and the cross-writer orders: a toggle told before or after the
 outgoing harvest giving the same ledger, and a stale result, a harvest and a deferred
-`FilesOnly` landing in turn), `diff_cache` (LRU eviction, and what `insert`/`retain_keys` hand back: the
+`FilesOnly` landing in turn), `diff_provider` (the store written only for a slow, faithful build and read back, the
+speculative path alone capped, no store still building, and the drivers a build runs
+being the ones its own settings ask for), `diff_cache` (LRU eviction, and what `insert`/`retain_keys` hand back: the
 overwritten value, the LRU victims in order, the purged values), `reaper` (a disposed
 value is dropped on `gitkay-drop`, not the caller's thread; with no thread, or one that
 is gone, it is dropped inline), `diff_store`

@@ -27,15 +27,16 @@ use std::time::Duration;
 use git2::Repository;
 
 use crate::diff::{
-    self, BuildEnv, CommitStats, DiffData, DiffSettings, FileEntry, RowScope, StatsWant,
-    commit_stats, is_real_commit,
+    self, CommitStats, DiffData, DiffSettings, FileEntry, RowScope, StatsWant, commit_stats,
+    is_real_commit,
 };
 use crate::diff_highlight::{ColourPass, HighlightBudget, Stopped, highlight_diff_within};
 use crate::diff_key::DiffCacheKey;
+use crate::diff_provider::DiffProvider;
 use crate::diff_store::MAX_ENTRY_DIVISOR;
 use crate::highlight::Highlighter;
 use crate::history::CommitInfo;
-use crate::{DiffDeps, build_or_load, mem, spawn_guarded, store_of, textconv_for};
+use crate::{mem, spawn_guarded};
 
 /// Lines one prefetch dispatch may build before it stops and drops the rest of its
 /// band.
@@ -1364,8 +1365,8 @@ impl Coordinator {
     }
 
     /// Transient memory a heavy row is expected to hold: both sides of every changed
-    /// file, doubled for xdiff's own line records and the `DiffData` that follows, both
-    /// of which scale with the same content — plus `DRIVEN_ROW_EXTRA_BYTES` when a
+    /// file at `diff::BLOB_HOLD_MULTIPLE` — the charge the split patch pass makes per
+    /// worker too — plus `DRIVEN_ROW_EXTRA_BYTES` when a
     /// driver will run, which no amount of blob measuring can predict. `probed` is set
     /// for every row on this lane; a row without it has not been measured and is
     /// charged nothing, as before.
@@ -1375,7 +1376,7 @@ impl Coordinator {
     /// `RowCost` for why the verdict travels here rather than being inferred.
     fn heavy_need(target: &PrefetchTarget) -> u64 {
         target.probed.map_or(0, |cost| {
-            let blobs = cost.bytes.saturating_mul(2);
+            let blobs = cost.bytes.saturating_mul(diff::BLOB_HOLD_MULTIPLE);
             if cost.driven {
                 blobs.saturating_add(DRIVEN_ROW_EXTRA_BYTES)
             } else {
@@ -1532,7 +1533,7 @@ pub fn spawn_prefetch_pool(
     tx: &mpsc::Sender<WarmResult>,
     stats_tx: &mpsc::Sender<StatsResult>,
     ctx: &egui::Context,
-    deps: &DiffDeps,
+    deps: &DiffProvider,
 ) -> PoolHandle {
     let (coord_tx, coord_rx) = mpsc::channel();
     let limits = budget.limits;
@@ -2073,8 +2074,8 @@ struct WorkerCtx {
     tx: mpsc::Sender<WarmResult>,
     stats_tx: mpsc::Sender<StatsResult>,
     ctx: egui::Context,
-    /// The persistent store and the textconv drivers; see `DiffDeps`.
-    deps: DiffDeps,
+    /// The persistent store and the textconv drivers; see `DiffProvider`.
+    deps: DiffProvider,
     /// The tokenizer threads speculative warms are handed to, to colour and deliver;
     /// `None` colours inline on this worker (no tokenizer could be spawned, and most
     /// tests).
@@ -2159,7 +2160,7 @@ fn run_stats_job(ctx: &WorkerCtx, repo: &Repository, job: &StatsJob) -> Outcome 
     // and decoding the rows to reach them meant copying every line into an arena —
     // materialised and dropped, 400k rows on a 400k-line entry. Same key, same numbers.
     if job.want.needs_line_counts()
-        && let Some(store) = store_of(&ctx.deps.store)
+        && let Some(store) = ctx.deps.store()
         && let Some(stats) = store.load_stats(&job.scope, job.settings)
     {
         log::debug!("stats: {oid} from the diff store ({} files)", stats.files);
@@ -2178,7 +2179,7 @@ fn run_stats_job(ctx: &WorkerCtx, repo: &Repository, job: &StatsJob) -> Outcome 
     // every row, on every repo, to fire a guard that most repos never trip.
     //
     let t = std::time::Instant::now();
-    let tc = textconv_for(&ctx.deps.textconv, job.settings);
+    let tc = ctx.deps.textconv(job.settings);
     if job.want.needs_line_counts()
         && let Ok(measured) = diff::measured_row_diff(repo, &job.scope, job.settings, tc)
     {
@@ -2390,7 +2391,7 @@ fn warm_row(
     // like, and must not hold up the rest of the band. An already-measured row skips it
     // — re-probing would postpone it forever. A probe that errors falls through to the
     // build, which surfaces the same error properly.
-    let tc = textconv_for(&ctx.deps.textconv, target.key.settings);
+    let tc = ctx.deps.textconv(target.key.settings);
     if target.probed.is_none()
         && let Ok(cost) = diff::probe_row_cost(repo, &target.scope, target.key.settings, tc)
         && ctx.limits.too_costly(&cost)
@@ -2438,14 +2439,13 @@ fn warm_row(
     // `Coordinator::take_band` routes by its own `measured` map before this
     // function runs. Surgery on a delicate function for a millisecond, buying
     // none of the thing it looks like it buys.
-    let data = build_or_load(
-        store_of(&ctx.deps.store),
+    let data = ctx.deps.build_or_load(
         repo,
         &target.scope,
         target.key.settings,
         // No progress sink: nobody is waiting on a speculative warm, so there is no
         // placeholder for it to fill in.
-        BuildEnv::of(tc),
+        None,
         // Speculative: capped, because the drop below would throw this away.
         Some(ctx.limits.max_entry_lines),
     );
@@ -2824,7 +2824,7 @@ mod tests {
             tx: tx.clone(),
             stats_tx: mpsc::channel().0,
             ctx: egui::Context::default(),
-            deps: DiffDeps::default(),
+            deps: DiffProvider::default(),
             colour: Some(colour(&tx)),
             tokenizer_loss_logged: std::cell::Cell::new(false),
         };
@@ -3545,7 +3545,7 @@ mod tests {
             &tx,
             &stats_tx,
             &egui::Context::default(),
-            &DiffDeps::default(),
+            &DiffProvider::default(),
         );
         let scope = RowScope::new(DiffSource::Commit(oid));
         let mut band = VecDeque::new();
@@ -3607,7 +3607,7 @@ mod tests {
                 tx,
                 stats_tx: mpsc::channel().0,
                 ctx: egui::Context::default(),
-                deps: DiffDeps::default(),
+                deps: DiffProvider::default(),
                 colour: None,
                 tokenizer_loss_logged: std::cell::Cell::new(false),
             };
@@ -3670,7 +3670,7 @@ mod tests {
             tx,
             stats_tx,
             ctx: egui::Context::default(),
-            deps: DiffDeps::default(),
+            deps: DiffProvider::default(),
             colour: None,
             tokenizer_loss_logged: std::cell::Cell::new(false),
         };
@@ -4580,7 +4580,7 @@ mod tests {
             tx: mpsc::channel().0,
             stats_tx,
             ctx: egui::Context::default(),
-            deps: DiffDeps::default(),
+            deps: DiffProvider::default(),
             colour: None,
             tokenizer_loss_logged: std::cell::Cell::new(false),
         };
@@ -4624,14 +4624,14 @@ mod tests {
     }
 
     /// A store with this repo's context, so a stats job can find an entry in it.
-    fn deps_with_store(repo: &Repository) -> (tempfile::TempDir, DiffDeps) {
+    fn deps_with_store(repo: &Repository) -> (tempfile::TempDir, DiffProvider) {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = crate::diff_store::DiffStore::at(
             dir.path().to_path_buf(),
             crate::diff_store::StoreContext::of(repo).expect("hashable"),
             std::time::Duration::ZERO,
         );
-        let deps = DiffDeps::default();
+        let deps = DiffProvider::default();
         assert!(deps.store.set(store).is_ok());
         (dir, deps)
     }
@@ -4665,9 +4665,7 @@ mod tests {
         let data = diff::get_diff_data(&repo, &scope, settings, diff::BuildEnv::of(None));
         let want = diff::stats_from_data(&data);
         assert!(
-            crate::store_of(&deps.store)
-                .expect("a store")
-                .save(&scope, settings, &data),
+            deps.store().expect("a store").save(&scope, settings, &data),
             "control: the fixture's diff must actually be stored"
         );
 
@@ -4734,11 +4732,7 @@ mod tests {
         let (_dir, deps) = deps_with_store(&repo);
         let data = diff::get_diff_data(&repo, &scope, settings, diff::BuildEnv::of(None));
         let want = diff::stats_from_data(&data);
-        assert!(
-            crate::store_of(&deps.store)
-                .expect("a store")
-                .save(&scope, settings, &data)
-        );
+        assert!(deps.store().expect("a store").save(&scope, settings, &data));
         // The oracle, taken while the odb can still answer.
         assert_eq!(
             diff::commit_stats(&repo, &scope, settings, StatsWant::FilesAndLines).unwrap(),
@@ -4845,7 +4839,7 @@ mod tests {
             tx: mpsc::channel().0,
             stats_tx,
             ctx: egui::Context::default(),
-            deps: DiffDeps::default(),
+            deps: DiffProvider::default(),
             colour: None,
             tokenizer_loss_logged: std::cell::Cell::new(false),
         };
@@ -4906,7 +4900,12 @@ mod tests {
         // And the pane's own numbers for that row really are the converted ones, which
         // is what the column would have contradicted.
         let tc = Textconv::new();
-        let data = diff::get_diff_data(&repo, &scope, job(true).settings, BuildEnv::of(Some(&tc)));
+        let data = diff::get_diff_data(
+            &repo,
+            &scope,
+            job(true).settings,
+            diff::BuildEnv::of(Some(&tc)),
+        );
         assert_eq!(
             diff::stats_from_data(&data).lines,
             LineStats::Counted(1, 1),
