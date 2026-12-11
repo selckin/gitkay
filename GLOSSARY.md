@@ -5,6 +5,16 @@ below. These are the names its parts go by.
 
 ## Language
 
+**Commit list**:
+The rows of history the window shows, the **virtual rows** included, with the selection
+and the search matches over them.
+_Avoid_: history view, commit view, graph
+
+**Provisional list**:
+A best-effort **commit list** shown while a slow walk is still ordering the history,
+replaced by the real one when that lands.
+_Avoid_: stand-in list, quick list
+
 **Diff pane**:
 The lower pane, showing the selected row's diff beside its file list.
 _Avoid_: diff view, patch view
