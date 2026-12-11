@@ -36,7 +36,7 @@ use crate::pane_loader::ScrollPlan;
 /// **Both coordinate systems, deliberately.** Without soft wrapping they are the
 /// same number and one field would do; with it a screenful of *visual rows* can be a
 /// handful of *logical lines*, and the consumers want different ones. Everything
-/// that indexes `diff_lines` — every consumer but one — wants lines; only the Space
+/// that indexes the diff's lines — every consumer but one — wants lines; only the Space
 /// page-scroll, which moves the viewport by half a screen, wants rows. Storing one
 /// and deriving the other is what cannot be done: a visual row carries a sub-row
 /// index that `row_of_line` cannot recover, so a Space press from inside a
@@ -63,7 +63,7 @@ pub struct DiffViewport {
     ///
     /// Unlike `rows` this is the REAL count, not the screenful: at the end of a
     /// diff, where the padding rows clamp the visible range short, it reports the
-    /// lines that are actually there. Every consumer indexes `diff_lines` with it,
+    /// lines that are actually there. Every consumer indexes the diff's lines with it,
     /// so the honest count is the useful one — a screenful's worth of lines that do
     /// not exist would only widen a read-ahead window past the end.
     ///
@@ -134,7 +134,7 @@ impl DiffViewport {
 /// A struct rather than the two loose values it used to be, because soft wrapping
 /// makes "the visible rows" two different answers and each consumer wants a
 /// specific one. Naming them here is what stops a consumer taking whichever was
-/// nearest: `lines` indexes `diff_lines`, `rows` measures the screen.
+/// nearest: `lines` indexes the diff's lines, `rows` measures the screen.
 pub struct VisibleDiff {
     /// The logical lines on screen — for the highlight worker's file window.
     pub lines: std::ops::Range<usize>,
@@ -182,7 +182,7 @@ pub enum DiffScrollTo {
 }
 
 impl DiffScrollTo {
-    /// As a logical line, for the two read-ahead windows that index `diff_lines`.
+    /// As a logical line, for the two read-ahead windows that index the diff's lines.
     pub fn line(self, map: diff::RowMap<'_>) -> usize {
         match self {
             Self::Line(l) => l,
@@ -226,7 +226,7 @@ const WRAP_INDEX_SLOW: std::time::Duration = std::time::Duration::from_millis(5)
 /// its own, "off" and "not measured yet" being one `None`.
 /// Three of the four inputs that invalidate an index are compared here, inside
 /// `WrapIndex::covers`; the fourth — a different diff with the same line count — is
-/// covered by `set_diff_content` and `resync_file_layout` dropping the index outright.
+/// covered by `content_replaced` and `relaid` dropping the index outright.
 fn resync_wrap_index(
     index: &mut Option<diff::WrapIndex>,
     wrap: bool,

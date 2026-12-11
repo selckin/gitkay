@@ -39,6 +39,7 @@ mod pane_loader;
 mod pane_position;
 mod prefetch;
 mod reaper;
+mod shown_diff;
 mod stats_ledger;
 #[cfg(test)]
 mod test_repo;
@@ -50,9 +51,8 @@ mod workers;
 use config::{FileListLayout, Fonts, Role};
 use datefmt::{RELATIVE_DATE_SAMPLE, format_commit_time, format_relative_time};
 use diff::{
-    CommitKind, DiffData, DiffLines, DiffPhase, DiffProgressReport, DiffSettings, DiffSource,
-    FileEntry, LineKind, LineNoGutter, LineRef, RowScope, emphasize_rows, file_index_at_line_opt,
-    file_line_starts, is_real_commit,
+    CommitKind, DiffData, DiffPhase, DiffProgressReport, DiffSettings, DiffSource, LineKind,
+    LineNoGutter, LineRef, RowScope, file_index_at_line_opt, is_real_commit,
 };
 use diff_cache::DiffCache;
 use diff_highlight::{
@@ -78,6 +78,7 @@ use prefetch::{
     InflightKeys, PoolHandle, PrefetchBudget, PrefetchTarget, StatsJob, StatsResult, WarmResult,
     lock_inflight, prefetch_anchor, prefetch_targets, spawn_prefetch_pool, warm_band,
 };
+use shown_diff::{FileListRow, ShownDiff};
 use stats_ledger::{StatsLedger, Submission};
 use textconv::Textconv;
 use workers::{
@@ -391,36 +392,17 @@ fn right_elide(s: &str, max_width: f32, measure: impl Fn(&str) -> f32) -> String
     elide_bsearch(n, max_width, &measure, |k| format!("{}…", &s[..offsets[k]]))
 }
 
-/// One rendered row of the file-list sidebar.
-enum FileListRow {
-    /// A directory header (grouped layout only): the dir path with trailing `/` — or,
-    /// for a Maven `src/main/` directory merged with its `src/test/` mirror, the
-    /// shorter `module · package/` label `dir_header` gives it — plus
-    /// `dim_len`, the byte length of the leading path it shares with the header above
-    /// it. Precomputed at build time (the header sequence is fixed per rebuild) and
-    /// drawn dimmed by `draw_dir_header`, so the draw loop needn't re-derive it per frame.
-    Header { label: String, dim_len: usize },
-    /// A file row. `idx` indexes `diff_files`; `label` is what to draw.
-    File {
-        idx: usize,
-        label: String,
-        indented: bool,
-        /// Test code (`testcode::is_test_path`) — decided here, once, and read back
-        /// by `resync_file_layout` into the per-file `file_is_test` both bars draw from.
-        test: bool,
-    },
-}
-
 /// One file's cached `+n`/`-n` stat galleys. Both always exist — a zero count
 /// draws as `+0`/`-0`, so there is no "nothing to draw" case.
 type StatGalleys = (Arc<egui::Galley>, Arc<egui::Galley>);
 
 /// Lazily-built render caches for the file-list sidebar. The sidebar isn't
 /// row-virtualized — every row draws every frame — so per-row text is elided and
-/// laid out into galleys once, not re-allocated and re-measured per frame. Scoped
-/// to the current `file_rows`: `resync_file_layout` resets it (a font change must
-/// too), and `ensure` drops the elided labels whenever the row width changes
-/// (sidebar drag / window resize) and everything whenever the text scale does.
+/// laid out into galleys once, not re-allocated and re-measured per frame. Keyed on
+/// the shown diff's layout (`ShownDiff::layout_gen`) and the text scale, which drop
+/// everything, and on the row width, which drops the elided labels (sidebar drag /
+/// window resize). A font change must reset it by hand: swapping fonts moves no value
+/// a key could poll.
 #[derive(Default)]
 struct SidebarCache {
     /// Per file index: the stat galleys, `None` until first drawn.
@@ -429,6 +411,8 @@ struct SidebarCache {
     elide_width: f32,
     /// The `pixels_per_point` every galley below was laid out at.
     scale: f32,
+    /// The shown diff's layout generation the galleys below were built for.
+    layout: u64,
     /// Per file index: the label elided for `elide_width`, laid out in
     /// `Color32::PLACEHOLDER` so the normal/hover color applies at paint time
     /// (one galley serves both states).
@@ -438,7 +422,9 @@ struct SidebarCache {
 impl SidebarCache {
     /// Size both caches for `files` entries and key the elided labels to `width`:
     /// a width change drops only the elided labels (the stat galleys are
-    /// width-independent), a size mismatch (fresh diff) drops both.
+    /// width-independent); a new `layout` — the sidebar's rows rebuilt, by a new diff
+    /// or a re-lay — drops both, being a key rather than a reset the rebuild has to
+    /// remember, for the same reason `scale` is.
     ///
     /// `scale` drops both as well, and is a KEY rather than something the zoom
     /// handler remembers to reset: a galley holds glyph UVs into the font atlas
@@ -447,9 +433,10 @@ impl SidebarCache {
     /// which nothing in this app is otherwise told about. Keyed here, neither can
     /// be forgotten, and the value asked for is exactly the one the galleys will
     /// be built at this frame.
-    fn ensure(&mut self, files: usize, width: f32, scale: f32) {
-        if self.scale != scale {
+    fn ensure(&mut self, files: usize, layout: u64, width: f32, scale: f32) {
+        if self.scale != scale || self.layout != layout {
             self.scale = scale;
+            self.layout = layout;
             self.stats.clear();
             self.elided.clear();
         }
@@ -495,209 +482,6 @@ struct SidebarFrame<'c> {
 fn split_dir(path: &str) -> (&str, &str) {
     path.rfind('/')
         .map_or(("", path), |i| (&path[..=i], &path[i + 1..]))
-}
-
-/// git-style rename/copy display: the parts common to `old` and `new` are factored
-/// out at `/` boundaries, leaving the change in `{old ⇒ new}` braces. Returns
-/// `(common_dir_prefix, label)`, where `prefix + label` is the full form —
-/// `("a/b/", "{ ⇒ sub}/x.rs")` for a move into `sub/`, `("d/", "{a.txt ⇒ b.txt}")`
-/// for a same-directory rename, `("", "x ⇒ y")` when nothing is shared. `prefix`
-/// (always "" or `/`-terminated) is the directory the file groups under.
-fn rename_brace(old: &str, new: &str) -> (String, String) {
-    let (a, b) = (old.as_bytes(), new.as_bytes());
-    let (la, lb) = (a.len(), b.len());
-
-    // Common prefix, snapped to the last shared '/' — the same whole-segment shared
-    // prefix `diff::common_dir_prefix_len` computes for directory-header dimming.
-    let pfx = diff::common_dir_prefix_len(old, new);
-
-    // Common suffix, snapped to a '/'. The floor lets the suffix reuse the slash that
-    // ends the prefix (pfx > 0 ⇒ old[pfx-1] == '/'), which produces the
-    // `dir/{ ⇒ sub}/file` form. Paths never contain a NUL byte, so 0 is a safe
-    // past-the-end sentinel that matches only itself and is never '/'.
-    let floor = pfx.saturating_sub(1);
-    let byte_at = |s: &[u8], i: usize| if i == s.len() { 0u8 } else { s[i] };
-    let mut sfx = 0;
-    let (mut ai, mut bi) = (la, lb);
-    while ai >= floor && bi >= floor && byte_at(a, ai) == byte_at(b, bi) {
-        if byte_at(a, ai) == b'/' {
-            sfx = la - ai;
-        }
-        if ai == 0 || bi == 0 {
-            break;
-        }
-        ai -= 1;
-        bi -= 1;
-    }
-
-    if pfx + sfx == 0 {
-        return (String::new(), format!("{old} ⇒ {new}"));
-    }
-    let a_mid = &old[pfx..pfx + la.saturating_sub(pfx + sfx)];
-    let b_mid = &new[pfx..pfx + lb.saturating_sub(pfx + sfx)];
-    let suffix = &old[la - sfx..];
-    (
-        old[..pfx].to_string(),
-        format!("{{{a_mid} ⇒ {b_mid}}}{suffix}"),
-    )
-}
-
-/// The grouped-layout header a directory lists under, as `(sort key, label)`. A plain
-/// directory is both. A Maven `src/main/` directory and its `src/test/` mirror
-/// (`testcode::maven_dir`) share one: the key is the `src/main/` spelling, so a
-/// module's `pom.xml` (`core/`) still sorts before its sources and `core/docs/`
-/// before both, and the label drops the `src/main/java` the key spells out —
-/// `core · org/example/match/`. A language other than Java is kept
-/// (`core · resources · org/example/`), as is Java's own name when no package follows,
-/// so a label is never empty.
-fn dir_header(dir: &str) -> (String, String) {
-    let Some(m) = testcode::maven_dir(dir) else {
-        return (dir.to_string(), dir.to_string());
-    };
-    // The root module is named `src`, so a merged header can never read as a plain
-    // top-level directory (`src · resources/`, not a `resources/` beside a real one).
-    let mut parts = vec![m.module.strip_suffix('/').unwrap_or("src")];
-    if m.lang != "java" || m.pkg.is_empty() {
-        parts.push(m.lang);
-    }
-    if let Some(pkg) = m.pkg.strip_suffix('/') {
-        parts.push(pkg);
-    }
-    (
-        format!("{}src/main/{}/{}", m.module, m.lang, m.pkg),
-        format!("{}/", parts.join(" · ")),
-    )
-}
-
-/// Turn the diff's files (new path + optional rename/copy source) into render rows
-/// for the given layout. `Name`/`Full` are flat (diff order); `Grouped` groups files
-/// by directory — one header per directory (alphabetical, parents before children),
-/// labels indented underneath, root-level files last without a header. A renamed or
-/// copied file is shown git-style (`rename_brace`) and grouped under the directory
-/// common to its old and new path, so the move reads clearly (`{ ⇒ admin}/File.java`
-/// under the `…/actions/` header) instead of a bare `File.java → File.java`. A Maven
-/// `src/main/` directory and its `src/test/` mirror share one header, so a class and
-/// its test list next to each other (`dir_header`).
-fn build_file_rows(files: &[(&str, Option<&str>)], layout: FileListLayout) -> Vec<FileListRow> {
-    let full = layout == FileListLayout::Full;
-    let grouped = layout == FileListLayout::Grouped;
-    let test: Vec<bool> = files
-        .iter()
-        .map(|&(new, _)| testcode::is_test_path(new))
-        .collect();
-    // (group directory, rendered label) per file. The group directory is read only
-    // by the Grouped arm below, so the flat Name/Full layouts skip its allocation.
-    let computed: Vec<(String, String)> = files
-        .iter()
-        // `old` is already `None` for a non-rename — append_diff_body records it only
-        // when the raw *bytes* differ. This extra string-level guard is a rendering
-        // safeguard, not a second identity decision: it keeps rename_brace from
-        // emitting a degenerate `{ ⇒ }` when two distinct non-UTF-8 paths collide to
-        // the same lossy display string.
-        .map(|&(new, old)| {
-            old.filter(|o| *o != new).map_or_else(
-                || {
-                    let (dir, base) = split_dir(new);
-                    let label = if full { new } else { base };
-                    let dir = if grouped {
-                        dir.to_string()
-                    } else {
-                        String::new()
-                    };
-                    (dir, label.to_string())
-                },
-                |old| {
-                    let (prefix, brace) = rename_brace(old, new);
-                    // Grouped/Name show the compact brace; Full prepends the full prefix.
-                    let label = if full {
-                        format!("{prefix}{brace}")
-                    } else {
-                        brace
-                    };
-                    (prefix, label)
-                },
-            )
-        })
-        .collect();
-
-    match layout {
-        FileListLayout::Name | FileListLayout::Full => computed
-            .into_iter()
-            .enumerate()
-            .map(|(idx, (_, label))| FileListRow::File {
-                idx,
-                label,
-                indented: false,
-                test: test[idx],
-            })
-            .collect(),
-        FileListLayout::Grouped => {
-            // Group indices by directory, then each directory under its header —
-            // one per directory, except that a Maven `src/test/` directory shares its
-            // `src/main/` mirror's (`dir_header`). The header's key sorts directories
-            // alphabetically (parents before children). Root files ("") are split out
-            // and emitted last, headerless.
-            let mut by_dir: std::collections::BTreeMap<&str, Vec<usize>> =
-                std::collections::BTreeMap::new();
-            for (idx, (dir, _)) in computed.iter().enumerate() {
-                by_dir.entry(dir.as_str()).or_default().push(idx);
-            }
-            let root = by_dir.remove("").unwrap_or_default();
-            let mut by_header: std::collections::BTreeMap<String, (String, Vec<usize>)> =
-                std::collections::BTreeMap::new();
-            for (dir, idxs) in by_dir {
-                let (key, label) = dir_header(dir);
-                let (_, group) = by_header.entry(key).or_insert_with(|| (label, Vec::new()));
-                group.extend(idxs);
-            }
-            // Emit each directory's header then its files (sorted by label); root files
-            // trail last, headerless. `dim_len` — the leading path a header shares with
-            // the one above it — is fixed by the header sequence, so it's computed here
-            // (once per rebuild) rather than re-derived every frame in the draw loop.
-            // Labels are cloned out of `computed`: they're short (basenames / brace forms)
-            // and this runs once per selection, not per frame.
-            let mut rows = Vec::with_capacity(computed.len() + by_header.len());
-            //
-            // A merged Maven header can hold one file of a name from each set
-            // (`application.properties` in main and test resources). The header's key
-            // IS the `src/main/` directory, so a file whose own directory is not the
-            // key came from the `src/test/` mirror: the pair sorts main-first and the
-            // mirrored one says so, or the two rows are identical.
-            let push_files =
-                |rows: &mut Vec<FileListRow>, mut idxs: Vec<usize>, key: &str, indented: bool| {
-                    let mirrored = |idx: usize| computed[idx].0 != key;
-                    idxs.sort_by(|&a, &b| {
-                        (&computed[a].1, mirrored(a)).cmp(&(&computed[b].1, mirrored(b)))
-                    });
-                    for (k, &idx) in idxs.iter().enumerate() {
-                        let label = &computed[idx].1;
-                        let twin = k > 0 && computed[idxs[k - 1]].1 == *label;
-                        let label = if twin && mirrored(idx) {
-                            format!("{label} (test)")
-                        } else {
-                            label.clone()
-                        };
-                        rows.push(FileListRow::File {
-                            idx,
-                            label,
-                            indented,
-                            test: test[idx],
-                        });
-                    }
-                };
-            let mut prev_label = String::new();
-            for (key, (label, idxs)) in by_header {
-                rows.push(FileListRow::Header {
-                    dim_len: diff::common_dir_prefix_len(&prev_label, &label),
-                    label: label.clone(),
-                });
-                prev_label = label;
-                push_files(&mut rows, idxs, &key, true);
-            }
-            push_files(&mut rows, root, "", false);
-            rows
-        }
-    }
 }
 
 /// Whether a commit matches the (already lowercased) search query — the one
@@ -2464,22 +2248,11 @@ struct GitkApp {
     selected: Option<usize>,
     startup_diff: StartupDiff, // one-time: defer the first diff off the window-creation path
 
-    /// The displayed diff's rows and file entries — SHARED, not owned: the highlight
-    /// worker holds the same allocations, so handing it a diff costs two refcount bumps
-    /// rather than a copy of every row (12.0s on the frame loop, at 76.5M lines). They
-    /// are immutable while displayed; `resync_file_layout`'s re-lay is the one writer,
-    /// through `Arc::make_mut`.
-    diff_lines: Arc<DiffLines>,
-    diff_files: Arc<Vec<FileEntry>>,
-    /// The rows' syntax spans, indexed alongside `diff_lines`. Filled by the highlight
-    /// worker's batches, carried into the cache with the diff (a revisit keeps its
-    /// colour) and dropped by the store (an entry on disk is theme-independent).
-    diff_spans: diff::RowSpans,
-    /// The rows' word-diff emphasis, indexed alongside `diff_lines`. Owned here alone
-    /// and dropped with the displayed diff: `ensure_visible_word_emphasis` fills one
-    /// window at a time, so what is dropped refills in the frame it is next needed.
-    diff_emphasis: diff::RowEmphasis,
-    file_rows: Vec<FileListRow>, // cached file-list rows; rebuilt when diff_files or file_list changes
+    /// The diff the pane displays and the file list laid out from it. The rows are
+    /// SHARED with the highlight worker rather than owned, so handing it a diff costs
+    /// two refcount bumps rather than a copy of every row (12.0s on the frame loop, at
+    /// 76.5M lines). See `ShownDiff`.
+    shown: ShownDiff,
     /// The diff pane's reading position: the pending scroll target, the anchor, each
     /// commit's remembered position, the sidebar's, the viewport and the row map. See
     /// `pane_position`.
@@ -2584,20 +2357,8 @@ struct GitkApp {
     colour: PaneColour,
     highlight_tx: mpsc::Sender<HighlightMsg>, // worker → UI: span batches, then the pass's end
     highlight_rx: mpsc::Receiver<HighlightMsg>,
-    diff_max_chars: usize, // widest diff line (chars); sizes the virtualized h-scroll for off-screen lines
-    /// Did the displayed diff fall back to a raw body because a textconv driver
-    /// failed? Carried across the display so `stash_current_diff` can hand it back to
-    /// `cache_diff`, which is the one caller that reassembles a `DiffData` from parts.
-    diff_textconv_failed: bool,
     /// Cached per-row galleys for the (un-virtualized) file-list sidebar.
     sidebar_cache: SidebarCache,
-    /// Sorted `(patch start line, file index)` for the current diff — the
-    /// binary-search structure behind the per-frame `file_index_at_line*` lookups.
-    file_line_starts: Vec<(usize, usize)>,
-    /// Per `diff_files` index: is that file test code (`testcode::is_test_path`)?
-    /// Drawn as the `TEST_STRIPE` bar on its sidebar row and down its patch in the
-    /// pane. Built with the layout, because the re-lay moves the indices it is keyed on.
-    file_is_test: Vec<bool>,
     /// Lazily-created arboard connection for the primary selection, kept for the
     /// session instead of reconnecting to the display server on every SHA click.
     clipboard: Option<arboard::Clipboard>,
@@ -3163,8 +2924,6 @@ impl GitkApp {
         // load_selected_diff on the StartupDiff::NeedsLoad pass. With no commits
         // there's nothing to load, so go straight to Done — and the install below
         // re-decides it for the list it brings.
-        let diff_lines: Arc<DiffLines> = Arc::default();
-        let diff_files: Arc<Vec<FileEntry>> = Arc::default();
         let inflight_diffs = InflightKeys::default();
 
         // Watch .git for changes — refs, HEAD, index (see make_git_watcher).
@@ -3226,7 +2985,6 @@ impl GitkApp {
         let (stats_tx, stats_rx) = mpsc::channel();
         let (apply_tx, apply_rx) = mpsc::channel();
         let egui_ctx = cc.egui_ctx.clone();
-        let diff_max_chars = 0; // no diff yet — set_diff_content installs the real width
 
         // The prewarmed highlighter (spawned in main(), overlapped with window init,
         // like the history/font prefetches). With syntax off, drop the receiver —
@@ -3262,14 +3020,7 @@ impl GitkApp {
             selected: None,
             // Re-decided by the install below when there is a list to decide from.
             startup_diff: StartupDiff::Done,
-            diff_lines,
-            diff_files,
-            // Both are sized against the rows wherever a diff installs; with no rows
-            // yet, both are empty.
-            diff_spans: diff::RowSpans::default(),
-            diff_emphasis: diff::RowEmphasis::default(),
-            // Empty like diff_files — the deferred startup load rebuilds them together.
-            file_rows: Vec::new(),
+            shown: ShownDiff::default(),
             position: PanePosition::new(),
             wrap,
             side,
@@ -3310,11 +3061,7 @@ impl GitkApp {
             needs_config_reload,
             _config_watcher: config_watcher,
             config_error_toast: startup_issue.then(std::time::Instant::now),
-            diff_max_chars,
-            diff_textconv_failed: false,
             sidebar_cache: SidebarCache::default(),
-            file_line_starts: Vec::new(),
-            file_is_test: Vec::new(),
             clipboard: None,
             languages_fingerprint: highlight::languages_fingerprint(&span_settings.languages),
             span_settings,
@@ -3592,7 +3339,7 @@ impl GitkApp {
             Select::Shown | Select::Cleared { .. } => None,
         };
         self.position
-            .select(load, &self.diff_lines, &self.diff_files);
+            .select(load, self.shown.lines(), self.shown.files());
         let (key, plan, may_hit_cache) = match select {
             Select::Shown => return,
             Select::Cleared { outgoing } => {
@@ -3650,24 +3397,9 @@ impl GitkApp {
             // Remember where the outgoing diff was left, so re-selecting this commit
             // restores the position (see `PanePosition::select`).
             self.position.stash(key.oid);
-            // The displayed diff's width is already known — reassemble without
-            // rescanning every line (`DiffData::new` would). `from_parts` is the
-            // counterpart of the `into_parts` split `set_diff_content` performs, and
-            // takes every field explicitly: `textconv_failed` is carried on `GitkApp`
-            // across the display precisely because this is where it has to survive to,
-            // and it used to be patched on afterwards by hand — a step a fifth field
-            // would simply not get.
-            let data = DiffData::from_parts(
-                std::mem::take(&mut self.diff_lines),
-                // The spans go back with the rows, which is what makes a revisit
-                // restore a diff's colour rather than re-tokenize it. The emphasis
-                // does not: it is one viewport's worth of LCS, refilled on the frame
-                // the diff is next drawn.
-                std::mem::take(&mut self.diff_spans),
-                std::mem::take(&mut self.diff_files),
-                self.diff_max_chars,
-                self.diff_textconv_failed,
-            );
+            // Handed back whole, spans included, so a revisit restores the diff's
+            // colour rather than re-tokenizing it (see `ShownDiff::take`).
+            let data = self.shown.take();
             // A virtual entry is content-keyed, so each working-tree edit — or, for the
             // range row, each move of its endpoints — produces a fresh hash and the
             // previous content would linger under the same sentinel oid as unreachable
@@ -3696,13 +3428,13 @@ impl GitkApp {
     /// old whole-diff passes (worker-side and the install backstop, which stalled
     /// a frame on huge diffs).
     fn ensure_visible_word_emphasis(&mut self) {
-        if !self.word_diff || self.diff_lines.is_empty() {
+        if !self.word_diff || self.shown.lines().is_empty() {
             return;
         }
         // One viewport of slack each side tolerates the one-frame lag of the
         // stored scroll position and gives read-ahead for free. The floor covers
         // the frames before any diff render has stored a real viewport height.
-        // LINES, not visual rows: this window indexes `diff_lines`, and the two
+        // LINES, not visual rows: this window indexes the diff's lines, and the two
         // differ in BOTH directions — soft wrapping makes the line count the smaller
         // (a screenful of wrapped rows is a screenful of text however few lines it
         // came from), a side filter the larger (the reported span is contiguous, so
@@ -3711,26 +3443,22 @@ impl GitkApp {
         let viewport = self.position.viewport();
         let visible = viewport.lines().max(50);
         let around = |center: usize| center.saturating_sub(visible)..center + 2 * visible;
-        emphasize_rows(
-            &self.diff_lines,
-            &mut self.diff_emphasis,
-            around(viewport.top_line()),
-        );
-        if let Some(line) = self.position.pending_line(self.diff_lines.len()) {
-            emphasize_rows(&self.diff_lines, &mut self.diff_emphasis, around(line));
+        self.shown.fill_emphasis(around(viewport.top_line()));
+        if let Some(line) = self.position.pending_line(self.shown.lines().len()) {
+            self.shown.fill_emphasis(around(line));
         }
     }
 
     /// The pane's row↔line mapping as it stands (`PanePosition::row_map`).
     fn row_map(&self) -> diff::RowMap<'_> {
-        self.position.row_map(self.diff_lines.len())
+        self.position.row_map(self.shown.lines().len())
     }
 
     /// The diff pane's top LINE as of the end of this frame
     /// (`PanePosition::top_line`).
     fn pane_top_line(&self, honour_pending: bool) -> usize {
         self.position
-            .top_line(honour_pending, self.diff_lines.len())
+            .top_line(honour_pending, self.shown.lines().len())
     }
 
     /// Insert a finished diff into the cache under `key` — the single place the cache's
@@ -3850,46 +3578,12 @@ impl GitkApp {
         if self.word_diff && !data.lines.is_empty() {
             self.egui_ctx.request_repaint();
         }
-        // Exploded through `into_parts`, whose exhaustive destructure is what makes a
-        // field added to `DiffData` a compile error here rather than a value silently
-        // dropped at the display boundary. `max_chars` is precomputed at build time (on
-        // the worker), so no per-line rescan happens here.
-        let (lines, spans, files, max_chars, textconv_failed) = data.into_parts();
-        self.diff_max_chars = max_chars;
         // The row map's two indices go, and the viewport is back at the top — see
         // `PanePosition::content_replaced`.
         self.position.content_replaced();
-        self.diff_textconv_failed = textconv_failed;
-        // Emphasis is not part of a diff and is not carried across one: it is per
-        // viewport, and `ensure_visible_word_emphasis` refills the window on the next
-        // frame. Sized here against the incoming rows, which is the one place it can be
-        // — every other writer indexes it.
-        let t_swap = std::time::Instant::now();
-        let rows = lines.len();
-        // The outgoing diff is freed on the drop thread, never here. Its rows free in
-        // O(chunks) now, but a coloured diff's spans are still a free per coloured row
-        // (the whole diff measured 3.24s at 76.5M lines with per-row `Arc<str>`s).
-        // Usually they are already gone — `stash_current_diff` moved them into the
-        // cache — but a caller that clears without stashing would otherwise free them
-        // on this frame.
-        reaper::dispose((
-            std::mem::replace(&mut self.diff_lines, lines),
-            std::mem::replace(&mut self.diff_spans, spans),
-            std::mem::replace(&mut self.diff_files, files),
-            std::mem::replace(&mut self.diff_emphasis, diff::RowEmphasis::blank(rows)),
-        ));
-        let swap = t_swap.elapsed();
-        let t_layout = std::time::Instant::now();
-        self.resync_file_layout();
-        let layout = t_layout.elapsed();
+        // Swapped in and laid out together; the outgoing diff is freed off this thread.
+        self.shown.replace(data, self.file_list);
         self.colour.content_changed();
-        // Attributed, because this is the frame the reader feels on a large diff and
-        // its two halves fail differently: the swap is per-CHUNK work (sizing the new
-        // diff's slots — the outgoing one is freed off this thread) and the layout is
-        // the re-lay, which is O(lines) only when the file order actually moves.
-        if swap + layout > DIFF_INSTALL_SLOW {
-            log::debug!("perf: diff install {rows} lines: swap {swap:?}, layout {layout:?}");
-        }
     }
 
     /// `Arrival::ClearPane`: the reader's load ended with nothing to show. End the wait
@@ -3985,7 +3679,7 @@ impl GitkApp {
         self.set_diff_content(data);
         // A same-oid rebuild's anchor resolves against the content now there.
         self.position
-            .installed(oid, &self.diff_lines, &self.diff_files);
+            .installed(oid, self.shown.lines(), self.shown.files());
     }
 
     /// Install, cache, clear or drop one finished foreground load
@@ -4386,10 +4080,10 @@ impl GitkApp {
         let rows = top..top + self.position.viewport().lines().max(1);
         let pass = match self.colour.begin(
             &self.span_settings,
-            &self.diff_lines,
-            &self.diff_spans,
-            &self.diff_files,
-            &self.file_line_starts,
+            self.shown.lines(),
+            self.shown.spans(),
+            self.shown.files(),
+            self.shown.line_starts(),
             rows,
         ) {
             Begin::Idle => return,
@@ -4413,8 +4107,8 @@ impl GitkApp {
         // a 12.07s frame at 76.5M lines, with the window already painted.
         let job = HighlightJob {
             hl: Arc::clone(&hl),
-            lines: Arc::clone(&self.diff_lines),
-            files: Arc::clone(&self.diff_files),
+            lines: Arc::clone(self.shown.lines()),
+            files: Arc::clone(self.shown.files()),
             pending,
             generation,
             current_gen: self.colour.generation().clone(),
@@ -4458,13 +4152,8 @@ impl GitkApp {
             self.colour.ran_inline();
             // Bounded to a frame loop's budget, from the file in view; what it does not
             // reach is left pending for a later pass — see `highlight_on_frame_loop`.
-            let pass = highlight_on_frame_loop(
-                &self.diff_lines,
-                &mut self.diff_spans,
-                &self.diff_files,
-                &hl,
-                first_file,
-            );
+            let (lines, spans, files) = self.shown.colour_parts();
+            let pass = highlight_on_frame_loop(lines, spans, files, &hl, first_file);
             log::debug!(
                 "highlight: UI-thread pass from file {first_file}: {} lines, {:?}",
                 pass.coloured,
@@ -4913,94 +4602,21 @@ impl GitkApp {
         self.load_selected_diff();
     }
 
-    /// Recompute everything the file-list layout decides: the cached sidebar rows,
-    /// the order the pane's patch bodies are laid out in, and the file-boundary
-    /// index derived from them. Call after `diff_files` or `file_list` changes — the
-    /// rows are otherwise static between commit selections, and the sidebar isn't
-    /// virtualized, so the draw loop reads this cache instead of rebuilding (and
-    /// re-sorting) every frame.
+    /// Lay the shown diff out again under a changed `[diff] file_list` — the layout-only
+    /// config reload, which reaches here and nothing else (`ShownDiff::relay`).
     ///
-    /// The three move together deliberately. `build_file_rows` is the ONE place that
-    /// decides what order files are read in — grouped by directory, root-level files
-    /// last — and `diff::order_files` re-lays the pane to match, so the pane and the
-    /// list beside it can never disagree in any layout. `file_line_starts` is derived
-    /// from the positions that re-lay produces, so leaving it to the caller would let
-    /// a layout-only config reload (which reaches here and nothing else) point every
-    /// jump, hunk click and page-step at the wrong file. A re-lay that genuinely
-    /// moves rows invalidates the highlight generation for the same reason — see
-    /// the comment at that branch.
-    fn resync_file_layout(&mut self) {
-        let files: Vec<(&str, Option<&str>)> = self
-            .diff_files
-            .iter()
-            .map(|f| (f.path.as_str(), f.old_path.as_deref()))
-            .collect();
-        self.file_rows = build_file_rows(&files, self.file_list);
-        // Lay the pane out in the order those rows list. A row's `idx` names a
-        // position in `diff_files`, which the permutation moves, so renumber: after
-        // it, the k-th file row IS `diff_files[k]`.
-        let order: Vec<usize> = self
-            .file_rows
-            .iter()
-            .filter_map(|r| match *r {
-                FileListRow::File { idx, .. } => Some(idx),
-                FileListRow::Header { .. } => None,
-            })
-            .collect();
-        if diff::order_files(
-            &mut self.diff_lines,
-            &mut self.diff_spans,
-            &mut self.diff_files,
-            &order,
-        ) {
-            for (k, idx) in self
-                .file_rows
-                .iter_mut()
-                .filter_map(|r| match r {
-                    FileListRow::File { idx, .. } => Some(idx),
-                    FileListRow::Header { .. } => None,
-                })
-                .enumerate()
-            {
-                *idx = k;
-            }
-            // The rows MOVED, so a highlight worker started before this one is now
-            // sending `(row index, spans)` batches that name positions in the
-            // pre-permutation order — the drain would apply one file's colours to
-            // another file's text. Bump the generation here, at the permutation
-            // itself, rather than at the callers: `set_diff_content` invalidates
-            // immediately afterwards anyway, so the one path that reaches a re-lay
-            // with a worker already running is the layout-only config reload
-            // (`[diff] file_list` changed and nothing else), and it is exactly the
-            // path a caller-side rule would be forgotten on. Nothing already
-            // applied is lost — `order_files` moves each row's spans with it — so the
-            // worker `ensure_diff_highlighted` restarts next frame re-tokenizes only
-            // what `pending_files` still lists.
+    /// A re-lay that genuinely moves rows is passed on here, the one caller: a
+    /// highlight worker started before it is sending `(row index, spans)` batches that
+    /// name positions in the pre-permutation order, so the generation moves and the
+    /// drain drops them rather than applying one file's colours to another file's text
+    /// (nothing already applied is lost — `order_files` moves each row's spans with it,
+    /// so the restarted pass re-tokenizes only what `pending_files` still lists); and
+    /// the row map names lines by INDEX (`PanePosition::relaid`).
+    fn relay_shown(&mut self) {
+        if self.shown.relay(self.file_list) {
             self.colour.content_changed();
-            // The emphasis is dropped rather than moved, being the cheap half: it
-            // covers one viewport and `ensure_visible_word_emphasis` refills it on the
-            // next frame, where the spans it sits beside cost seconds to recompute.
-            reaper::dispose(std::mem::replace(
-                &mut self.diff_emphasis,
-                diff::RowEmphasis::blank(self.diff_lines.len()),
-            ));
-            // And the row map, whose indices name lines by INDEX — see
-            // `PanePosition::relaid`.
             self.position.relaid();
         }
-        self.file_line_starts = file_line_starts(&self.diff_files);
-        // Row order IS file order after the renumbering above, so the rows' flags read
-        // off in sequence are indexed by file.
-        self.file_is_test = self
-            .file_rows
-            .iter()
-            .filter_map(|r| match *r {
-                FileListRow::File { test, .. } => Some(test),
-                FileListRow::Header { .. } => None,
-            })
-            .collect();
-        // New rows ⇒ the per-row galleys no longer correspond; rebuild lazily.
-        self.sidebar_cache = SidebarCache::default();
     }
 
     /// File-list row height: `FILE_ROW_H` as the floor, growing with the configured
@@ -5075,7 +4691,7 @@ impl GitkApp {
         offer_hunk: bool,
     ) -> Option<apply::ApplyRequest> {
         let oid = self.pane.shown().map(|k| k.oid)?;
-        let file = self.diff_files.get(file_idx)?;
+        let file = self.shown.files().get(file_idx)?;
         // The SOURCE, not the oid: the range row's sentinel names no commit, so its
         // endpoints are the only thing that says which trees a revert works between.
         // Read off the row the displayed diff belongs to, like `oid` above.
@@ -5124,7 +4740,7 @@ impl GitkApp {
         indent: f32,
         frame: &mut SidebarFrame,
     ) -> Option<usize> {
-        let line_idx = self.diff_files[idx].diff_line_idx;
+        let line_idx = self.shown.files()[idx].diff_line_idx;
 
         let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), frame.row_h));
         // A STABLE id, not the positional auto-id `allocate_space` would
@@ -5152,7 +4768,7 @@ impl GitkApp {
         }
         // At the row's own edge rather than its indent, so the bars line up down the
         // list whether or not a row sits under a header.
-        if self.file_is_test.get(idx) == Some(&true) {
+        if self.shown.is_test().get(idx) == Some(&true) {
             paint_row_bar(ui.painter(), rect, TEST_STRIPE);
         }
 
@@ -5172,7 +4788,7 @@ impl GitkApp {
         let stat_gap = 3.0;
         let (add_galley, del_galley) = frame.cache.stats[idx]
             .get_or_insert_with(|| {
-                let f = &self.diff_files[idx];
+                let f = &self.shown.files()[idx];
                 let stats_font = self.fonts.file_stats_font_id();
                 let add = ui.painter().layout_no_wrap(
                     format!("+{}", f.additions),
@@ -5230,7 +4846,7 @@ impl GitkApp {
             // never steal input no matter where it lands. The is_scrolling guard
             // keeps it from popping up at all mid-wheel (row churn under a still
             // pointer); it reappears ~150ms after the last wheel event.
-            let f = &self.diff_files[idx];
+            let f = &self.shown.files()[idx];
             // Rename/copy: two lines (old on top, new below) — side by side the
             // combined width gets unwieldy, and stacked paths are easier to diff by
             // eye. The trailing ⇒ on line one marks the direction.
@@ -6246,7 +5862,7 @@ impl GitkApp {
         ui: &mut egui::Ui,
         showing_placeholder: bool,
     ) -> Option<egui::Rect> {
-        if self.diff_files.is_empty() || showing_placeholder {
+        if self.shown.files().is_empty() || showing_placeholder {
             return None;
         }
         let saved_w = self.file_list_width;
@@ -6264,7 +5880,7 @@ impl GitkApp {
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
                 ui.label(
-                    egui::RichText::new(format!("{} files", self.diff_files.len()))
+                    egui::RichText::new(format!("{} files", self.shown.files().len()))
                         .color(SUBTEXT)
                         .font(self.fonts.font_id(Role::Ui)),
                 );
@@ -6280,8 +5896,8 @@ impl GitkApp {
                     follow,
                 } = self.position.sidebar(
                     self.pane.wait().is_some(),
-                    &self.file_line_starts,
-                    self.diff_lines.len(),
+                    self.shown.line_starts(),
+                    self.shown.lines().len(),
                 );
                 if let Some(y) = restore {
                     file_scroll = file_scroll.vertical_scroll_offset(y);
@@ -6299,7 +5915,8 @@ impl GitkApp {
                     // row list is borrowed.
                     let mut cache = std::mem::take(&mut self.sidebar_cache);
                     cache.ensure(
-                        self.diff_files.len(),
+                        self.shown.files().len(),
+                        self.shown.layout_gen(),
                         ui.available_width(),
                         ui.ctx().pixels_per_point(),
                     );
@@ -6313,7 +5930,7 @@ impl GitkApp {
                         any_menu_open: egui::Popup::is_any_open(ui.ctx()),
                     };
                     let mut scroll_to: Option<usize> = None;
-                    for row in &self.file_rows {
+                    for row in self.shown.rows() {
                         match row {
                             FileListRow::Header { label, dim_len } => {
                                 self.draw_dir_header(ui, label, *dim_len, row_h);
@@ -6335,7 +5952,7 @@ impl GitkApp {
                     }
                     // Hand the chosen request back the same way the clicked-file
                     // index is: out of `frame`, into a local, before `frame`'s
-                    // borrow of `cache` (and the loop's borrow of `self.file_rows`)
+                    // borrow of `cache` (and the loop's borrow of the shown diff's rows)
                     // end — the dispatch below needs `&mut self`.
                     let pending_apply = frame.pending_apply.take();
                     let current_rect = frame.current_rect;
@@ -6719,7 +6336,7 @@ impl GitkApp {
             // away and back. Dropping the displayed key states what is true — the
             // content on screen is not a valid answer for it — which is what
             // `apply_driver_change` gets for free from the fingerprint moving.
-            if self.diff_textconv_failed {
+            if self.shown.textconv_failed() {
                 self.pane.mark_shown_stale();
                 self.load_selected_diff();
             }
@@ -6821,7 +6438,7 @@ impl GitkApp {
                     // One vector, not a write through every row: the rows are
                     // shared with a worker that may still be reading them, and
                     // none of them says anything about colour any more.
-                    reaper::dispose(self.diff_spans.take_all());
+                    self.shown.blank_spans();
                     // Re-key the live diff so its eventual stash lands under the
                     // new span settings — and ONLY those (`respan`): the displayed
                     // diff keeps the settings it was built with, which are not
@@ -6869,7 +6486,7 @@ impl GitkApp {
                 if reload_diff {
                     self.load_selected_diff();
                 } else if layout_changed {
-                    self.resync_file_layout();
+                    self.relay_shown();
                 }
                 self.config_error_toast = warned.then(std::time::Instant::now);
             }
@@ -6902,7 +6519,7 @@ impl GitkApp {
                         // `set` drops a row past the end, which is what `get_mut` did
                         // here before: a batch is computed against a snapshot and can
                         // outlive it.
-                        self.diff_spans.set(i, spans);
+                        self.shown.set_spans(i, spans);
                     }
                 }
                 // The pass that was colouring the displayed diff has ended, however it
@@ -7079,7 +6696,7 @@ impl GitkApp {
         });
         if page_delta != 0 {
             self.position
-                .page_file(page_delta > 0, &self.file_line_starts);
+                .page_file(page_delta > 0, self.shown.line_starts());
         }
 
         // Space / Shift+Space: scroll the diff down / up by ~a page. Only when no
@@ -7098,7 +6715,7 @@ impl GitkApp {
         };
         if space_dir != 0 {
             self.position
-                .page_screen(space_dir > 0, self.diff_lines.len());
+                .page_screen(space_dir > 0, self.shown.lines().len());
         }
     }
 }
@@ -7131,16 +6748,11 @@ impl Drop for GitkApp {
     /// lifetime, and confined to these fields.
     fn drop(&mut self) {
         let t = std::time::Instant::now();
-        let displayed = self.diff_lines.len();
+        let displayed = self.shown.lines().len();
         let cached = self.diff_cache.weight();
-        // Forgetting the `Arc` is what abandons the rows: a live highlight worker may
-        // hold the other reference, and dropping ours would just leave the freeing to
-        // whichever side lost the race.
-        std::mem::forget(std::mem::take(&mut self.diff_lines));
-        // The spans are now the bigger half of a coloured diff — a `Vec` per code line,
-        // ~24 B a span — and they left `DiffLine`, so they need abandoning by name
-        // rather than riding along inside the rows.
-        std::mem::forget(std::mem::take(&mut self.diff_spans));
+        // The rows and — the bigger half of a coloured diff, a `Vec` per code line —
+        // their spans (`ShownDiff::abandon`).
+        self.shown.abandon();
         // `replace` rather than `take`: the cache has no `Default`, and a throwaway
         // with a zero budget allocates nothing.
         std::mem::forget(std::mem::replace(&mut self.diff_cache, DiffCache::new(0)));
@@ -7443,7 +7055,7 @@ impl eframe::App for GitkApp {
                     // reserved and the space drawn cannot disagree. `measure` reads the
                     // rows' summary, so it is O(1) and needs no cache to invalidate.
                     let linenos = if self.line_numbers {
-                        LineNoGutter::measure(&self.diff_lines)
+                        LineNoGutter::measure(self.shown.lines())
                     } else {
                         LineNoGutter::default()
                     };
@@ -7459,7 +7071,7 @@ impl eframe::App for GitkApp {
                     let font_id = self.fonts.font_id(Role::Diff);
                     let cols = wrap_cols(ui, &font_id);
                     let scroll_target = self.position.frame(
-                        &self.diff_lines,
+                        self.shown.lines(),
                         self.wrap,
                         cols,
                         linenos,
@@ -7473,16 +7085,16 @@ impl eframe::App for GitkApp {
                         // line would be tens of millions of pixels of blank to get
                         // lost in. A row that IS laid out widens the ScrollArea itself,
                         // which is what covers the clip marker's own few characters.
-                        content_chars: self.diff_max_chars.min(MAX_ROW_RENDER_CHARS)
+                        content_chars: self.shown.max_chars().min(MAX_ROW_RENDER_CHARS)
                             + linenos.chars(),
                         scroll_target,
                         // Deepest file-start line (None ⇒ no files). `file_line_starts`
                         // is sorted by start, so the last entry is the largest — an
                         // O(1) read, derived here rather than mirrored in a field
                         // that a future write to `file_line_starts` could forget.
-                        last_top_anchor: self.file_line_starts.last().map(|&(s, _)| s),
+                        last_top_anchor: self.shown.line_starts().last().map(|&(s, _)| s),
                         menu_salt: diff_menu_salt(self.pane.shown()),
-                        test_files: &self.file_is_test,
+                        test_files: self.shown.is_test(),
                     };
                     // One render path for both modes. Syntax-on takes row colours from
                     // the theme's token spans plus an add/del tint; syntax-off uses one
@@ -7498,10 +7110,10 @@ impl eframe::App for GitkApp {
                     } else {
                         &self.diff_palette
                     };
-                    let lines = &self.diff_lines;
-                    let spans = &self.diff_spans;
-                    let emphasis = &self.diff_emphasis;
-                    let starts = &self.file_line_starts;
+                    let lines = self.shown.lines();
+                    let spans = self.shown.spans();
+                    let emphasis = self.shown.emphasis();
+                    let starts = self.shown.line_starts();
                     let priority = self.colour.priority();
                     let word_diff = self.word_diff;
                     let viewport = Arc::clone(self.position.viewport());
@@ -7978,6 +7590,7 @@ fn main() -> eframe::Result {
 mod tests {
 
     use super::*;
+    use crate::diff::DiffLines;
     use crate::diff::{BuildEnv, DiffLine, RowSpans, get_diff_data};
     use crate::diff_highlight::{file_fully_highlighted, pending_files};
     use crate::history::{SeekMiss, load_commits};
@@ -10023,15 +9636,15 @@ mod tests {
                 )
             };
             let mut c = SidebarCache::default();
-            c.ensure(2, 100.0, 1.0);
+            c.ensure(2, 7, 100.0, 1.0);
             assert_eq!((c.stats.len(), c.elided.len()), (2, 2));
             c.stats[0] = Some((galley(), galley()));
             c.elided[0] = Some(galley());
             // Same shape ⇒ everything kept.
-            c.ensure(2, 100.0, 1.0);
+            c.ensure(2, 7, 100.0, 1.0);
             assert!(c.stats[0].is_some() && c.elided[0].is_some());
             // Width change ⇒ elided labels dropped, stat galleys kept.
-            c.ensure(2, 90.0, 1.0);
+            c.ensure(2, 7, 90.0, 1.0);
             assert!(c.stats[0].is_some());
             assert!(c.elided.iter().all(Option::is_none));
             // Scale change (a zoom step, or a move to a monitor of another DPI)
@@ -10039,15 +9652,19 @@ mod tests {
             // laid out against the atlas for the old `pixels_per_point`, and the
             // stat galleys are the ones no other key would have caught.
             c.elided[0] = Some(galley());
-            c.ensure(2, 90.0, 1.5);
+            c.ensure(2, 7, 90.0, 1.5);
             assert!(c.stats.iter().all(Option::is_none));
             assert!(c.elided.iter().all(Option::is_none));
-            // File-count change (fresh diff) ⇒ both dropped.
+            // A new layout of the same file count (a re-lay, or a fresh diff touching
+            // as many files) ⇒ both dropped: index k may name another file now.
             c.stats[0] = Some((galley(), galley()));
             c.elided[0] = Some(galley());
-            c.ensure(3, 90.0, 1.5);
+            c.ensure(2, 8, 90.0, 1.5);
             assert!(c.stats.iter().all(Option::is_none));
             assert!(c.elided.iter().all(Option::is_none));
+            // File-count change ⇒ both sized afresh.
+            c.ensure(3, 8, 90.0, 1.5);
+            assert_eq!((c.stats.len(), c.elided.len()), (3, 3));
         });
     }
 
@@ -10162,353 +9779,6 @@ mod tests {
     /// Synthetic width: one unit per char (including the "…", which is one char).
     fn char_count(s: &str) -> f32 {
         s.chars().count() as f32
-    }
-
-    #[test]
-    fn build_file_rows_name_mode_is_flat_basenames() {
-        let files = [("src/a.rs", None), ("b.rs", None)];
-        let rows = build_file_rows(&files, FileListLayout::Name);
-        let desc: Vec<String> = rows.iter().map(row_desc).collect();
-        assert_eq!(desc, vec!["F:0:a.rs:false", "F:1:b.rs:false"]);
-    }
-
-    #[test]
-    fn build_file_rows_full_mode_is_flat_full_paths() {
-        let files = [("src/a.rs", None), ("b.rs", None)];
-        let rows = build_file_rows(&files, FileListLayout::Full);
-        let desc: Vec<String> = rows.iter().map(row_desc).collect();
-        assert_eq!(desc, vec!["F:0:src/a.rs:false", "F:1:b.rs:false"]);
-    }
-
-    #[test]
-    fn build_file_rows_grouped_sorts_and_headers() {
-        // Diff order is unsorted; grouped groups by directory (alphabetical,
-        // parents before children) with root files last.
-        let files = [
-            ("src/main/java/com/acme/Foo.java", None), // 0
-            ("src/main/java/com/acme/Bar.java", None), // 1
-            ("docs/guide.md", None),                   // 2
-            ("README.md", None),                       // 3
-        ];
-        let rows = build_file_rows(&files, FileListLayout::Grouped);
-        let desc: Vec<String> = rows.iter().map(row_desc).collect();
-        assert_eq!(
-            desc,
-            vec![
-                "H:docs/",
-                "F:2:guide.md:true",
-                "H:src · com/acme/",
-                "F:1:Bar.java:true", // Bar sorts before Foo
-                "F:0:Foo.java:true",
-                "F:3:README.md:false", // root, no header, last
-            ]
-        );
-    }
-
-    #[test]
-    fn dir_header_labels() {
-        let label = |dir: &str| dir_header(dir).1;
-        assert_eq!(label("docs/"), "docs/");
-        // The root module is `src`, so it cannot pass for a top-level directory.
-        assert_eq!(label("src/main/java/org/example/"), "src · org/example/");
-        assert_eq!(label("src/main/resources/"), "src · resources/");
-        assert_eq!(
-            label("app/mod/src/test/resources/org/"),
-            "app/mod · resources · org/"
-        );
-        assert_eq!(label("core/src/main/resources/"), "core · resources/");
-        // Java's name stays when no package follows, so the label is never bare.
-        assert_eq!(label("core/src/main/java/"), "core · java/");
-        assert_eq!(label("src/main/java/"), "src · java/");
-        // Both sets key on the `src/main/` spelling.
-        assert_eq!(
-            dir_header("core/src/test/java/org/").0,
-            "core/src/main/java/org/"
-        );
-    }
-
-    /// A Maven `src/main/` package and its `src/test/` mirror are ONE header, so a
-    /// class and its test read next to each other — in the pane too, which follows
-    /// this order. Headers still sort by path (the `src/main/` spelling), so a
-    /// module's `pom.xml` precedes its sources and modules stay apart.
-    #[test]
-    fn build_file_rows_grouped_merges_maven_main_and_test() {
-        let files = [
-            ("core/src/test/java/org/example/MatcherTest.java", None), // 0
-            ("core/src/main/java/org/example/Matcher.java", None),     // 1
-            ("core/pom.xml", None),                                    // 2
-            ("core/src/test/resources/data.json", None),               // 3
-            ("api/src/main/java/org/Api.java", None),                  // 4
-            ("core/src/main/java/org/example/sub/Deep.java", None),    // 5
-            ("core/src/it/java/org/example/MatcherIT.java", None),     // 6: not paired
-        ];
-        let rows = build_file_rows(&files, FileListLayout::Grouped);
-        let desc: Vec<String> = rows.iter().map(row_desc).collect();
-        assert_eq!(
-            desc,
-            vec![
-                "H:api · org/",
-                "F:4:Api.java:true",
-                "H:core/",
-                "F:2:pom.xml:true",
-                "H:core/src/it/java/org/example/",
-                "F:6:MatcherIT.java:true",
-                "H:core · org/example/",
-                "F:1:Matcher.java:true",
-                "F:0:MatcherTest.java:true",
-                "H:core · org/example/sub/",
-                "F:5:Deep.java:true",
-                "H:core · resources/",
-                "F:3:data.json:true",
-            ]
-        );
-        // Each row carries its own classification, which `resync_file_layout` reads
-        // back per file: under the merged header only the test class is marked.
-        let tests: Vec<(usize, bool)> = rows
-            .iter()
-            .filter_map(|r| match *r {
-                FileListRow::File { idx, test, .. } => Some((idx, test)),
-                FileListRow::Header { .. } => None,
-            })
-            .filter(|&(idx, _)| idx <= 1)
-            .collect();
-        assert_eq!(tests, vec![(1, false), (0, true)]);
-        // The breadcrumb dimming reads the LABELS, so a sub-package dims the
-        // package header it repeats.
-        let dims: Vec<usize> = rows
-            .iter()
-            .filter_map(|r| match r {
-                FileListRow::Header { dim_len, .. } => Some(*dim_len),
-                FileListRow::File { .. } => None,
-            })
-            .collect();
-        assert_eq!(dims, vec![0, 0, 5, 0, "core · org/example/".len(), 0]);
-    }
-
-    /// The one collision a merged header makes: a file of the same name in each
-    /// set. The pair lists main first and the test one says so, where it used to be
-    /// two identical rows.
-    #[test]
-    fn build_file_rows_names_the_test_twin_under_a_merged_header() {
-        let files = [
-            ("core/src/test/resources/app.properties", None), // 0
-            ("core/src/main/resources/app.properties", None), // 1
-            ("core/src/test/resources/only-test.json", None), // 2
-        ];
-        let rows = build_file_rows(&files, FileListLayout::Grouped);
-        let desc: Vec<String> = rows.iter().map(row_desc).collect();
-        assert_eq!(
-            desc,
-            vec![
-                "H:core · resources/",
-                "F:1:app.properties:true",
-                "F:0:app.properties (test):true",
-                "F:2:only-test.json:true",
-            ]
-        );
-    }
-
-    /// The pane and the sidebar read in the SAME order, because it is the same
-    /// decision made once: `resync_file_layout` derives the permutation from
-    /// `build_file_rows`' own rows and hands it to `diff::order_files`. Pinned as a
-    /// pairing — the two halves live in different modules, and nothing else makes the
-    /// grouped layout's root-files-last order reach the patch bodies.
-    #[test]
-    fn the_pane_is_laid_out_in_the_order_the_sidebar_lists_its_files() {
-        // Delta order — what the diff was built in.
-        let blocks = [
-            ("src/main/java/com/acme/Foo.java", 2),
-            ("src/main/java/com/acme/Bar.java", 2),
-            ("README.md", 2),
-            ("docs/guide.md", 2),
-        ];
-        let (mut spans, mut lines, mut entries) = diff::tests::paned(1, &blocks);
-
-        let order = |entries: &[diff::FileEntry]| {
-            let paths: Vec<(&str, Option<&str>)> =
-                entries.iter().map(|f| (f.path.as_str(), None)).collect();
-            build_file_rows(&paths, FileListLayout::Grouped)
-                .iter()
-                .filter_map(|r| match *r {
-                    FileListRow::File { idx, .. } => Some(idx),
-                    FileListRow::Header { .. } => None,
-                })
-                .collect::<Vec<usize>>()
-        };
-        let sidebar = order(&entries);
-        assert!(diff::order_files(
-            &mut lines,
-            &mut spans,
-            &mut entries,
-            &sidebar
-        ));
-
-        // Grouped order: docs/ then src/…/acme/ (Bar before Foo), root file last.
-        let paths: Vec<&str> = entries.iter().map(|f| f.path.as_str()).collect();
-        assert_eq!(
-            paths,
-            [
-                "docs/guide.md",
-                "src/main/java/com/acme/Bar.java",
-                "src/main/java/com/acme/Foo.java",
-                "README.md",
-            ]
-        );
-        // Each entry's recorded start really is where its own rows now sit.
-        for f in entries.iter() {
-            let start = f.diff_line_idx.expect("every fixture file has a body");
-            assert!(
-                lines.text(start).starts_with(&f.path),
-                "{} claims line {start}, which reads {}",
-                f.path,
-                lines.text(start)
-            );
-        }
-        // Re-deriving over the laid-out entries is the identity — what makes the
-        // install-time call free on a cache hit and in the two flat layouts.
-        let again = order(&entries);
-        assert!(!diff::order_files(
-            &mut lines,
-            &mut spans,
-            &mut entries,
-            &again
-        ));
-    }
-
-    #[test]
-    fn build_file_rows_grouped_dir_with_subdir_emits_one_header() {
-        // A directory with both direct files and a subdirectory must emit its
-        // header exactly once with all its direct files under it — sorting by full
-        // path alone would interleave the subdir between b.rs and d.rs and re-emit
-        // the "a/" header.
-        let files = [("a/b.rs", None), ("a/c/x.rs", None), ("a/d.rs", None)];
-        let rows = build_file_rows(&files, FileListLayout::Grouped);
-        let desc: Vec<String> = rows.iter().map(row_desc).collect();
-        assert_eq!(
-            desc,
-            vec![
-                "H:a/",
-                "F:0:b.rs:true",
-                "F:2:d.rs:true",
-                "H:a/c/",
-                "F:1:x.rs:true",
-            ]
-        );
-    }
-
-    #[test]
-    fn build_file_rows_grouped_root_only_has_no_headers() {
-        let files = [("b.txt", None), ("a.txt", None)];
-        let rows = build_file_rows(&files, FileListLayout::Grouped);
-        let desc: Vec<String> = rows.iter().map(row_desc).collect();
-        // Sorted: a.txt (idx 1) then b.txt (idx 0); no headers.
-        assert_eq!(desc, vec!["F:1:a.txt:false", "F:0:b.txt:false"]);
-    }
-
-    #[test]
-    fn build_file_rows_grouped_multibyte_dir() {
-        let files = [("α/β.rs", None), ("α/γ.rs", None)];
-        let rows = build_file_rows(&files, FileListLayout::Grouped);
-        assert!(matches!(&rows[0], FileListRow::Header { label, .. } if label == "α/"));
-        assert_eq!(rows.len(), 3); // header + 2 files
-    }
-
-    #[test]
-    fn build_file_rows_renames_use_git_brace() {
-        // Moved into a subdirectory keeping its name — the case that used to render a
-        // useless "Panel.html → Panel.html". Grouped under the COMMON directory with
-        // the git `{ ⇒ admin}` brace.
-        let files = [("ui/actions/admin/Panel.html", Some("ui/actions/Panel.html"))];
-        assert_eq!(
-            build_file_rows(&files, FileListLayout::Grouped)
-                .iter()
-                .map(row_desc)
-                .collect::<Vec<_>>(),
-            vec!["H:ui/actions/", "F:0:{ ⇒ admin}/Panel.html:true"]
-        );
-        // Full prepends the common prefix; Name shows the compact brace.
-        assert_eq!(
-            build_file_rows(&files, FileListLayout::Full)
-                .iter()
-                .map(row_desc)
-                .collect::<Vec<_>>(),
-            vec!["F:0:ui/actions/{ ⇒ admin}/Panel.html:false"]
-        );
-        assert_eq!(
-            build_file_rows(&files, FileListLayout::Name)
-                .iter()
-                .map(row_desc)
-                .collect::<Vec<_>>(),
-            vec!["F:0:{ ⇒ admin}/Panel.html:false"]
-        );
-    }
-
-    #[test]
-    fn build_file_rows_renames_sibling_and_same_dir() {
-        // A sibling-directory move and a same-directory rename, grouped under their
-        // respective common directories (sorted: "d/" before "ui/").
-        let files = [
-            ("ui/baz/Bar.java", Some("ui/foo/Bar.java")), // 0: sibling move
-            ("d/New.java", Some("d/Old.java")),           // 1: rename in place
-        ];
-        assert_eq!(
-            build_file_rows(&files, FileListLayout::Grouped)
-                .iter()
-                .map(row_desc)
-                .collect::<Vec<_>>(),
-            vec![
-                "H:d/",
-                "F:1:{Old.java ⇒ New.java}:true",
-                "H:ui/",
-                "F:0:{foo ⇒ baz}/Bar.java:true",
-            ]
-        );
-    }
-
-    #[test]
-    fn rename_brace_cases() {
-        let s = |t: &str| t.to_string();
-        // Moved into a subdirectory (empty old-mid).
-        assert_eq!(rename_brace("a/x.c", "a/b/x.c"), (s("a/"), s("{ ⇒ b}/x.c")));
-        // Moved up out of a subdirectory (empty new-mid).
-        assert_eq!(rename_brace("a/b/x.c", "a/x.c"), (s("a/"), s("{b ⇒ }/x.c")));
-        // Sibling-directory move.
-        assert_eq!(
-            rename_brace("p/foo/x.c", "p/baz/x.c"),
-            (s("p/"), s("{foo ⇒ baz}/x.c"))
-        );
-        // Same-directory rename: filename parts aren't factored (suffix snaps to '/').
-        assert_eq!(
-            rename_brace("d/Old.java", "d/New.java"),
-            (s("d/"), s("{Old.java ⇒ New.java}"))
-        );
-        // Deep shared prefix.
-        assert_eq!(
-            rename_brace("a/b/c/foo/F.java", "a/b/c/baz/F.java"),
-            (s("a/b/c/"), s("{foo ⇒ baz}/F.java"))
-        );
-        // Nothing shared ⇒ no braces, empty prefix.
-        assert_eq!(rename_brace("x.c", "y.c"), (String::new(), s("x.c ⇒ y.c")));
-        // Multibyte directory segments.
-        assert_eq!(
-            rename_brace("α/foo/x", "α/bar/x"),
-            (s("α/"), s("{foo ⇒ bar}/x"))
-        );
-    }
-
-    /// Compact one row to a string for assertions.
-    fn row_desc(r: &FileListRow) -> String {
-        match r {
-            FileListRow::Header { label, .. } => format!("H:{label}"),
-            FileListRow::File {
-                idx,
-                label,
-                indented,
-                ..
-            } => {
-                format!("F:{idx}:{label}:{indented}")
-            }
-        }
     }
 
     #[test]
@@ -10751,11 +10021,11 @@ mod tests {
             "the frame loop must not colour past its budget: took {took:?}"
         );
         assert!(
-            (0..app.diff_lines.len()).any(|i| app.diff_spans.is_set(i)),
+            (0..app.shown.lines().len()).any(|i| app.shown.spans().is_set(i)),
             "it still colours what it can reach"
         );
         assert!(
-            !pending_files(&app.diff_lines, &app.diff_spans, &app.diff_files).is_empty(),
+            !pending_files(app.shown.lines(), app.shown.spans(), app.shown.files()).is_empty(),
             "the rest is left pending for a later pass, not tokenized on this frame"
         );
         assert!(
@@ -11559,6 +10829,6 @@ mod tests {
             "the diff for {oid} was not installed within {MAX_FRAMES} frames"
         );
         eprintln!("frame: max after {max_after:?}");
-        eprintln!("rows {}", h.app.diff_lines.len());
+        eprintln!("rows {}", h.app.shown.lines().len());
     }
 }

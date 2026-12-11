@@ -342,7 +342,7 @@ impl<T> PerRow<T> {
     }
 
     /// How many rows there are room for — which must be the diff's row count, and is
-    /// what `from_parts` checks. Not `len`, because the question is about the rows and
+    /// what `ShownDiff::replace` checks. Not `len`, because the question is about the rows and
     /// not about this collection.
     pub const fn rows(&self) -> usize {
         self.rows
@@ -936,7 +936,7 @@ pub struct FileEntry {
     pub new_blob: Option<git2::Oid>,
     pub additions: usize,
     pub deletions: usize,
-    /// `Some(n)`: this file's patch starts at `diff_lines[n]`. `None`: the file
+    /// `Some(n)`: this file's patch starts at line `n` of the diff. `None`: the file
     /// has no patch body — a real, occurring case: under `ignore_ws` a file
     /// whose every change is whitespace-only stays listed but loses its whole
     /// patch body (see `a_file_without_a_patch_body_falls_to_the_previous_header`
@@ -945,11 +945,6 @@ pub struct FileEntry {
     /// a scroll anchor falls back to a header instead of a line.
     pub diff_line_idx: Option<usize>,
 }
-
-/// What `DiffData::into_parts` splits into: the rows, their spans, the files, the
-/// precomputed width and the textconv flag. Named because a five-value tuple in a
-/// signature says nothing about which value is which.
-pub type DiffParts = (Arc<DiffLines>, RowSpans, Arc<Vec<FileEntry>>, usize, bool);
 
 pub struct DiffData {
     /// The rows, shared rather than owned: immutable from the moment a build returns,
@@ -1029,8 +1024,8 @@ impl DiffData {
     /// `textconv_failed` is stated `false` — true by construction for the decoder (a
     /// failed diff is never written), and overwritten straight afterwards by
     /// `build_diff_data`, which is holding the flag its own pass just returned. NOT for
-    /// the display round-trip, which has a flag to carry and no builder beside it to
-    /// take it from: see `into_parts`. This constructor used to serve that too, and
+    /// the display round-trip, which carries the whole `DiffData` (`ShownDiff`) and so
+    /// has no flag to restate. This constructor used to serve that too, and
     /// stating `false` here laundered a transient textconv failure straight past
     /// `cache_diff`'s guard and back into the LRU, for the one diff most likely to be
     /// revisited.
@@ -1043,55 +1038,6 @@ impl DiffData {
             files: Arc::new(files),
             max_chars,
             textconv_failed: false,
-        }
-    }
-
-    /// Split into the parts `GitkApp` holds separately while a diff is on screen.
-    ///
-    /// Paired with `from_parts`, and both destructure/construct `Self` exhaustively so
-    /// a field added to `DiffData` is a compile error in BOTH directions. That is the
-    /// point: the display boundary is where a field quietly dies. `textconv_failed`
-    /// already did — the reassembly went through `with_max_chars`, which states it
-    /// `false`, and the flag had to be patched back by hand afterwards by a caller that
-    /// remembered to. A new field would be lost the same way, silently, and for a diff
-    /// that is then cached and served.
-    pub fn into_parts(self) -> DiffParts {
-        let Self {
-            lines,
-            spans,
-            files,
-            max_chars,
-            textconv_failed,
-        } = self;
-        (lines, spans, files, max_chars, textconv_failed)
-    }
-
-    /// Reassemble what `into_parts` split — the stash path returning the *displayed*
-    /// diff to the cache, so nothing is rescanned on the UI thread (which is what
-    /// build-time `max_chars` exists to avoid). Every part moves: the rows and the
-    /// spans go back to the cache as they are, which is what makes a revisit restore a
-    /// diff's colour instead of re-tokenizing it.
-    pub fn from_parts(
-        lines: Arc<DiffLines>,
-        spans: RowSpans,
-        files: Arc<Vec<FileEntry>>,
-        max_chars: usize,
-        textconv_failed: bool,
-    ) -> Self {
-        // The one invariant the split gave up on being structural: index `i` has to mean
-        // row `i` in both, so the two lengths have to agree. Every writer goes through
-        // `PerRow`, so this is the only place they could be paired wrongly at all.
-        debug_assert_eq!(
-            spans.rows(),
-            lines.len(),
-            "a diff's spans must have a slot per row"
-        );
-        Self {
-            lines,
-            spans,
-            files,
-            max_chars,
-            textconv_failed,
         }
     }
 
@@ -3353,17 +3299,6 @@ pub mod tests {
         let bare = d.heap_bytes();
         d.spans.set(0, vec![(egui::Color32::RED, 0..3); 10]);
         assert!(d.heap_bytes() >= bare + 10 * std::mem::size_of::<highlight::Span>());
-    }
-
-    /// A diff's weight survives the display round trip — the cache charges what it was
-    /// charged, now read off the arena in O(chunks) rather than carried beside it.
-    #[test]
-    fn heap_bytes_survives_the_display_round_trip() {
-        let d = DiffData::with_max_chars(vec![text_row("hello"); 3].into(), vec![], 5);
-        let before = d.heap_bytes();
-        let (lines, spans, files, max_chars, failed) = d.into_parts();
-        let back = DiffData::from_parts(lines, spans, files, max_chars, failed);
-        assert_eq!(back.heap_bytes(), before);
     }
 
     /// A diff's row weight is now exact: the row buffer at 20 B a slot plus the chunks'

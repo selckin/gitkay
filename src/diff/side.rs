@@ -13,7 +13,7 @@
 //!
 //! ## Render-only, and that is a correctness property rather than a cost one
 //!
-//! This hides ROWS. It never touches `diff_lines`, keys neither diff cache, and
+//! This hides ROWS. It never touches the diff's lines, keys neither diff cache, and
 //! rebuilds nothing. Everything above the renderer — `hunk_at_line`,
 //! `file_line_starts`, the highlight and word-diff windows, and every write in
 //! `apply.rs` — addresses the diff by LINE index, so a filter that reached the line
@@ -23,7 +23,7 @@
 //!
 //! ## Three coordinate systems
 //!
-//! - **line** — an index into `diff_lines`. What every consumer above the renderer uses.
+//! - **line** — an index into the diff's lines. What every consumer above the renderer uses.
 //! - **wrap row** — `WrapIndex`'s output: each line's visual rows, in line order.
 //!   Equal to the line when soft wrap is off.
 //! - **view row** — what the `ScrollArea` scrolls over: wrap rows less the rows of the
@@ -226,7 +226,7 @@ impl SideIndex {
     ///
     /// It exists because a window-resize drag re-measures the wrap index on every frame
     /// of the drag, and without it the side filter charged a second full pass over
-    /// `diff_lines` beside the wrap index's. Measured on a rewrite-heavy synthetic diff
+    /// the diff's lines beside the wrap index's. Measured on a rewrite-heavy synthetic diff
     /// at 100 columns, against the wrap index's re-measure on the same frame (then
     /// `WrapIndex::rewidth`, a per-line pass; a re-measure now skips the blocks in
     /// which nothing can wrap, so the wrap column below is an upper bound):

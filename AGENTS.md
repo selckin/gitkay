@@ -402,7 +402,7 @@ role→FontId map), `src/highlight.rs` (syntect highlighter, theme/palette
 resolution, grammar selection, per-line tokenization — no diff knowledge; the
 diff-side orchestration is `src/diff_highlight.rs`), `src/diff_cache.rs` (weight-budget LRU cache; the app weighs a diff by `DiffData::heap_bytes`
 — the rows read off their arena in O(chunks) (`DiffLines::heap_bytes`, so no weight is
-carried beside them across `into_parts`/`from_parts`), spans kept by `PerRow` as they are
+carried beside them), spans kept by `PerRow` as they are
 written — under
 `diff_cache_byte_budget`, which is the line budget at `BYTES_PER_CACHED_LINE`, so the prefetch
 bounds and the cache still turn on one dial. **The UI thread never frees a diff**: freeing
@@ -535,6 +535,20 @@ longer than a frame's budget would restart every frame and never finish. A later
 the next install, a revisit, a span-settings reload — finds the rest through
 `pending_files` and asks for a thread again first. It reports settled itself, nothing
 else being left to.),
+`src/shown_diff.rs` (`ShownDiff`, the **shown diff**: the `DiffData` the pane displays,
+held WHOLE rather than split into fields — so no field of it can be lost at the display
+boundary, which is what the retired `into_parts`/`from_parts` pair existed to police —
+plus the rows' word-diff emphasis and the file list laid out from it: the sidebar's rows,
+each file's line range, its test flag, and a layout generation. `replace` swaps a diff in
+and lays it out, `take` hands it back whole for the stash, `relay` re-lays it under a
+changed `[diff] file_list` and answers whether rows MOVED, and the span and emphasis
+writers go through it. ONE `lay_out` derives the whole layout and re-lays the pane's rows
+into the sidebar's order (`build_file_rows`, then `diff::order_files`), so no caller can
+replace the diff and forget the layout. It reports and calls nothing — the app tells
+`PaneColour` and `PanePosition` (a replace: `content_replaced` + `content_changed`; rows
+moved by a re-lay: `relaid` + `content_changed`, in `relay_shown`) — and frees nothing on
+the frame loop: whatever it replaces goes to `reaper::dispose`. `SidebarCache` keys its
+galleys on the layout generation instead of being reset by whoever rebuilt the rows),
 `src/pane_colour.rs` (`PaneColour`, the diff pane's **colour pass** and whether it has
 **settled**: the generation every pass and its results are checked against, the visible-file
 window the running pass reads, the highlighter's lifecycle (the startup prewarm, the
@@ -1894,10 +1908,10 @@ sorted drivers keep the same rows with the same rewritten parents.
   (right, dynamic width). **Both read in the same order, and it is the sidebar's**
   — one decision made once in `build_file_rows`, whose grouped layout is not the
   delta order the diff was built in (directories alphabetical, root-level files
-  last). `resync_file_layout` derives the permutation from the rows it just built
-  and hands it to `diff::order_files`, which re-lays the patch bodies, permutes
-  `files` to match and rewrites each `diff_line_idx`; it then renumbers the rows,
-  so the k-th file row IS `diff_files[k]`. `files`' own order is the pane's order
+  last). `ShownDiff::lay_out` (`src/shown_diff.rs`) derives the permutation from the
+  rows it just built and hands it to `diff::order_files`, which re-lays the patch
+  bodies, permutes `files` to match and rewrites each `diff_line_idx`; it then
+  renumbers the rows, so the k-th file row IS the k-th file. `files`' own order is the pane's order
   — the textconv sweep's `move_to_end` and `resolve_anchor`'s rung 4 both rest on
   that — which is why the entries move with the lines rather than only the lines.
   **The rows' SPANS move with them too**, over the same list of blocks the rows were
@@ -1935,8 +1949,8 @@ sorted drivers keep the same rows with the same rewritten parents.
   against the seconds its diff took to build.
   **Test code is marked, not separated.** `testcode::is_test_path` classifies each
   file from its path, ONCE — in `build_file_rows`, carried on each file row — and
-  `resync_file_layout` reads the flags back off the renumbered rows into
-  `file_is_test`, beside `file_line_starts` for the same reason (the re-lay moves the
+  the layout reads the flags back off the renumbered rows into
+  `ShownDiff::is_test`, beside `line_starts` for the same reason (the re-lay moves the
   indices it is keyed on); a test file gets a `TEST_STRIPE` bar on its sidebar row and down the pane
   beside every row it owns. A Maven/Gradle source set is authoritative where there is
   one — under `src/main/` a `test` package is a test-support LIBRARY, production code
@@ -1972,8 +1986,7 @@ sorted drivers keep the same rows with the same rewritten parents.
   constructors), so `LineNoGutter::measure` is O(1) and runs each frame the gutter is
   on; there is no cache to invalidate. A scan there cost 183ms on the first frame
   over the 76.5M-row diff. Not a `DiffData` field
-  either — that would have to cross `into_parts` AND the store's byte layout to
-  carry a value the display can re-derive and only sometimes wants. Per-diff rather
+  either — that would have to cross the store's byte layout to carry a value the display can re-derive and only sometimes wants. Per-diff rather
   than per-file or per-row for the reason `MetaCols` states for the commit list: a
   width taken from the row makes the column step in and out as the pane scrolls.
   `chars()` and `write` share `side_chars` so the width the pane reserves is the
@@ -1985,10 +1998,10 @@ sorted drivers keep the same rows with the same rewritten parents.
   first file take none and do not shift when the gutter is switched on. It scrolls
   horizontally with the content (it is part of each row's one `LayoutJob`); a
   pinned gutter would mean painting outside the `ScrollArea`'s offset, and is
-  deliberately not built. `file_line_starts` is recomputed in the same method for the same reason
-  the rows are: a layout-only config reload reaches `resync_file_layout` and nothing
-  else, and a stale boundary index points every jump, hunk click and page-step at
-  the wrong file. **Everything about WHERE the reader is lives in
+  deliberately not built. Each file's line range (`ShownDiff::line_starts`) is
+  derived by the same lay-out as the rows, for the same reason: a layout-only config
+  reload reaches `ShownDiff::relay` and nothing else, and a stale boundary index points
+  every jump, hunk click and page-step at the wrong file. **Everything about WHERE the reader is lives in
   `src/pane_position.rs`** (`PanePosition`): the pending scroll target, the anchor,
   each commit's remembered position, the sidebar's restore, live offset and followed
   file, the viewport the render publishes (`DiffViewport`), and the wrap and side
@@ -2095,7 +2108,7 @@ sorted drivers keep the same rows with the same rewritten parents.
   headers stay in both, being what makes the remainder readable. Also on **Alt+B /
   Alt+O / Alt+N**.
   **Render-only, and that is a CORRECTNESS property rather than a cost one.** It hides
-  rows: it never touches `diff_lines`, keys neither cache, and rebuilds nothing.
+  rows: it never touches the diff's lines, keys neither cache, and rebuilds nothing.
   Everything above the renderer — `hunk_at_line`, `file_line_starts`, the highlight and
   word-diff windows, and every write in `apply.rs` — addresses the diff by LINE index,
   so a filter that reached the line array would have to be re-argued at each of those
@@ -2103,7 +2116,7 @@ sorted drivers keep the same rows with the same rewritten parents.
   `a_filtered_pane_lays_out_fewer_rows_and_still_reports_lines` pins that the menu
   target is asked about the same line the row builder drew.
   **THREE coordinate systems now exist**, where soft wrapping introduced the second:
-  a **line** (an index into `diff_lines`), a **wrap row** (`WrapIndex`'s output, in line
+  a **line** (an index into the diff's lines), a **wrap row** (`WrapIndex`'s output, in line
   order), and a **view row** (what the `ScrollArea` scrolls over — wrap rows less the
   hidden lines' rows). `diff::RowMap` is the ONE place the two transforms compose, and
   the pane addresses rows through nothing else: `DiffView` carries a `RowMap` rather
@@ -2289,7 +2302,7 @@ sorted drivers keep the same rows with the same rewritten parents.
   the pane could not be scrolled at all. Measured **lazily** in the
   render ("off" and "not measured yet" are one `None`), and dropped at three places: `PanePosition::content_replaced` (a different diff
   can have the same line count, which `WrapIndex::covers` cannot see),
-  `PanePosition::relaid`, told from `resync_file_layout`'s moved branch (the index names lines by INDEX, so a
+  `PanePosition::relaid`, told when `ShownDiff::relay` reports rows moved (the index names lines by INDEX, so a
   permutation invalidates it while leaving the line count untouched), and by `covers`
   itself when the width, the gutter or the checkbox moves. A change **holds the
   reader's place**: `resync_wrap_index` reports whether the mapping moved, and the
@@ -2306,7 +2319,7 @@ sorted drivers keep the same rows with the same rewritten parents.
   side of the call. `top_line` is not carried on that observation: it is `lines.start`
   by construction, and a second field would have to be kept equal to it by hand.
   Everything that indexes
-  `diff_lines` — the anchor, the word-diff window, the highlight window, the sidebar's
+  the diff's lines — the anchor, the word-diff window, the highlight window, the sidebar's
   file tracking, the remembered positions — wants LINES, and only the half-screen Space step
   wants visual rows. `DiffScrollTo` carries that distinction into the pending target:
   `Line` for every request that names a place in the content (resolved at the
@@ -2623,6 +2636,12 @@ there ends at the same chunk count), and an over-long row cut on a char boundary
 holds the summary to a brute-force recount from the text over about two and a half
 blocks of every row shape and over a `gather`ed permutation of them, and `tab_count` to
 the true count of a saturated row,
+`shown_diff` (a hand-built diff in delta order: a replace laying the pane out in the
+sidebar's order with the rows renumbered and the line ranges and test flags derived from
+the laid-out files, `take` handing back the laid-out rows, colour and flags and leaving
+no layout behind, a re-lay reporting only rows that moved and dropping their emphasis,
+every rebuild of the rows moving the layout generation, and the span writers — each rule
+demonstrated caught by breaking it; plus the file-list builder's suite, moved with it),
 `pane_colour` (driven through its events alone, with hand-built rows and the test
 highlighter: one pass per change and only the current pass's end settling, nothing to
 colour settling at once, an install unsettling only a diff awaiting its pass, the pass
@@ -2997,14 +3016,14 @@ env XDG_CACHE_HOME=(mktemp -d) XDG_DATA_HOME=(mktemp -d) BENCH_REPO=… BENCH_RE
 - `Response::context_menu` commits to opening on secondary-click, and `Frame::popup` paints its fill/stroke/shadow even when the content closure draws nothing — so a menu that decides it has no items still shows an empty box. Gate the **attachment** (`row_menu_target` returning `None`), not what the closure draws
 - `Response::context_menu` is not a cheap no-op when the menu is closed: it allocates a style modifier and takes several `Context` locks *before* it checks whether anything is open. Both row lists call it per row per frame, so attachment is additionally gated on `resp.hovered() || any_menu_open` (probed once per frame). A menu can only *open* on a hovered row, and while one IS open every row must keep attaching — egui closes a popup whose owner stops calling in — so the fallback restores the old unconditional behaviour exactly when it matters
 - Rows that are inert (diff padding, directory headers) use `ui.allocate_space`, not `allocate_exact_size`: the latter also registers a widget and builds a `Response`, and the sidebar is not row-virtualized
-- egui's auto-generated widget ids are positional, so a menu opened on a row migrates to a different row as soon as the list under it changes — the diff pane when it scrolls (virtualized `show_rows`), the sidebar when `resync_file_layout` produces a different list. Neither may keep the auto id: interact with a stable one built from the row's identity AND `diff_menu_salt` — `ui.id().with(("diff_row", menu_salt, line, sub))`. The line stops the row moving under the popup; the salt stops the whole *diff* changing under it (see **Write actions**). **The LINE, not the visual row**: under soft wrapping the visual row names a different line after every re-wrap, so an open menu keyed on it would silently re-point at whatever landed there when the window was resized. Keyed on the line, the row either survives the re-wrap or stops being drawn, and egui closes a popup whose owner stops calling in. `sub` is in the id only so two rows of one wrapped line are two widgets; unwrapped, `line == i` and `sub == 0`
+- egui's auto-generated widget ids are positional, so a menu opened on a row migrates to a different row as soon as the list under it changes — the diff pane when it scrolls (virtualized `show_rows`), the sidebar when a re-lay produces a different list. Neither may keep the auto id: interact with a stable one built from the row's identity AND `diff_menu_salt` — `ui.id().with(("diff_row", menu_salt, line, sub))`. The line stops the row moving under the popup; the salt stops the whole *diff* changing under it (see **Write actions**). **The LINE, not the visual row**: under soft wrapping the visual row names a different line after every re-wrap, so an open menu keyed on it would silently re-point at whatever landed there when the window was resized. Keyed on the line, the row either survives the re-wrap or stops being drawn, and egui closes a popup whose owner stops calling in. `sub` is in the id only so two rows of one wrapped line are two widgets; unwrapped, `line == i` and `sub == 0`
 - Lane colors: track per-pipe, not per-column, or colors change on shifts
 - Two branches → same parent: both keep lanes, convergence at parent row
 - New merge lanes: skip vertical (diagonal already connects, no source above)
 - `collect_refs` per commit is O(commits × refs) → precompute ref map once
 - Working-tree edits do not touch `.git`; refresh commits/diff on selection changes to keep virtual staged/uncommitted entries current without a recursive worktree watcher
 - Branch highlighting walks first-parent children upward, but all parents downward, so merge commits keep merged history highlighted
-- File-list sidebar is not row-virtualized — every row draws each frame, so per-row file text goes through `SidebarCache`: elided labels (laid out in `Color32::PLACEHOLDER` so normal/hover color applies at paint time) and `+n`/`-n` stat galleys are built once per (diff, width, scale, font) — `resync_file_layout` and a font reload reset the cache, `ensure` re-keys it on the row width and on `pixels_per_point`, which is what covers a zoom step and a monitor-DPI change (see **UI zoom**). Both stat galleys always exist, a zero count included (`+0`/`-0`, as in the commit list), so `StatGalleys` holds no `Option` and the row's stats block is a fixed distance from its right edge instead of sliding when one side is empty. `build_file_rows` (pure) turns `(new_path, Option<old_path>)` pairs into header/file rows per `[diff] file_list` (`grouped` = one header per directory, files sorted by label, root-level files last; renames/copies group under their `rename_brace` common directory; a Maven `src/test/` directory shares its `src/main/` mirror's header, labelled `module · package/` — `dir_header`) — and it is the single decision of what order files are read in, the **diff pane** included (see **Bottom panel**); `left_elide` left-truncates labels, measuring the full string once and binary-searching only when it overflows (directory headers still elide per frame — they're the minority of rows). `grouped` directory headers are drawn breadcrumb-style (`draw_dir_header` + `diff::common_dir_prefix_len` — shared with the diffstat block's `dir/{old => new}` factoring, which is libgit2's own rule and was a second copy of it): the ancestor path a header shares with the header drawn just above it — measured over the LABELS, so a merged Maven header dims the package it repeats — is dimmed (`SUBTEXT_DIM`) and the distinguishing tail is `SUBTEXT`, so deep trees don't repeat the same long prefix on every header
+- File-list sidebar is not row-virtualized — every row draws each frame, so per-row file text goes through `SidebarCache`: elided labels (laid out in `Color32::PLACEHOLDER` so normal/hover color applies at paint time) and `+n`/`-n` stat galleys are built once per (diff, width, scale, font) — a font reload resets the cache, and `ensure` re-keys it on the shown diff's layout generation (`ShownDiff::layout_gen`, moved by every rebuild of the rows), the row width and `pixels_per_point`, which is what covers a zoom step and a monitor-DPI change (see **UI zoom**). Both stat galleys always exist, a zero count included (`+0`/`-0`, as in the commit list), so `StatGalleys` holds no `Option` and the row's stats block is a fixed distance from its right edge instead of sliding when one side is empty. `shown_diff::build_file_rows` (pure) turns `(new_path, Option<old_path>)` pairs into header/file rows per `[diff] file_list` (`grouped` = one header per directory, files sorted by label, root-level files last; renames/copies group under their `rename_brace` common directory; a Maven `src/test/` directory shares its `src/main/` mirror's header, labelled `module · package/` — `dir_header`) — and it is the single decision of what order files are read in, the **diff pane** included (see **Bottom panel**); `left_elide` left-truncates labels, measuring the full string once and binary-searching only when it overflows (directory headers still elide per frame — they're the minority of rows). `grouped` directory headers are drawn breadcrumb-style (`draw_dir_header` + `diff::common_dir_prefix_len` — shared with the diffstat block's `dir/{old => new}` factoring, which is libgit2's own rule and was a second copy of it): the ancestor path a header shares with the header drawn just above it — measured over the LABELS, so a merged Maven header dims the package it repeats — is dimmed (`SUBTEXT_DIM`) and the distinguishing tail is `SUBTEXT`, so deep trees don't repeat the same long prefix on every header
 - Any new diff-*data*-affecting setting goes in `DiffSettings` only. `GitkApp` holds one `DiffSettings` field (the diff-shaping state — `context`/`ignore_ws`/`ignore_blank_lines`/`detect_renames`/`detect_copies`/`hide_deleted` are toolbar-owned + persisted, grouped as `ToolbarDiffSettings`; `show_stats`/`textconv` come from `[diff]` config), and `DiffCacheKey` *embeds* a `DiffSettings`. (It also carries a `drivers` fingerprint, which is NOT a setting — it is the repo's own `diff.<name>.textconv` config, and it is in the key for the same reason: an edited driver changes a driven file's whole body without moving the oid. See **Textconv**.) So a field added to `DiffSettings` is automatically (a) part of the cache key — cached diffs invalidate when it changes, no second edit site — and (b) covered by the config-reload's whole-struct comparison (`new_settings != self.diff_settings`), which triggers the re-diff. The prefetch mapping reads it back as `key.settings`. Settings that only change *spans* (theme, syntax on/off, `diff_bg`, `[diff.languages]`) or *render* (`file_list`) are handled by their own branches in the config-reload block, not `DiffSettings`. The four render-only settings the TOOLBAR owns — `word_diff`, `line_numbers`, `wrap` and `side` — have no reload branch at all, because they have no config key to reload from; a render-only setting added later has to choose which of those two shapes it is. `file_list` decides the order the pane's patch bodies are laid out in as well as the sidebar's rows, which is a re-lay of built data and not a re-diff — it stays out here because `diff::order_files` is idempotent, so a cached or stored diff is re-laid on install rather than rebuilt (see **Bottom panel**). `wrap` is the third shape and not a config setting at all: it is toolbar-owned like `word_diff` and `line_numbers`, so it has no reload branch to forget, and it needs no re-lay either — the wrap index is measured by the render on the first frame that wants one and `resync_wrap_index`'s own `!wrap` arm drops it, reporting that drop as a move so the reader's line is pinned (see **Soft wrapping**). `side` is that same third shape, and its index composes with `wrap`'s rather than replacing it — the composition living in `diff::RowMap`, which is what the pane addresses rows through (see **Reading one side**).
   The span half is **one struct too** (`SpanSettings`, held as `GitkApp::span_settings`), compared and assigned whole for the same reason `DiffSettings` is: as four loose fields the reload's test was a four-term `||` chain that a fifth setting could silently miss, and missing it is not a lost frame — every cached diff keeps yesterday's colours, sticky via `diff_cache.contains`, for the session with nothing logged. Which of the four are in `DiffCacheKey` is unchanged and is the next paragraph's subject.
   **Three of those four span settings are in `DiffCacheKey`, and the fourth shapes no span** — so a stale entry simply misses, and the reload neither clears the cache nor carries an epoch. `theme` and `enabled` are their own key fields; `[diff.languages]` is a `u64` from `highlight::languages_fingerprint`, cached on `GitkApp` because `diff_cache_key` runs ~54 times per dispatch and the map is a `BTreeMap`. `diff_bg` is **not** in the key and must not be: it decides `DiffPalette::added_bg`/`deleted_bg`, which `diff_row_job` reads live from `self.diff_palette` at render time, and the one palette-derived span (`tokenize`'s grammar-hiccup fallback) takes `foreground`, which is theme-derived. Nothing bakes it into a `Span`. `set_span_settings` is the sole later writer of the map and the fingerprint both, so the cached value cannot describe a map that is gone — which would be silent and permanent, every key hitting entries tokenized with the wrong grammar while `diff_cache.contains` kept any dispatch from rebuilding them.
