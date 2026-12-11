@@ -28,6 +28,7 @@ mod diff;
 mod diff_cache;
 mod diff_highlight;
 mod diff_key;
+mod diff_pane;
 mod diff_provider;
 mod diff_store;
 mod diffstat;
@@ -66,6 +67,7 @@ use diff_highlight::{
     highlight_worker, spawn_prewarm,
 };
 use diff_key::{DiffCacheKey, KeyBasis, finalize_diff_key};
+use diff_pane::DiffPane;
 use diff_provider::{DiffProvider, StoreSlot};
 use diff_store::DiffStore;
 use highlight::{DiffBg, Highlighter};
@@ -78,12 +80,12 @@ use pane_colour::{Begin, PaneColour, Pass};
 use pane_loader::{
     Arrival, Arriving, Dispatch, DropReason, Installed, PaneLoader, ScrollPlan, Select, Ticket,
 };
-use pane_position::{DiffScrollTo, PanePosition, SidebarPosition, VisibleDiff};
+use pane_position::{DiffScrollTo, SidebarPosition, VisibleDiff};
 use prefetch::{
     PoolHandle, PrefetchBudget, PrefetchTarget, StatsJob, StatsResult, WarmResult, prefetch_anchor,
     prefetch_targets, spawn_prefetch_pool, warm_band,
 };
-use shown_diff::{FileListRow, ShownDiff};
+use shown_diff::FileListRow;
 use stats_ledger::{Held, StatsLedger, Submission};
 use textconv::Textconv;
 use workers::{
@@ -2063,15 +2065,9 @@ struct GitkApp {
     commit_list: CommitList,
     startup_diff: StartupDiff, // one-time: defer the first diff off the window-creation path
 
-    /// The diff the pane displays and the file list laid out from it. The rows are
-    /// SHARED with the highlight worker rather than owned, so handing it a diff costs
-    /// two refcount bumps rather than a copy of every row (12.0s on the frame loop, at
-    /// 76.5M lines). See `ShownDiff`.
-    shown: ShownDiff,
-    /// The diff pane's reading position: the pending scroll target, the anchor, each
-    /// commit's remembered position, the sidebar's, the viewport and the row map. See
-    /// `pane_position`.
-    position: PanePosition,
+    /// The diff pane's state: the diff it displays with the file list laid out from
+    /// it, the reading position over it, and its colouring. See `DiffPane`.
+    diff_pane: DiffPane,
     /// Soft-wrap patch lines to the pane width — the toolbar's "Soft wrap", with
     /// no config key behind it. Render-only, so it is not in `DiffSettings` and
     /// neither cache is keyed on it.
@@ -2150,9 +2146,6 @@ struct GitkApp {
     /// `set_span_settings`, which is the sole later writer.
     languages_fingerprint: u64,
     diff_palette: highlight::DiffPalette, // theme-derived diff colours (both modes)
-    /// The pane's colouring: the colour pass, settling, the highlighter, and whether
-    /// the prefetch band may warm. See `PaneColour`.
-    colour: PaneColour,
     highlight_tx: mpsc::Sender<HighlightMsg>, // worker → UI: span batches, then the pass's end
     highlight_rx: mpsc::Receiver<HighlightMsg>,
     /// Cached per-row galleys for the (un-virtualized) file-list sidebar.
@@ -2831,8 +2824,7 @@ impl GitkApp {
             ),
             // Re-decided by the install below when there is a list to decide from.
             startup_diff: StartupDiff::Done,
-            shown: ShownDiff::default(),
-            position: PanePosition::new(),
+            diff_pane: DiffPane::new(PaneColour::new(syntax_enabled, prewarm_rx)),
             wrap,
             side,
             graph_scroll_to: None,
@@ -2870,7 +2862,6 @@ impl GitkApp {
             languages_fingerprint: highlight::languages_fingerprint(&span_settings.languages),
             span_settings,
             diff_palette,
-            colour: PaneColour::new(syntax_enabled, prewarm_rx),
             highlight_tx,
             highlight_rx,
             diff_cache: DiffCache::new(cache_byte_budget),
@@ -3072,14 +3063,14 @@ impl GitkApp {
         let select = self.pane.select(self.selected_oid(), &self.key_basis());
         // Every answer invalidates the pending scroll targets, and a load queues the
         // incoming row's own (see `PanePosition::select`). Told HERE, ahead of the
-        // synchronous cache-hit install below, which is load-bearing: that branch
-        // installs in this same call, and resolves the anchor captured now.
+        // synchronous cache-hit install below, which is load-bearing: `DiffPane::select`
+        // captures the anchor from the rows on screen when it is told, and that branch
+        // installs in this same call and resolves the anchor captured now.
         let load = match &select {
             Select::Load { key, plan, .. } => Some((key.oid, *plan)),
             Select::Shown | Select::Cleared { .. } => None,
         };
-        self.position
-            .select(load, self.shown.lines(), self.shown.files());
+        self.diff_pane.select(load);
         let (key, plan, may_hit_cache) = match select {
             Select::Shown => return,
             Select::Cleared { outgoing } => {
@@ -3134,12 +3125,11 @@ impl GitkApp {
     /// immutable oid; the virtual uncommitted/staged entries by a content hash.
     fn stash_current_diff(&mut self, outgoing: Option<DiffCacheKey>) {
         if let Some(key) = outgoing {
-            // Remember where the outgoing diff was left, so re-selecting this commit
-            // restores the position (see `PanePosition::select`).
-            self.position.stash(key.oid);
             // Handed back whole, spans included, so a revisit restores the diff's
-            // colour rather than re-tokenizing it (see `ShownDiff::take`).
-            let data = self.shown.take();
+            // colour rather than re-tokenizing it, and where it was left remembered,
+            // so re-selecting this commit restores the position
+            // (`DiffPane::take_for_stash`).
+            let data = self.diff_pane.take_for_stash(key.oid);
             // A virtual entry is content-keyed, so each working-tree edit — or, for the
             // range row, each move of its endpoints — produces a fresh hash and the
             // previous content would linger under the same sentinel oid as unreachable
@@ -3168,7 +3158,7 @@ impl GitkApp {
     /// old whole-diff passes (worker-side and the install backstop, which stalled
     /// a frame on huge diffs).
     fn ensure_visible_word_emphasis(&mut self) {
-        if !self.word_diff || self.shown.lines().is_empty() {
+        if !self.word_diff || self.diff_pane.shown().lines().is_empty() {
             return;
         }
         // One viewport of slack each side tolerates the one-frame lag of the
@@ -3180,25 +3170,26 @@ impl GitkApp {
         // came from), a side filter the larger (the reported span is contiguous, so
         // it covers the hidden lines between the visible ones). Either way it is the
         // text on screen, which is what this window is for.
-        let viewport = self.position.viewport();
+        let viewport = self.diff_pane.position().viewport();
         let visible = viewport.lines().max(50);
+        let top = viewport.top_line();
+        let pending = self.diff_pane.pending_line();
         let around = |center: usize| center.saturating_sub(visible)..center + 2 * visible;
-        self.shown.fill_emphasis(around(viewport.top_line()));
-        if let Some(line) = self.position.pending_line(self.shown.lines().len()) {
-            self.shown.fill_emphasis(around(line));
+        self.diff_pane.shown_mut().fill_emphasis(around(top));
+        if let Some(line) = pending {
+            self.diff_pane.shown_mut().fill_emphasis(around(line));
         }
     }
 
     /// The pane's row↔line mapping as it stands (`PanePosition::row_map`).
     fn row_map(&self) -> diff::RowMap<'_> {
-        self.position.row_map(self.shown.lines().len())
+        self.diff_pane.row_map()
     }
 
     /// The diff pane's top LINE as of the end of this frame
     /// (`PanePosition::top_line`).
     fn pane_top_line(&self, honour_pending: bool) -> usize {
-        self.position
-            .top_line(honour_pending, self.shown.lines().len())
+        self.diff_pane.top_line(honour_pending)
     }
 
     /// Insert a finished diff into the cache under `key` — the single place the cache's
@@ -3293,12 +3284,10 @@ impl GitkApp {
         if self.word_diff && !data.lines.is_empty() {
             self.egui_ctx.request_repaint();
         }
-        // The row map's two indices go, and the viewport is back at the top — see
-        // `PanePosition::content_replaced`.
-        self.position.content_replaced();
-        // Swapped in and laid out together; the outgoing diff is freed off this thread.
-        self.shown.replace(data, self.file_list);
-        self.colour.content_changed();
+        // The row map's two indices go and the viewport is back at the top; swapped in
+        // and laid out together, the outgoing diff freed off this thread; every colour
+        // pass superseded — `DiffPane::replace`.
+        self.diff_pane.replace(data, self.file_list);
     }
 
     /// `Arrival::ClearPane`: the reader's load ended with nothing to show. End the wait
@@ -3337,7 +3326,7 @@ impl GitkApp {
             .pane
             .install(key, &mut data, &basis, |k| cache.contains(k));
         self.show_installed(installed, data);
-        self.colour.installed();
+        self.diff_pane.colour_mut().installed();
         self.egui_ctx.request_repaint();
     }
 
@@ -3361,8 +3350,9 @@ impl GitkApp {
                 // The copy kept on screen, not the arriving one: a key does not record
                 // a build's outcome, so the two can differ (one `Incomplete`, the other
                 // faithful), and the column must sum what the sidebar shows.
-                self.stats.diff_held(&key, self.shown.data(), Held::Shown);
-                self.position.kept();
+                self.stats
+                    .diff_held(&key, self.diff_pane.shown().data(), Held::Shown);
+                self.diff_pane.position_mut().kept();
                 reaper::dispose(data);
                 return;
             }
@@ -3399,9 +3389,9 @@ impl GitkApp {
             );
         }
         self.set_diff_content(data);
-        // A same-oid rebuild's anchor resolves against the content now there.
-        self.position
-            .installed(oid, self.shown.lines(), self.shown.files());
+        // A same-oid rebuild's anchor resolves against the content now there — AFTER
+        // the replace, since `DiffPane::installed` reads the rows on screen.
+        self.diff_pane.installed(oid);
     }
 
     /// Install, cache, clear or drop one finished foreground load
@@ -3520,13 +3510,13 @@ impl GitkApp {
         // `job_highlighter` answers `None` with syntax off, so a same-oid rebuild with
         // syntax off spends nothing tokenizing spans `diff_row_job` never reads.
         let prehighlight = same_oid_rebuild
-            .then(|| self.colour.job_highlighter())
+            .then(|| self.diff_pane.colour().job_highlighter())
             .flatten()
             .map(|hl| PreHighlight {
                 hl,
-                anchor: self.position.anchor().cloned(),
+                anchor: self.diff_pane.position().anchor().cloned(),
                 // Lines: the pass bounds itself by an index into `data.lines`.
-                visible_rows: self.position.viewport().lines(),
+                visible_rows: self.diff_pane.position().viewport().lines(),
             });
         // The job owns its inputs: paths and key are moved in (not cloned) — on the
         // common queued path the originals would otherwise be dropped unused. A send
@@ -3759,15 +3749,8 @@ impl GitkApp {
         // rebuild's anchor, or a commit switch's restore) over the live top row. In
         // LINES — `VisibleRange::window` resolves them through `file_line_starts`.
         let top = self.pane_top_line(true);
-        let rows = top..top + self.position.viewport().lines().max(1);
-        let pass = match self.colour.begin(
-            &self.span_settings,
-            self.shown.lines(),
-            self.shown.spans(),
-            self.shown.files(),
-            self.shown.line_starts(),
-            rows,
-        ) {
+        let rows = top..top + self.diff_pane.position().viewport().lines().max(1);
+        let pass = match self.diff_pane.begin_colour(&self.span_settings, rows) {
             Begin::Idle => return,
             Begin::Poll => {
                 ctx.request_repaint_after(POLL_TICK);
@@ -3789,11 +3772,11 @@ impl GitkApp {
         // a 12.07s frame at 76.5M lines, with the window already painted.
         let job = HighlightJob {
             hl: Arc::clone(&hl),
-            lines: Arc::clone(self.shown.lines()),
-            files: Arc::clone(self.shown.files()),
+            lines: Arc::clone(self.diff_pane.shown().lines()),
+            files: Arc::clone(self.diff_pane.shown().files()),
             pending,
             generation,
-            current_gen: self.colour.generation().clone(),
+            current_gen: self.diff_pane.colour().generation().clone(),
             priority,
             tx: self.highlight_tx.clone(),
             ctx: ctx.clone(),
@@ -3831,10 +3814,10 @@ impl GitkApp {
             log::warn!("highlight thread spawn failed; highlighting on the UI thread");
             // Done, synchronously — nothing will report for this pass, so say so here or
             // the band waits on a worker that was never created.
-            self.colour.ran_inline();
+            self.diff_pane.colour_mut().ran_inline();
             // Bounded to a frame loop's budget, from the file in view; what it does not
             // reach is left pending for a later pass — see `highlight_on_frame_loop`.
-            let (lines, spans, files) = self.shown.colour_parts();
+            let (lines, spans, files) = self.diff_pane.shown_mut().colour_parts();
             let pass = highlight_on_frame_loop(lines, spans, files, &hl, first_file);
             log::debug!(
                 "highlight: UI-thread pass from file {first_file}: {} lines, {:?}",
@@ -4157,20 +4140,17 @@ impl GitkApp {
     }
 
     /// Lay the shown diff out again under a changed `[diff] file_list` — the layout-only
-    /// config reload, which reaches here and nothing else (`ShownDiff::relay`).
+    /// config reload, which reaches here and nothing else (`DiffPane::relay`).
     ///
-    /// A re-lay that genuinely moves rows is passed on here, the one caller: a
-    /// highlight worker started before it is sending `(row index, spans)` batches that
-    /// name positions in the pre-permutation order, so the generation moves and the
-    /// drain drops them rather than applying one file's colours to another file's text
-    /// (nothing already applied is lost — `order_files` moves each row's spans with it,
-    /// so the restarted pass re-tokenizes only what `pending_files` still lists); and
-    /// the row map names lines by INDEX (`PanePosition::relaid`).
+    /// A re-lay that genuinely moves rows is passed on there: a highlight worker
+    /// started before it is sending `(row index, spans)` batches that name positions
+    /// in the pre-permutation order, so the generation moves and the drain drops them
+    /// rather than applying one file's colours to another file's text (nothing already
+    /// applied is lost — `order_files` moves each row's spans with it, so the restarted
+    /// pass re-tokenizes only what `pending_files` still lists); and the row map names
+    /// lines by INDEX (`PanePosition::relaid`).
     fn relay_shown(&mut self) {
-        if self.shown.relay(self.file_list) {
-            self.colour.content_changed();
-            self.position.relaid();
-        }
+        self.diff_pane.relay(self.file_list);
     }
 
     /// File-list row height: `FILE_ROW_H` as the floor, growing with the configured
@@ -4245,7 +4225,7 @@ impl GitkApp {
         offer_hunk: bool,
     ) -> Option<apply::ApplyRequest> {
         let oid = self.pane.shown().map(|k| k.oid)?;
-        let file = self.shown.files().get(file_idx)?;
+        let file = self.diff_pane.shown().files().get(file_idx)?;
         // The SOURCE, not the oid: the range row's sentinel names no commit, so its
         // endpoints are the only thing that says which trees a revert works between.
         // Read off the row the displayed diff belongs to, like `oid` above.
@@ -4294,7 +4274,7 @@ impl GitkApp {
         indent: f32,
         frame: &mut SidebarFrame,
     ) -> Option<usize> {
-        let line_idx = self.shown.files()[idx].diff_line_idx;
+        let line_idx = self.diff_pane.shown().files()[idx].diff_line_idx;
 
         let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), frame.row_h));
         // A STABLE id, not the positional auto-id `allocate_space` would
@@ -4322,7 +4302,7 @@ impl GitkApp {
         }
         // At the row's own edge rather than its indent, so the bars line up down the
         // list whether or not a row sits under a header.
-        if self.shown.is_test().get(idx) == Some(&true) {
+        if self.diff_pane.shown().is_test().get(idx) == Some(&true) {
             paint_row_bar(ui.painter(), rect, TEST_STRIPE);
         }
 
@@ -4342,7 +4322,7 @@ impl GitkApp {
         let stat_gap = 3.0;
         let (add_galley, del_galley) = frame.cache.stats[idx]
             .get_or_insert_with(|| {
-                let f = &self.shown.files()[idx];
+                let f = &self.diff_pane.shown().files()[idx];
                 let stats_font = self.fonts.file_stats_font_id();
                 let add = ui.painter().layout_no_wrap(
                     format!("+{}", f.additions),
@@ -4400,7 +4380,7 @@ impl GitkApp {
             // never steal input no matter where it lands. The is_scrolling guard
             // keeps it from popping up at all mid-wheel (row churn under a still
             // pointer); it reappears ~150ms after the last wheel event.
-            let f = &self.shown.files()[idx];
+            let f = &self.diff_pane.shown().files()[idx];
             // Rename/copy: two lines (old on top, new below) — side by side the
             // combined width gets unwieldy, and stacked paths are easier to diff by
             // eye. The trailing ⇒ on line one marks the direction.
@@ -5374,7 +5354,12 @@ impl GitkApp {
                                 // this the pane would quietly ignore the mode the
                                 // reader just picked and look like a bug in the
                                 // filter rather than a limit of it.
-                                if self.position.sides().is_some_and(|s| !s.active()) {
+                                if self
+                                    .diff_pane
+                                    .position()
+                                    .sides()
+                                    .is_some_and(|s| !s.active())
+                                {
                                     ui.colored_label(SUBTEXT_DIM, "(too many change blocks)");
                                 }
                             });
@@ -5414,7 +5399,7 @@ impl GitkApp {
         ui: &mut egui::Ui,
         showing_placeholder: bool,
     ) -> Option<egui::Rect> {
-        if self.shown.files().is_empty() || showing_placeholder {
+        if self.diff_pane.shown().files().is_empty() || showing_placeholder {
             return None;
         }
         let saved_w = self.file_list_width;
@@ -5432,7 +5417,7 @@ impl GitkApp {
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
                 ui.label(
-                    egui::RichText::new(format!("{} files", self.shown.files().len()))
+                    egui::RichText::new(format!("{} files", self.diff_pane.shown().files().len()))
                         .color(SUBTEXT)
                         .font(self.fonts.font_id(Role::Ui)),
                 );
@@ -5446,11 +5431,7 @@ impl GitkApp {
                     restore,
                     current_file,
                     follow,
-                } = self.position.sidebar(
-                    self.pane.wait().is_some(),
-                    self.shown.line_starts(),
-                    self.shown.lines().len(),
-                );
+                } = self.diff_pane.sidebar(self.pane.wait().is_some());
                 if let Some(y) = restore {
                     file_scroll = file_scroll.vertical_scroll_offset(y);
                 }
@@ -5467,8 +5448,8 @@ impl GitkApp {
                     // row list is borrowed.
                     let mut cache = std::mem::take(&mut self.sidebar_cache);
                     cache.ensure(
-                        self.shown.files().len(),
-                        self.shown.layout_gen(),
+                        self.diff_pane.shown().files().len(),
+                        self.diff_pane.shown().layout_gen(),
                         ui.available_width(),
                         ui.ctx().pixels_per_point(),
                     );
@@ -5482,7 +5463,7 @@ impl GitkApp {
                         any_menu_open: egui::Popup::is_any_open(ui.ctx()),
                     };
                     let mut scroll_to: Option<usize> = None;
-                    for row in self.shown.rows() {
+                    for row in self.diff_pane.shown().rows() {
                         match row {
                             FileListRow::Header { label, dim_len } => {
                                 self.draw_dir_header(ui, label, *dim_len, row_h);
@@ -5541,7 +5522,7 @@ impl GitkApp {
                     if let Some(li) = scroll_to
                         && self.pane.wait().is_none()
                     {
-                        self.position.jump(li);
+                        self.diff_pane.position_mut().jump(li);
                     }
                     if let Some(req) = pending_apply {
                         self.request_apply(req);
@@ -5552,7 +5533,8 @@ impl GitkApp {
                 });
                 // Live offset — what stash_current_diff remembers
                 // for this commit when its diff is replaced.
-                self.position
+                self.diff_pane
+                    .position_mut()
                     .sidebar_offset(file_scroll_out.state.clamped_offset().y);
             });
         persist_on_resize_drag(
@@ -5961,12 +5943,12 @@ impl GitkApp {
             // that rebuild where there is one, so the theme blob is loaded once. Also
             // supersedes every pass in flight, so old-theme spans still queued are
             // dropped rather than applied for a frame.
-            self.diff_palette = self.colour.span_changed(&self.span_settings);
-            // Reset the live spans so the pass re-colours every file (the skip-done
+            //
+            // And the live spans reset, so the pass re-colours every file (the skip-done
             // filter would otherwise keep the old theme's colours). One vector, not a
             // write through every row: the rows are shared with a worker that may
-            // still be reading them.
-            self.shown.blank_spans();
+            // still be reading them. Both halves are `DiffPane::span_changed`.
+            self.diff_palette = self.diff_pane.span_changed(&self.span_settings);
             // Re-key the live diff so its eventual stash lands under the new span
             // settings — and ONLY those (`respan`): the displayed diff keeps the
             // settings it was built with, which are not `diff_settings` while a
@@ -6029,19 +6011,23 @@ impl GitkApp {
         // worker was spawned).
         while let Ok(msg) = self.highlight_rx.try_recv() {
             match msg {
-                HighlightMsg::Batch { generation, lines } if self.colour.accepts(generation) => {
+                HighlightMsg::Batch { generation, lines }
+                    if self.diff_pane.colour().accepts(generation) =>
+                {
                     for (i, spans) in lines {
                         // `set` drops a row past the end, which is what `get_mut` did
                         // here before: a batch is computed against a snapshot and can
                         // outlive it.
-                        self.shown.set_spans(i, spans);
+                        self.diff_pane.shown_mut().set_spans(i, spans);
                     }
                 }
                 // The pass that was colouring the displayed diff has ended, however it
                 // ended: nothing more is competing with the band. A superseded pass's
                 // `Settled` is dropped by the same generation check that drops its
                 // batches — the pass that superseded it is the one still running.
-                HighlightMsg::Settled { generation } => self.colour.pass_ended(generation),
+                HighlightMsg::Settled { generation } => {
+                    self.diff_pane.colour_mut().pass_ended(generation);
+                }
                 HighlightMsg::Batch { .. } => {}
             }
         }
@@ -6093,7 +6079,7 @@ impl GitkApp {
         // off the last dispatch — never competing with the pane's own colour pass. See
         // `PaneColour::band`.
         let awaiting = self.awaiting_first_diff();
-        if let Some(band) = self.colour.band(
+        if let Some(band) = self.diff_pane.colour_mut().band(
             &self.commit_view_range,
             awaiting,
             self.commit_list.selected().is_some(),
@@ -6208,8 +6194,7 @@ impl GitkApp {
             )
         });
         if page_delta != 0 {
-            self.position
-                .page_file(page_delta > 0, self.shown.line_starts());
+            self.diff_pane.page_file(page_delta > 0);
         }
 
         // Space / Shift+Space: scroll the diff down / up by ~a page. Only when no
@@ -6227,8 +6212,7 @@ impl GitkApp {
             0
         };
         if space_dir != 0 {
-            self.position
-                .page_screen(space_dir > 0, self.shown.lines().len());
+            self.diff_pane.page_screen(space_dir > 0);
         }
     }
 }
@@ -6261,11 +6245,11 @@ impl Drop for GitkApp {
     /// lifetime, and confined to these fields.
     fn drop(&mut self) {
         let t = std::time::Instant::now();
-        let displayed = self.shown.lines().len();
+        let displayed = self.diff_pane.shown().lines().len();
         let cached = self.diff_cache.weight();
         // The rows and — the bigger half of a coloured diff, a `Vec` per code line —
         // their spans (`ShownDiff::abandon`).
-        self.shown.abandon();
+        self.diff_pane.shown_mut().abandon();
         // `replace` rather than `take`: the cache has no `Default`, and a throwaway
         // with a zero budget allocates nothing.
         std::mem::forget(std::mem::replace(&mut self.diff_cache, DiffCache::new(0)));
@@ -6560,7 +6544,7 @@ impl eframe::App for GitkApp {
                     // reserved and the space drawn cannot disagree. `measure` reads the
                     // rows' summary, so it is O(1) and needs no cache to invalidate.
                     let linenos = if self.line_numbers {
-                        LineNoGutter::measure(self.shown.lines())
+                        LineNoGutter::measure(self.diff_pane.shown().lines())
                     } else {
                         LineNoGutter::default()
                     };
@@ -6575,8 +6559,7 @@ impl eframe::App for GitkApp {
                     // presence depends on the content height, which depends on this.
                     let font_id = self.fonts.font_id(Role::Diff);
                     let cols = wrap_cols(ui, &font_id);
-                    let scroll_target = self.position.frame(
-                        self.shown.lines(),
+                    let scroll_target = self.diff_pane.frame(
                         self.wrap,
                         cols,
                         linenos,
@@ -6590,16 +6573,21 @@ impl eframe::App for GitkApp {
                         // line would be tens of millions of pixels of blank to get
                         // lost in. A row that IS laid out widens the ScrollArea itself,
                         // which is what covers the clip marker's own few characters.
-                        content_chars: self.shown.max_chars().min(MAX_ROW_RENDER_CHARS)
+                        content_chars: self.diff_pane.shown().max_chars().min(MAX_ROW_RENDER_CHARS)
                             + linenos.chars(),
                         scroll_target,
                         // Deepest file-start line (None ⇒ no files). `file_line_starts`
                         // is sorted by start, so the last entry is the largest — an
                         // O(1) read, derived here rather than mirrored in a field
                         // that a future write to `file_line_starts` could forget.
-                        last_top_anchor: self.shown.line_starts().last().map(|&(s, _)| s),
+                        last_top_anchor: self
+                            .diff_pane
+                            .shown()
+                            .line_starts()
+                            .last()
+                            .map(|&(s, _)| s),
                         menu_salt: diff_menu_salt(self.pane.shown()),
-                        test_files: self.shown.is_test(),
+                        test_files: self.diff_pane.shown().is_test(),
                     };
                     // One render path for both modes. Syntax-on takes row colours from
                     // the theme's token spans plus an add/del tint; syntax-off uses one
@@ -6611,17 +6599,21 @@ impl eframe::App for GitkApp {
                     // with syntax off use the theme palette directly.
                     let syntax = self.span_settings.enabled;
                     let render_palette = if syntax {
-                        self.colour.palette().unwrap_or(&self.diff_palette)
+                        self.diff_pane
+                            .colour()
+                            .palette()
+                            .unwrap_or(&self.diff_palette)
                     } else {
                         &self.diff_palette
                     };
-                    let lines = self.shown.lines();
-                    let spans = self.shown.spans();
-                    let emphasis = self.shown.emphasis();
-                    let starts = self.shown.line_starts();
-                    let priority = self.colour.priority();
+                    let shown = self.diff_pane.shown();
+                    let lines = shown.lines();
+                    let spans = shown.spans();
+                    let emphasis = shown.emphasis();
+                    let starts = shown.line_starts();
+                    let priority = self.diff_pane.colour().priority();
                     let word_diff = self.word_diff;
-                    let viewport = Arc::clone(self.position.viewport());
+                    let viewport = Arc::clone(self.diff_pane.position().viewport());
                     let map = diff_view.map;
                     show_virtualized_diff(
                         ui,
@@ -9100,13 +9092,16 @@ mod tests {
         let mut h = idle_app(&dir);
         let app = &mut h.app;
         app.foreground = None;
-        assert!(app.colour.settled(), "control: nothing is colouring");
+        assert!(
+            app.diff_pane.colour().settled(),
+            "control: nothing is colouring"
+        );
         let row = app.commit_list.index_of(tip).expect("the tip is listed");
         let _ = app.commit_list.select(row);
         app.load_selected_diff();
         assert!(app.pane.shown().is_some_and(|k| k.oid == tip), "installed");
         assert!(
-            !app.colour.settled(),
+            !app.diff_pane.colour().settled(),
             "the band waits for the new diff's colour pass"
         );
     }
@@ -9202,7 +9197,7 @@ mod tests {
         let key = app.key_basis().key(tip);
         app.install(&key, built_diff(&repo, app, tip).incomplete());
         assert_eq!(
-            app.shown.data().outcome(),
+            app.diff_pane.shown().data().outcome(),
             BuildOutcome::Incomplete,
             "control"
         );
@@ -9210,7 +9205,7 @@ mod tests {
         app.handle_git_reload(&egui::Context::default());
         assert!(app.pane.shown() == Some(&key));
         assert_eq!(
-            app.shown.data().outcome(),
+            app.diff_pane.shown().data().outcome(),
             BuildOutcome::Faithful,
             "rebuilt, synchronously with no worker"
         );
@@ -9246,11 +9241,15 @@ mod tests {
         let mut h = idle_app(&dir);
         let app = &mut h.app;
         app.highlight_service = None;
-        app.colour
+        app.diff_pane
+            .colour_mut()
             .set_highlighter(Arc::new(highlight::test_highlighter()));
         let data = built_diff(&repo, app, tip);
         app.set_diff_content(data);
-        assert!(app.colour.needs(), "control: the install asks for a pass");
+        assert!(
+            app.diff_pane.colour().needs(),
+            "control: the install asks for a pass"
+        );
 
         let ctx = egui::Context::default();
         let t = std::time::Instant::now();
@@ -9261,16 +9260,17 @@ mod tests {
             took < crate::diff_highlight::FRAME_LOOP_HIGHLIGHT_BUDGET * 10,
             "the frame loop must not colour past its budget: took {took:?}"
         );
+        let shown = app.diff_pane.shown();
         assert!(
-            (0..app.shown.lines().len()).any(|i| app.shown.spans().is_set(i)),
+            (0..shown.lines().len()).any(|i| shown.spans().is_set(i)),
             "it still colours what it can reach"
         );
         assert!(
-            !pending_files(app.shown.lines(), app.shown.spans(), app.shown.files()).is_empty(),
+            !pending_files(shown.lines(), shown.spans(), shown.files()).is_empty(),
             "the rest is left pending for a later pass, not tokenized on this frame"
         );
         assert!(
-            app.colour.settled() && !app.colour.needs(),
+            app.diff_pane.colour().settled() && !app.diff_pane.colour().needs(),
             "no worker will report this pass's end, so it is settled here"
         );
     }
@@ -10084,6 +10084,6 @@ mod tests {
             "the diff for {oid} was not installed within {MAX_FRAMES} frames"
         );
         eprintln!("frame: max after {max_after:?}");
-        eprintln!("rows {}", h.app.shown.lines().len());
+        eprintln!("rows {}", h.app.diff_pane.shown().lines().len());
     }
 }

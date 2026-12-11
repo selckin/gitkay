@@ -232,9 +232,9 @@ own module beside it, so what remains in `main.rs` is the UI and the wiring.
 - **Pure state modules.** Several modules hold one part of the app's state and are pure
   — no `Ui`, no repository, no threads: events go in, and what the app must carry out
   comes back as a value (`stats_ledger`, `commit_list`, `history_loader`, `pane_loader`,
-  `pane_position`, `pane_colour`, `shown_diff`, `config_reload`). Each owns its state
-  privately, so a rule cannot be bypassed by a writer that reaches the field, and each
-  suite drives it through its events alone.
+  `diff_pane` over `pane_position`, `pane_colour` and `shown_diff`, `config_reload`).
+  Each owns its state privately, so a rule cannot be bypassed by a writer that reaches
+  the field, and each suite drives it through its events alone.
 
 ### Modules
 
@@ -441,15 +441,31 @@ own module beside it, so what remains in `main.rs` is the UI and the wiring.
 - **`src/pane_colour.rs`** — `PaneColour`, the pane's colour pass and whether it has
   settled: the generation passes are checked against, the visible-file window the
   running pass reads, the highlighter's lifecycle (prewarm, synchronous fallback,
-  rebuild on a span-settings change), and the prefetch band's gate. Pure: told
-  `content_changed`, `installed`, `span_changed`, `pass_ended`, `ran_inline`; asked
-  `begin` and `band`. RUNNING a pass stays in `main`. **One answer to "may this job
-  tokenize"**: `job_highlighter`, `None` with syntax off. The highlighter is KEPT across
-  syntax off, which is exactly why the answer has to be one place (the band was once
-  handed it unasked and went on tokenizing).
+  rebuild on a span-settings change), and the prefetch band's gate. Pure, and reached
+  only through `DiffPane`: told `content_changed`, `installed`, `span_changed`,
+  `pass_ended`, `ran_inline`; asked `begin` (as `DiffPane::begin_colour`, which hands it
+  the shown diff's rows) and `band`. RUNNING a pass stays in `main`. **One answer to
+  "may this job tokenize"**: `job_highlighter`, `None` with syntax off. The highlighter
+  is KEPT across syntax off, which is exactly why the answer has to be one place (the
+  band was once handed it unasked and went on tokenizing).
 
 **The diff pane's state** — pure; the app carries out what they answer.
 
+- **`src/diff_pane.rs`** — `DiffPane`, the one owner of the next two and of
+  `PaneColour`, held privately: the app has no other way to reach them, so it is their
+  only caller. They were always driven together and only the app joined them. Now every
+  event that crosses them is one method here, and each reads the pane's OWN rows as
+  they stand when it is told. That covers `replace` (`content_replaced`, then
+  `ShownDiff::replace`, then `content_changed`), `relay`, `take_for_stash` (`stash`,
+  then `take`), `select`, `installed`, `frame`, `sidebar`, `top_line`, `row_map`,
+  `pending_line`, `page_file`/`page_screen`, `begin_colour` and `span_changed` (the new
+  palette, and the spans blanked). So no caller can hand a position or colour event the
+  wrong diff's rows. **What stays the caller's is WHEN**: `select` reads the OUTGOING
+  rows, so it is told before the install replaces them; `installed` reads the INCOMING
+  rows, so it is told after `replace` (see **Bottom panel**). A single-module event
+  (spans landing, a pass's end, the band, a jump, a kept install) goes through
+  `shown_mut`/`position_mut`/`colour_mut`, and anything that reads another module's state
+  must be a joined method instead.
 - **`src/shown_diff.rs`** — `ShownDiff`, the shown diff: the `DiffData` on screen, held
   WHOLE so no field can be lost at the display boundary, plus its word-diff emphasis and
   the file list laid out from it (sidebar rows, each file's line range, its test flag, a
@@ -457,7 +473,7 @@ own module beside it, so what remains in `main.rs` is the UI and the wiring.
   whole, `relay` re-lays under a changed `[diff] file_list` and answers whether rows
   MOVED. One `lay_out` derives the whole layout and re-lays the rows into the sidebar's
   order (`build_file_rows`, then `diff::order_files`), so no caller can replace the diff
-  and forget the layout. It calls nothing — the app tells `PaneColour` and
+  and forget the layout. It calls nothing — `DiffPane` tells `PaneColour` and
   `PanePosition` — and frees nothing on the frame loop. `SidebarCache` keys on the layout
   generation.
 - **`src/pane_loader.rs`** — `PaneLoader`, the pane's wait: which diff is shown (and
@@ -534,7 +550,7 @@ own module beside it, so what remains in `main.rs` is the UI and the wiring.
   scroll target, the anchor across a same-row rebuild, each commit's remembered
   position, the sidebar's restore/offset/followed file, the published `DiffViewport`,
   and the wrap and side indices behind the one `RowMap`. The rows come in on the events
-  that read them. See **Bottom panel**.
+  that read them, handed in by `DiffPane` from the shown diff. See **Bottom panel**.
 
 **History.**
 
@@ -1414,7 +1430,7 @@ The diff view (left) and the file-list sidebar (right).
   message and diffstat take none. It scrolls with the content; a pinned gutter is
   deliberately not built.
 - **Each file's line range (`ShownDiff::line_starts`) is derived by the same lay-out as
-  the rows**: a layout-only reload reaches `ShownDiff::relay` and nothing else.
+  the rows**: a layout-only reload reaches `DiffPane::relay` and nothing else.
 
 **Where the reader is lives in `src/pane_position.rs`** (`PanePosition`): the pending
 target, the anchor, each commit's remembered position, the sidebar's restore, offset and
@@ -1422,7 +1438,8 @@ followed file, the published `DiffViewport`, and the wrap and side indices — t
 place a `RowMap` is built. Told `select`, `stash`, `content_replaced`, `installed`,
 `kept`, `relaid`, `jump`, `page_file`/`page_screen`; asked `frame` (resync both indices,
 where to scroll) and `sidebar` (restore, current file, follow). Rows and files come in as
-arguments, never kept; each rule below has a test in its suite.
+arguments, never kept, and `DiffPane` is what passes them: the shown diff's own, read
+when the event is told. Each rule below has a test in its suite.
 
 - **Both panes remember their position per commit** (`stash` as the diff is replaced,
   restore queued by `select` on a switch; an unvisited commit opens at the top). **A diff
@@ -1441,8 +1458,13 @@ arguments, never kept; each rule below has a test in its suite.
     what the restore rebuilds. A `visible_rows` of 0 collapses onto the top. A header
     parked at the top still moves on a context change and cannot not: pinning it is
     deliberately not built.
-  - `PanePosition::select` is told in `load_selected_diff`, the choke point every rebuild
-    passes, and must stay ABOVE the synchronous cache-hit install. `ScrollPlan::of` is
+  - **`DiffPane::select` reads the rows on screen, so it must be told BEFORE the incoming
+    diff replaces them**, and **`DiffPane::installed` reads them too, so it must be told
+    AFTER `replace`** (`show_installed` calls it after `set_diff_content`). Which rows
+    each reads is `DiffPane`'s rule. When each is told is the caller's.
+    `select` is told in `load_selected_diff`, the choke point every rebuild passes, and
+    must stay ABOVE the synchronous cache-hit install, which installs, and resolves
+    the anchor, in the same call. `ScrollPlan::of` is
     the one switch-vs-rebuild decision. Every `select` and `kept` drops the anchor and
     pending targets, and `installed` drops an anchor tagged with another oid. A resolve
     writes the target only when it resolved, and rewrites that oid's remembered line.
@@ -1758,7 +1780,8 @@ Each module carries its own `#[cfg(test)]` suite; `cargo test -- --list` is the 
 and the test names say what each pins. What the names cannot say:
 
 - **The pure state modules' suites drive them through their events alone**, never their
-  fields — `commit_list`, `shown_diff`, `pane_colour`, `pane_loader` (over a real
+  fields — `commit_list`, `diff_pane` (sharing `pane_position`'s `diff` fixture),
+  `shown_diff`, `pane_colour`, `pane_loader` (over a real
   `ClaimMap`), `history_loader`, `pane_position`, `stats_ledger`, `config_reload` — with
   fake oids or hand-built rows and no repository, and **each rule there was demonstrated
   caught by breaking it**. `pane_loader`'s `arrival` table is tested row by row, each row

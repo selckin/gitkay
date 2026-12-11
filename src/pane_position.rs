@@ -764,7 +764,7 @@ impl PanePosition {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::diff::{DiffLine, DiffSide, LineKind};
     use crate::test_repo::file_entry;
@@ -779,8 +779,9 @@ mod tests {
     /// A diff of one header row and then, per file, its name row, a hunk header and
     /// `body` numbered context rows — `skew` extra rows at the top of each body, so a
     /// rebuild under a wider context can be stood in for. The files' first lines come
-    /// back as `starts`, from `diff::file_line_starts` itself.
-    fn diff(
+    /// back as `starts`, from `diff::file_line_starts` itself. Shared with
+    /// `diff_pane`'s suite.
+    pub fn diff(
         files: &[&str],
         body: u32,
         skew: u32,
