@@ -13,7 +13,7 @@ use git2::Repository;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 
 mod apply;
@@ -34,6 +34,7 @@ mod highlight;
 mod history;
 mod history_loader;
 mod mem;
+mod pane_colour;
 mod pane_loader;
 mod pane_position;
 mod prefetch;
@@ -55,13 +56,12 @@ use diff::{
 };
 use diff_cache::DiffCache;
 use diff_highlight::{
-    HighlightJob, HighlightMsg, HighlightService, VisibleRange, band_warmable,
-    highlight_on_frame_loop, highlight_worker, pending_files, spawn_prewarm,
+    HighlightJob, HighlightMsg, HighlightService, VisibleRange, highlight_on_frame_loop,
+    highlight_worker, spawn_prewarm,
 };
 use diff_key::{DiffCacheKey, KeyBasis, built_under, finalize_diff_key};
 use diff_provider::{DiffProvider, StoreSlot};
 use diff_store::DiffStore;
-use epoch::Epoch;
 use graph::{GraphLayoutState, GraphRow, layout_graph_rows};
 use highlight::{DiffBg, Highlighter};
 use history::{
@@ -69,14 +69,14 @@ use history::{
     diff_paths_for, load_history, provisional_commits, provisional_scope, scope_notice,
 };
 use history_loader::{HistoryDispatch, HistoryLoader};
+use pane_colour::{Begin, PaneColour, Pass};
 use pane_loader::{
     Arrival, Arriving, Dispatch, DropReason, Installed, PaneLoader, ScrollPlan, Select, Ticket,
 };
 use pane_position::{DiffScrollTo, PanePosition, SidebarPosition, VisibleDiff};
 use prefetch::{
     InflightKeys, PoolHandle, PrefetchBudget, PrefetchTarget, StatsJob, StatsResult, WarmResult,
-    lock_inflight, prefetch_anchor, prefetch_targets, spawn_prefetch_pool, view_moved_enough,
-    warm_band,
+    lock_inflight, prefetch_anchor, prefetch_targets, spawn_prefetch_pool, warm_band,
 };
 use stats_ledger::{StatsLedger, Submission};
 use textconv::Textconv;
@@ -2569,7 +2569,6 @@ struct GitkApp {
     needs_config_reload: Arc<AtomicBool>,    // set by the config-file watcher
     _config_watcher: Option<RecommendedWatcher>, // watches the config's parent dir so atomic-rename saves are caught
     config_error_toast: Option<std::time::Instant>, // transient parse-error notice
-    highlighter: Option<Arc<Highlighter>>,       // built lazily on the first diff (when syntax on)
     /// Everything that decides a diff's spans, held whole so the config reload
     /// compares and assigns it in one move. See `SpanSettings`.
     span_settings: SpanSettings,
@@ -2580,11 +2579,11 @@ struct GitkApp {
     /// `set_span_settings`, which is the sole later writer.
     languages_fingerprint: u64,
     diff_palette: highlight::DiffPalette, // theme-derived diff colours (both modes)
-    diff_needs_highlight: bool,           // diff_lines changed; ensure_diff_highlighted re-runs
-    diff_generation: Epoch, // bumped each highlight pass; lets stale workers bail + results drop
+    /// The pane's colouring: the colour pass, settling, the highlighter, and whether
+    /// the prefetch band may warm. See `PaneColour`.
+    colour: PaneColour,
     highlight_tx: mpsc::Sender<HighlightMsg>, // worker → UI: span batches, then the pass's end
     highlight_rx: mpsc::Receiver<HighlightMsg>,
-    highlight_priority: Option<Arc<VisibleRange>>, // visible file range (lo, hi) the worker prioritises
     diff_max_chars: usize, // widest diff line (chars); sizes the virtualized h-scroll for off-screen lines
     /// Did the displayed diff fall back to a raw body because a textconv driver
     /// failed? Carried across the display so `stash_current_diff` can hand it back to
@@ -2628,7 +2627,6 @@ struct GitkApp {
     /// The speculative bounds, resolved once so the prefetch pool and the
     /// diff-load worker cannot disagree about what is too big to keep.
     prefetch_budget: PrefetchBudget,
-    prewarm_rx: Option<mpsc::Receiver<Arc<Highlighter>>>, // startup-prewarmed highlighter, until installed
     /// The long-lived `gitkay-highlight` thread (see `HighlightService`); `None` when it
     /// could not be spawned or has gone, and a pass then gets a thread of its own.
     highlight_service: Option<HighlightService>,
@@ -2637,29 +2635,10 @@ struct GitkApp {
     /// The persistent worker pool, started on first dispatch. A dispatch replaces its
     /// queue rather than spawning threads, so concurrency is bounded by construction.
     prefetch_pool: Option<PoolHandle>,
-    prefetched_gen: u64, // diff_generation we last dispatched prefetch for
-    /// The visible row range the last prefetch dispatch was aimed at. Re-aiming when
-    /// the view scrolls half a window past it is what makes the band follow a scroll
-    /// rather than only a selection change; see `view_moved_enough`.
-    prefetched_view: std::ops::Range<usize>,
     /// Diff keys some worker (prefetch or diff-load) is computing right now — the
     /// shared claim set that stops overlapping dispatches from recomputing the
     /// same diff concurrently. See `InflightKeys`.
     inflight_diffs: InflightKeys,
-    /// Has colouring settled — i.e. is no highlight pass running for the displayed diff?
-    ///
-    /// What `band_warmable` waits on, and REPORTED by the worker
-    /// (`HighlightMsg::Settled`) rather than derived. It used to be
-    /// `diff_fully_highlighted`, an O(lines) scan for an uncoloured row, memoized per
-    /// generation because both prefetch triggers ask every frame — ~8M line checks a
-    /// second on a 133k-line diff without the memo. Two things retired all of that: a
-    /// pass now stops at `HIGHLIGHT_LINE_BUDGET` and leaves rows uncoloured ON PURPOSE,
-    /// which the scan would read as "still colouring" forever; and the worker knows the
-    /// answer for nothing, where the UI has to look for it.
-    ///
-    /// True with no diff and no pass, which is the state `band_warmable`'s
-    /// `have_highlighter` gate covers at startup.
-    highlight_settled: bool,
     commit_view_range: std::ops::Range<usize>, // visible commit-list rows (set each frame)
     /// Which commits the commit-list column has answered and which it still owes.
     /// Every write to the column's numbers goes through it.
@@ -2993,19 +2972,6 @@ fn log_failed_build_not_cached(oid: git2::Oid) {
     log::debug!("diff cache: not keeping {oid} — the build failed");
 }
 
-/// `highlight_settled` after `GitkApp::install`: unsettled while
-/// `ensure_diff_highlighted` has yet to look at the diff now on screen
-/// (`needs_highlight`), and otherwise unchanged.
-///
-/// Not a plain `false`: an install that kept the on-screen copy of an identical key
-/// (`Installed::Kept`) swaps nothing and leaves `diff_needs_highlight` clear,
-/// so `ensure_diff_highlighted` returns at its first line and never writes `true` back
-/// — the band would stay shut until some later install. When it IS set, that call's
-/// first statement is `highlight_settled = true`, so the band waits one frame at most.
-const fn settled_after_install(settled: bool, needs_highlight: bool) -> bool {
-    settled && !needs_highlight
-}
-
 fn show_toast(
     ui: &mut egui::Ui,
     toast: &mut Option<std::time::Instant>,
@@ -3270,7 +3236,6 @@ impl GitkApp {
             prewarm_rx,
             service: highlight_service,
         } = startup_highlight;
-        let prewarm_rx = if syntax_enabled { prewarm_rx } else { None };
         // Built before the literal so the fingerprint below is derived from the very
         // map that is stored, rather than from `cfg` a second time — the same one-source
         // rule `set_span_settings` enforces for every later assignment.
@@ -3351,15 +3316,12 @@ impl GitkApp {
             file_line_starts: Vec::new(),
             file_is_test: Vec::new(),
             clipboard: None,
-            highlighter: None,
             languages_fingerprint: highlight::languages_fingerprint(&span_settings.languages),
             span_settings,
             diff_palette,
-            diff_needs_highlight: false, // no diff yet — the deferred startup load arms highlighting
-            diff_generation: Epoch::default(),
+            colour: PaneColour::new(syntax_enabled, prewarm_rx),
             highlight_tx,
             highlight_rx,
-            highlight_priority: None,
             diff_cache: DiffCache::new(cache_byte_budget),
             diff_deps: DiffProvider {
                 store: diff_store,
@@ -3367,17 +3329,12 @@ impl GitkApp {
             },
             diff_drivers,
             prefetch_budget,
-            prewarm_rx,
             highlight_service,
             prefetch_tx,
             prefetch_rx,
             prefetch_pool: None,
-            prefetched_gen: 0,
-            // Empty, so the first frame always dispatches.
-            prefetched_view: 0..0,
             pane: PaneLoader::new(Arc::clone(&inflight_diffs)),
             inflight_diffs,
-            highlight_settled: true,
             // Empty until the panel has rendered once, NOT a generous estimate: the
             // band is derived from this length, so an over-guess is tripled. The old
             // 0..64 placeholder made the first dispatch warm 127 rows before the
@@ -3925,7 +3882,7 @@ impl GitkApp {
         let t_layout = std::time::Instant::now();
         self.resync_file_layout();
         let layout = t_layout.elapsed();
-        self.invalidate_diff_highlight();
+        self.colour.content_changed();
         // Attributed, because this is the frame the reader feels on a large diff and
         // its two halves fail differently: the swap is per-CHUNK work (sizing the new
         // diff's slots — the outgoing one is freed off this thread) and the layout is
@@ -3962,13 +3919,12 @@ impl GitkApp {
     /// unchanged diff). That last step is for the prefetch band: an install can land
     /// after this frame's `ensure_diff_highlighted` (the prefetch drain runs after it,
     /// and a cache hit from input can too), and with the previous diff's
-    /// `highlight_settled` still standing the band would dispatch in the same frame,
+    /// diff still settled the band would dispatch in the same frame,
     /// before the new diff's colour pass has started.
     fn install(&mut self, key: &DiffCacheKey, mut data: DiffData) {
         let installed = self.pane.install(key, &mut data, &self.key_basis());
         self.show_installed(installed, data);
-        self.highlight_settled =
-            settled_after_install(self.highlight_settled, self.diff_needs_highlight);
+        self.colour.installed();
         self.egui_ctx.request_repaint();
     }
 
@@ -4180,19 +4136,10 @@ impl GitkApp {
         // A `None` highlighter is the startup window before the prewarm thread
         // lands, not an error: skip and behave exactly as before.
         //
-        // Also gated on `self.span_settings.enabled`: `self.highlighter` outlives a
-        // syntax-off toggle (the config-reload branch rebuilds and keeps it
-        // whenever the theme changes too, regardless of the new `enabled`
-        // value), so `same_oid_rebuild` alone is not sufficient — without this,
-        // a same-oid rebuild with syntax off would still spend up to the full
-        // budget tokenizing spans that `diff_row_job`, gated on the `syntax`
-        // bool, never reads. That would break the "syntax off is cost-free"
-        // promise every other highlight-dispatch site in this file keeps
-        // (`ensure_diff_highlighted`'s early return, `dispatch_prefetch`'s own
-        // `if self.span_settings.enabled` guard at its call site) and delay the swap
-        // for nothing.
-        let prehighlight = (same_oid_rebuild && self.span_settings.enabled)
-            .then(|| self.highlighter.clone())
+        // `job_highlighter` answers `None` with syntax off, so a same-oid rebuild with
+        // syntax off spends nothing tokenizing spans `diff_row_job` never reads.
+        let prehighlight = same_oid_rebuild
+            .then(|| self.colour.job_highlighter())
             .flatten()
             .map(|hl| PreHighlight {
                 hl,
@@ -4425,159 +4372,52 @@ impl GitkApp {
             });
     }
 
-    /// Mark the current diff as needing (re)highlighting and bump the generation
-    /// so any in-flight worker's already-queued results for the previous
-    /// diff/theme are dropped by the drain instead of landing on the new diff.
-    fn invalidate_diff_highlight(&mut self) {
-        self.diff_needs_highlight = true;
-        self.diff_generation.bump();
-    }
-
-    /// Build the highlighter on first use and (re)highlight the current diff if
-    /// it changed. Tokenization always runs on a background thread (the diff
-    /// renders plain until the worker's spans arrive), because the FIRST time
-    /// syntect tokenizes a given language it compiles that language's regexes
-    /// (~0.5s with the fancy-regex backend) — doing that on the UI thread froze
-    /// the window on commit selection. Cheap to call every frame: a no-op once
-    /// `diff_needs_highlight` is cleared.
+    /// Start the colour pass the pane asks for, if it asks for one (`PaneColour::begin`).
+    /// Tokenization always runs off the frame loop where it can (the diff renders plain
+    /// until the worker's spans arrive), because the FIRST time syntect tokenizes a
+    /// language it compiles that language's regexes (~0.5s with the fancy-regex
+    /// backend) — doing that on the UI thread froze the window on commit selection.
+    /// Cheap to call every frame.
     fn ensure_diff_highlighted(&mut self, ctx: &egui::Context) {
-        if !self.diff_needs_highlight {
-            return;
-        }
-        // Colouring has settled unless this call starts a pass — asserted HERE, ahead of
-        // every branch below, because each of them is a way of not starting one (syntax
-        // off, no diff, no highlighter yet, nothing left to colour) and the previous
-        // diff's answer is not one of them. The spawn writes `false` back.
-        self.highlight_settled = true;
-        // Syntax off ⇒ the original flat render path is used; never build the
-        // highlighter or tokenize (keeps the disabled mode cost-free).
-        if !self.span_settings.enabled {
-            self.diff_needs_highlight = false;
-            return;
-        }
-        if self.highlighter.is_none() {
-            match self
-                .prewarm_rx
-                .as_ref()
-                .map(std::sync::mpsc::Receiver::try_recv)
-            {
-                // Prewarmed highlighter ready: install it, re-deriving the palette
-                // for the current theme (it may have changed since startup) — this
-                // reuses the warm SyntaxSet.
-                Some(Ok(prewarmed)) => {
-                    self.highlighter = Some(Arc::new(prewarmed.reconfigured(
-                        self.span_settings.theme,
-                        self.span_settings.diff_bg,
-                        &self.span_settings.languages,
-                    )));
-                    self.prewarm_rx = None;
-                }
-                // Still building off-thread: render plain this frame and retry —
-                // leave diff_needs_highlight set. The prewarm thread has no Context to
-                // wake us (it starts in main(), before the window exists), so poll;
-                // this only runs during the brief warm-up window.
-                Some(Err(mpsc::TryRecvError::Empty)) => {
-                    ctx.request_repaint_after(POLL_TICK);
-                    return;
-                }
-                // No prewarm (syntax toggled on mid-session) or the thread died:
-                // build synchronously, as before.
-                Some(Err(mpsc::TryRecvError::Disconnected)) | None => {
-                    self.prewarm_rx = None;
-                    let t = std::time::Instant::now();
-                    let hl = Highlighter::new(
-                        self.span_settings.theme,
-                        self.span_settings.diff_bg,
-                        &self.span_settings.languages,
-                    );
-                    log::debug!("perf: built highlighter (sync fallback) {:?}", t.elapsed());
-                    self.highlighter = Some(Arc::new(hl));
-                }
-            }
-        }
-        let Some(hl) = &self.highlighter else {
-            return;
-        };
-        self.diff_needs_highlight = false;
-        // Bump the generation so any worker started for a previous diff/theme
-        // bails early and its result is discarded on arrival.
-        let generation = self.diff_generation.bump();
-
-        if self.diff_lines.is_empty() {
-            self.highlight_priority = None;
-            return;
-        }
-        // Which files still hold an uncoloured code line — and, in passing, whether any
-        // do. A diff restored from the cache (or warmed by prefetch) already carries its
-        // spans and yields an empty list, so there is nothing to spawn for; that is the
-        // common path on every revisit of a cached commit.
-        //
-        // Computed HERE rather than in the worker, which is where it used to live: the
-        // spans it is derived from no longer travel with the rows, and this is the one
-        // side that has them. It costs nothing new — the same scan already ran here as
-        // `diff_fully_highlighted`, and it now answers with the file list instead of a
-        // bool the worker had to rediscover.
-        let t_pending = std::time::Instant::now();
-        let pending = pending_files(&self.diff_lines, &self.diff_spans, &self.diff_files);
-        let scan = t_pending.elapsed();
-        if scan > DIFF_INSTALL_SLOW {
-            // Bounded by the FILES on an uncoloured diff (each stops at its first
-            // uncoloured code row) and by the lines on a coloured one, so a slow scan
-            // here says which of the two the diff is — worth knowing before blaming the
-            // install beside it.
-            log::debug!(
-                "perf: pending-file scan {scan:?} over {} lines, {} files",
-                self.diff_lines.len(),
-                self.diff_files.len()
-            );
-        }
-        if pending.is_empty() {
-            self.highlight_priority = None;
-            return;
-        }
-        log::debug!(
-            "perf: async highlight spawned ({} lines)",
-            self.diff_lines.len()
-        );
-        // A pass is about to run: the band stands aside until it reports back.
-        self.highlight_settled = false;
-        // Tokenize off-thread, file-by-file, prioritising the files the render
-        // marks visible. The diff is already shown plain.
-        // Seed the window with where the view IS (or is about to be), not zeros.
-        // A zeroed window makes `pick_file` choose file 0 regardless, and the
-        // worker only corrects itself a whole chunk later — ~128ms of colouring
-        // the wrong end of the diff on a loaded machine, which is precisely the
-        // unstyled flash a cache hit of a part-highlighted diff shows. Everything
-        // needed is already here: prefer a pending `diff_scroll_to` (a same-oid
-        // rebuild's anchor, or a commit switch's restore, so where the view is
-        // about to land) over the live top row.
-        // Both in LINES — `VisibleRange::window` resolves them through
-        // `file_line_starts`, which is indexed by line.
+        // Where the view IS, or is about to be: a pending `diff_scroll_to` (a same-oid
+        // rebuild's anchor, or a commit switch's restore) over the live top row. In
+        // LINES — `VisibleRange::window` resolves them through `file_line_starts`.
         let top = self.pane_top_line(true);
         let rows = top..top + self.position.viewport().lines().max(1);
-        let priority = Arc::new(VisibleRange {
-            lo: AtomicUsize::new(0),
-            hi: AtomicUsize::new(0),
-            page_lo: AtomicUsize::new(0),
-            page_hi: AtomicUsize::new(0),
-        });
-        let window = VisibleRange::window(&self.file_line_starts, rows);
-        // Where the UI-thread fallback starts, should it come to that.
-        let first_file = window.lo;
-        priority.store(window);
-        self.highlight_priority = Some(Arc::clone(&priority));
+        let pass = match self.colour.begin(
+            &self.span_settings,
+            &self.diff_lines,
+            &self.diff_spans,
+            &self.diff_files,
+            &self.file_line_starts,
+            rows,
+        ) {
+            Begin::Idle => return,
+            Begin::Poll => {
+                ctx.request_repaint_after(POLL_TICK);
+                return;
+            }
+            Begin::Pass(pass) => pass,
+        };
+        let Pass {
+            hl,
+            generation,
+            pending,
+            priority,
+            first_file,
+        } = pass;
         // The hand-off: two refcount bumps and the pending list, whatever the diff's
         // size. The worker reads the rows while the UI writes spans, and those spans
         // live BESIDE the rows rather than inside them, so there is nothing to race and
         // nothing to copy. This used to hand over a clone of the whole diff — 12.02s of
         // a 12.07s frame at 76.5M lines, with the window already painted.
         let job = HighlightJob {
-            hl: Arc::clone(hl),
+            hl: Arc::clone(&hl),
             lines: Arc::clone(&self.diff_lines),
             files: Arc::clone(&self.diff_files),
             pending,
             generation,
-            current_gen: self.diff_generation.clone(),
+            current_gen: self.colour.generation().clone(),
             priority,
             tx: self.highlight_tx.clone(),
             ctx: ctx.clone(),
@@ -4613,14 +4453,16 @@ impl GitkApp {
             .is_err()
         {
             log::warn!("highlight thread spawn failed; highlighting on the UI thread");
-            self.highlight_priority = None;
+            // Done, synchronously — nothing will report for this pass, so say so here or
+            // the band waits on a worker that was never created.
+            self.colour.ran_inline();
             // Bounded to a frame loop's budget, from the file in view; what it does not
             // reach is left pending for a later pass — see `highlight_on_frame_loop`.
             let pass = highlight_on_frame_loop(
                 &self.diff_lines,
                 &mut self.diff_spans,
                 &self.diff_files,
-                hl,
+                &hl,
                 first_file,
             );
             log::debug!(
@@ -4628,9 +4470,6 @@ impl GitkApp {
                 pass.coloured,
                 pass.stopped
             );
-            // Done, synchronously — nothing will report for this pass, so say so here or
-            // the band waits on a worker that was never created.
-            self.highlight_settled = true;
         }
     }
 
@@ -4710,10 +4549,10 @@ impl GitkApp {
     /// by another worker.
     ///
     /// Best-effort throughout: a spawn failure just means a smaller pool, and no
-    /// highlighter just means every row warms `DiffOnly`.
-    fn dispatch_prefetch(&mut self, ctx: &egui::Context) {
+    /// highlighter (`hl`, `PaneColour::band`'s answer) just means every row warms
+    /// `DiffOnly`.
+    fn dispatch_prefetch(&mut self, ctx: &egui::Context, hl: Option<Arc<Highlighter>>) {
         let Some(sel) = self.selected else {
-            log::debug!("prefetch: skip — no commit selected");
             return;
         };
         // Each target carries its own pathspec, so --follow prefetches a pre-rename
@@ -4742,9 +4581,6 @@ impl GitkApp {
                 })
                 .collect()
         };
-        // Recorded even when nothing needs warming: the band IS covered, so re-aiming
-        // should wait until the view has moved off it, like any other dispatch.
-        self.prefetched_view = view;
         if targets.is_empty() {
             log::debug!("prefetch: skip — band already cached (or empty)");
             return;
@@ -4753,7 +4589,6 @@ impl GitkApp {
             "prefetch: dispatched {} rows around commit #{sel}",
             targets.len()
         );
-        let hl = self.highlighter.clone();
         // Hands the band to the pool that already exists, replacing whatever it was
         // working through. No threads are created here — that is the whole point: the
         // previous shape spawned a pool per dispatch, and overlapping dispatches
@@ -5141,7 +4976,7 @@ impl GitkApp {
             // applied is lost — `order_files` moves each row's spans with it — so the
             // worker `ensure_diff_highlighted` restarts next frame re-tokenizes only
             // what `pending_files` still lists.
-            self.invalidate_diff_highlight();
+            self.colour.content_changed();
             // The emphasis is dropped rather than moved, being the cheap half: it
             // covers one viewport and `ensure_visible_word_emphasis` refills it on the
             // next frame, where the spans it sits beside cost seconds to recompute.
@@ -6971,35 +6806,13 @@ impl GitkApp {
                     // nothing — and it needs no counterpart for the in-flight warms the
                     // clear could not reach, which is what `span_gen` existed to do.
                     self.set_span_settings(new_spans);
-                    // If syntax was just turned off, drop any in-flight prewarm
-                    // receiver: it would otherwise linger as a dead channel, and
-                    // on re-enable a still-warming thread could leave the diff
-                    // plain (the Empty branch returns and the thread's single
-                    // request_repaint already fired). Re-enabling then takes the
-                    // synchronous build path.
-                    if !self.span_settings.enabled {
-                        self.prewarm_rx = None;
-                    }
-                    // Refresh the theme-derived palette (used by the syntax-off
-                    // render and as the pre-highlighter fallback) and rebuild
-                    // the highlighter for the new theme. When a highlighter
-                    // exists, take the palette from its rebuild so the theme
-                    // blob is loaded once, not twice; a new Arc leaves any
-                    // in-flight worker holding the old one valid.
-                    if let Some(old_hl) = self.highlighter.take() {
-                        let new_hl = old_hl.reconfigured(
-                            self.span_settings.theme,
-                            self.span_settings.diff_bg,
-                            &self.span_settings.languages,
-                        );
-                        self.diff_palette = new_hl.palette().clone();
-                        self.highlighter = Some(Arc::new(new_hl));
-                    } else {
-                        self.diff_palette = highlight::palette_for(
-                            self.span_settings.theme,
-                            self.span_settings.diff_bg,
-                        );
-                    }
+                    // The highlighter rebuilt for the new theme (kept with syntax off,
+                    // so turning it back on is free) and the palette the render uses —
+                    // taken from that rebuild where there is one, so the theme blob is
+                    // loaded once. A new Arc leaves any in-flight worker holding the old
+                    // one valid. Also supersedes every pass in flight, so old-theme spans
+                    // still queued are dropped rather than applied for a frame.
+                    self.diff_palette = self.colour.span_changed(&self.span_settings);
                     // Re-highlight the visible diff under the new settings.
                     // Reset live spans to None so the worker re-colours every
                     // file (the skip-done filter would otherwise keep the old
@@ -7014,9 +6827,6 @@ impl GitkApp {
                     // diff keeps the settings it was built with, which are not
                     // `diff_settings` while a toolbar rebuild is still in flight.
                     self.pane.respan_shown(&self.key_basis());
-                    // Bumps the generation so an in-flight old-theme worker's
-                    // queued spans are dropped, not applied for a frame.
-                    self.invalidate_diff_highlight();
                 }
                 // show_stats changes the diff DATA (the stat lines appear or
                 // vanish), so a change to it needs a full rebuild, not just a
@@ -7087,9 +6897,7 @@ impl GitkApp {
         // worker was spawned).
         while let Ok(msg) = self.highlight_rx.try_recv() {
             match msg {
-                HighlightMsg::Batch { generation, lines }
-                    if self.diff_generation.is_current(generation) =>
-                {
+                HighlightMsg::Batch { generation, lines } if self.colour.accepts(generation) => {
                     for (i, spans) in lines {
                         // `set` drops a row past the end, which is what `get_mut` did
                         // here before: a batch is computed against a snapshot and can
@@ -7101,12 +6909,8 @@ impl GitkApp {
                 // ended: nothing more is competing with the band. A superseded pass's
                 // `Settled` is dropped by the same generation check that drops its
                 // batches — the pass that superseded it is the one still running.
-                HighlightMsg::Settled { generation }
-                    if self.diff_generation.is_current(generation) =>
-                {
-                    self.highlight_settled = true;
-                }
-                _ => {}
+                HighlightMsg::Settled { generation } => self.colour.pass_ended(generation),
+                HighlightMsg::Batch { .. } => {}
             }
         }
         self.ensure_diff_highlighted(ctx);
@@ -7147,33 +6951,21 @@ impl GitkApp {
         // No longer gated on syntax being enabled: a `DiffOnly` row needs no
         // highlighter, so with `[diff] syntax = false` — where nothing was prefetched
         // at all before — every row now warms diff-only.
-        let current_gen = self.diff_generation.current();
-        let settled_diff_unwarmed = self.prefetched_gen != current_gen;
-        let scrolled_off_band = view_moved_enough(&self.prefetched_view, &self.commit_view_range);
         // Where the reader is NOW, every frame: the tokenizer ranks its queue against it,
         // and a dispatch only runs when the band needs re-aiming — arrow-keying within an
         // already-warm band submits nothing.
         if let (Some(pool), Some(sel)) = (&self.prefetch_pool, self.selected) {
             pool.aim(prefetch_anchor(sel, &self.commit_view_range));
         }
-        if settled_diff_unwarmed || scrolled_off_band {
-            // Still never compete with the foreground diff's own colouring: the reader
-            // is looking at that, not at a row they might scroll to. With syntax OFF
-            // there is no colouring to compete with — and no pass is ever started, so
-            // the question is not asked in that mode at all.
-            //
-            // `highlight_settled` is reported by the pass rather than derived from the
-            // diff, so both triggers can ask on every frame for nothing. It used to be
-            // an O(lines) scan behind a per-generation memo, because the scroll trigger
-            // stays true for every frame until a dispatch actually succeeds.
-            let syntax = self.span_settings.enabled;
-            let have_highlighter = self.highlighter.is_some();
-            if !self.awaiting_first_diff()
-                && band_warmable(syntax, have_highlighter, self.highlight_settled)
-            {
-                self.prefetched_gen = current_gen;
-                self.dispatch_prefetch(ctx);
-            }
+        // Once per settled diff, and again whenever the view has scrolled half a window
+        // off the last dispatch — never competing with the pane's own colour pass. See
+        // `PaneColour::band`.
+        let awaiting = self.awaiting_first_diff();
+        if let Some(band) =
+            self.colour
+                .band(&self.commit_view_range, awaiting, self.selected.is_some())
+        {
+            self.dispatch_prefetch(ctx, band.highlighter);
         }
     }
 
@@ -7702,9 +7494,7 @@ impl eframe::App for GitkApp {
                     // with syntax off use the theme palette directly.
                     let syntax = self.span_settings.enabled;
                     let render_palette = if syntax {
-                        self.highlighter
-                            .as_ref()
-                            .map_or(&self.diff_palette, |h| h.palette())
+                        self.colour.palette().unwrap_or(&self.diff_palette)
                     } else {
                         &self.diff_palette
                     };
@@ -7712,7 +7502,7 @@ impl eframe::App for GitkApp {
                     let spans = &self.diff_spans;
                     let emphasis = &self.diff_emphasis;
                     let starts = &self.file_line_starts;
-                    let priority = self.highlight_priority.as_ref();
+                    let priority = self.colour.priority();
                     let word_diff = self.word_diff;
                     let viewport = Arc::clone(self.position.viewport());
                     let map = diff_view.map;
@@ -8192,6 +7982,7 @@ mod tests {
     use crate::diff_highlight::{file_fully_highlighted, pending_files};
     use crate::history::{SeekMiss, load_commits};
     use crate::history_loader::ShaReveal;
+    use crate::prefetch::view_moved_enough;
     use crate::test_repo::{
         commit_file, commit_index, commit_rename, rename_file, temp_repo, write_commit_graph,
     };
@@ -10858,26 +10649,6 @@ mod tests {
         );
     }
 
-    /// An install that swapped the diff on screen holds the prefetch band shut until
-    /// `ensure_diff_highlighted` has looked at it; one that kept the identical on-screen
-    /// copy leaves nothing for that call to look at, so it must not shut the band, which
-    /// nothing would then reopen.
-    #[test]
-    fn an_install_unsettles_colouring_only_when_the_new_diff_awaits_its_colour_pass() {
-        assert!(
-            !band_warmable(true, true, settled_after_install(true, true)),
-            "a swapped-in diff: the band waits for its colour pass"
-        );
-        assert!(
-            band_warmable(true, true, settled_after_install(true, false)),
-            "the on-screen copy kept: the band stays open"
-        );
-        assert!(
-            !settled_after_install(false, false),
-            "a pass already running keeps the band shut"
-        );
-    }
-
     /// A real app over `repo`, its history walked and no frame run, so nothing has
     /// been dispatched: what a test then does is the only thing that happens.
     fn idle_app(dir: &tempfile::TempDir) -> HeadlessApp {
@@ -10923,12 +10694,12 @@ mod tests {
         let mut h = idle_app(&dir);
         let app = &mut h.app;
         app.foreground = None;
-        app.highlight_settled = true;
+        assert!(app.colour.settled(), "control: nothing is colouring");
         app.selected = Some(app.commit_index_by_oid[&tip]);
         app.load_selected_diff();
         assert!(app.pane.shown().is_some_and(|k| k.oid == tip), "installed");
         assert!(
-            !app.highlight_settled,
+            !app.colour.settled(),
             "the band waits for the new diff's colour pass"
         );
     }
@@ -10964,13 +10735,11 @@ mod tests {
         let mut h = idle_app(&dir);
         let app = &mut h.app;
         app.highlight_service = None;
-        app.highlighter = Some(Arc::new(highlight::test_highlighter()));
+        app.colour
+            .set_highlighter(Arc::new(highlight::test_highlighter()));
         let data = built_diff(&repo, app, tip);
         app.set_diff_content(data);
-        assert!(
-            app.diff_needs_highlight,
-            "control: the install asks for a pass"
-        );
+        assert!(app.colour.needs(), "control: the install asks for a pass");
 
         let ctx = egui::Context::default();
         let t = std::time::Instant::now();
@@ -10990,7 +10759,7 @@ mod tests {
             "the rest is left pending for a later pass, not tokenized on this frame"
         );
         assert!(
-            app.highlight_settled && !app.diff_needs_highlight,
+            app.colour.settled() && !app.colour.needs(),
             "no worker will report this pass's end, so it is settled here"
         );
     }

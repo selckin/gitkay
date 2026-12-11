@@ -2522,9 +2522,10 @@ fn warm_row(
     // A row is coloured only if it is BOTH near enough to be worth colouring and small
     // enough to be worth colouring. `WarmDepth` answers the first — "would an arrow key
     // land here" says nothing about what the pass costs — so an oversized row is
-    // downgraded here however near the view it is. With syntax off there is no
-    // highlighter at all and every row takes the same path;
-    // `ensure_diff_highlighted` colours the landing screenful on demand regardless.
+    // downgraded here however near the view it is. With syntax off the band is handed
+    // no highlighter (`PaneColour::band`, through `job_highlighter`), so every row takes
+    // the same path; `ensure_diff_highlighted` colours the landing screenful on demand
+    // regardless.
     // The commit list's numbers, BEFORE the colour rather than after it.
     //
     // They are a sum over the `FileEntry` list already in hand, and they are complete

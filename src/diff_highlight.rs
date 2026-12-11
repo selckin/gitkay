@@ -83,7 +83,7 @@ const HIGHLIGHT_LINE_BUDGET: usize = 2_000_000;
 /// varies by more than twenty times. Measured on the 76.5M-line repo: 2M lines of
 /// `.oml`/xml/csv data took **140s** at ~70µs a line, where plain text runs at ~3µs and
 /// would have spent under seven seconds on the same 2M. A pass that long is also
-/// felt elsewhere — `band_warmable` holds the prefetch band back for as long as the
+/// felt elsewhere — `PaneColour::band` holds the prefetch band back for as long as the
 /// foreground diff is colouring, deliberately, so the band sat idle for those 140s.
 ///
 /// Twenty seconds is longer than any diff a person reads end to end needs (a
@@ -126,7 +126,7 @@ pub enum HighlightMsg {
     /// scanning the diff for an uncoloured row (`diff_fully_highlighted`). That
     /// inference stopped working the moment a pass could deliberately stop short of the
     /// whole diff: the scan would answer "still colouring" forever, and
-    /// `band_warmable` waits on it, so the prefetch band would stay shut for as long as
+    /// `PaneColour::band` waits on it, so the prefetch band would stay shut for as long as
     /// the diff was displayed. Reported rather than inferred, it is also O(1) instead of
     /// O(lines) — and the memo that existed to keep that scan off the frame loop is gone
     /// with it.
@@ -135,7 +135,7 @@ pub enum HighlightMsg {
 
 /// Reports a pass's end however it ends, including a panic inside syntect — the same
 /// rule the diff-load workers keep ("every exit reports"), and for the same reason: the
-/// UI's `highlight_settled` is what the prefetch band waits on, so a silent exit costs
+/// pane's settled state (`PaneColour`) is what the prefetch band waits on, so a silent exit costs
 /// the band for as long as the diff is displayed.
 struct SettleOnExit {
     generation: u64,
@@ -570,40 +570,6 @@ pub fn file_fully_highlighted(
     // install (`pending_files`), so it must neither touch the text nor step to `start`.
     let end = end.min(lines.len());
     (start.min(end)..end).all(|i| !lines.kind(i).is_code() || spans.is_set(i))
-}
-
-/// May the band be warmed this frame?
-///
-/// With syntax off there is nothing to wait for and nothing to compete with, so every
-/// row warms `DiffOnly` immediately.
-///
-/// With syntax ON, two things must hold, and the FIRST one is the one that is easy to
-/// miss. A warm needs a `Highlighter` to hand the worker: without one every row lands
-/// `DiffOnly` however near the selection it is, and the entry is **sticky** — later
-/// dispatches skip it via `diff_cache.contains`, so it stays uncoloured for the session
-/// and each visit pays on-demand tokenizing. That is precisely what the startup band
-/// used to get. `GitkApp` has no highlighter until `ensure_diff_highlighted` collects
-/// the prewarmed one, which needs a diff to have arrived; the first dispatch fires
-/// before that, off the scroll trigger, because `prefetched_view` starts empty. And it
-/// gets past the settled check because `highlight_settled` is **true over an empty
-/// pane** — no diff, so no pass to be running — and so reads "nothing left to colour"
-/// at the one moment it means "there is no diff yet". Measured: 25 rows warmed
-/// uncoloured at startup, the eight heavy ones after 11.5s of building each.
-///
-/// Waiting costs a few tens of milliseconds of cold band once; dispatching early costs
-/// those rows their colour for the session. `ensure_diff_highlighted` runs earlier in
-/// the same frame as the drains, so the wait ends on the frame the first diff installs.
-///
-/// Then the usual rule: never compete with the foreground diff's own colouring — the
-/// reader is looking at that, not at a row they might scroll to. `settled` is the UI's
-/// `highlight_settled`, which the running pass reports (`HighlightMsg::Settled`) rather
-/// than anything deriving by scanning the diff — a pass that stops at its budget leaves
-/// rows uncoloured on purpose, and a scan would read that as "still colouring" forever.
-pub const fn band_warmable(syntax_enabled: bool, have_highlighter: bool, settled: bool) -> bool {
-    if !syntax_enabled {
-        return true;
-    }
-    have_highlighter && settled
 }
 
 /// File ranges `(file_index, start, end)` that still need highlighting: every
@@ -1453,33 +1419,10 @@ mod tests {
         );
     }
 
-    /// A band is never warmed before there is a highlighter to warm it with.
-    ///
-    /// The entries are sticky: a row cached `DiffOnly` is skipped by every later
-    /// dispatch (`diff_cache.contains`), so dispatching one frame early costs those rows
-    /// their colour for the whole session. At startup this fired for the entire band,
-    /// because the scroll trigger goes off before the first diff has arrived and
-    /// `highlight_settled` is true over the empty pane it leaves behind.
-    #[test]
-    fn a_band_is_not_warmed_before_it_can_be_coloured() {
-        assert!(
-            !band_warmable(true, false, true),
-            "no highlighter yet ⇒ wait, even though nothing is left to colour"
-        );
-        assert!(
-            band_warmable(true, true, true),
-            "highlighter present and the foreground is settled ⇒ warm"
-        );
-        assert!(
-            !band_warmable(true, true, false),
-            "and never while the foreground diff is still colouring"
-        );
-    }
-
     /// A pass reports its end however it ends — here, superseded before it colours
     /// anything, which is the exit that sends no batch to infer it from.
     ///
-    /// `highlight_settled` is a reported fact now rather than a scan of the diff, so a
+    /// The pane's settled state is a reported fact now rather than a scan of the diff, so a
     /// silent exit is not a lost frame: the prefetch band waits on that message and
     /// would stay shut for as long as the diff is displayed. The `SettleOnExit` guard is
     /// what makes it hold for the panicking exit too, which cannot be provoked here
@@ -1516,16 +1459,6 @@ mod tests {
             matches!(msgs.as_slice(), [HighlightMsg::Settled { generation }] if *generation == stale),
             "a superseded pass must report its end and colour nothing"
         );
-    }
-
-    /// With syntax off there is no highlighter to wait for and no colouring to compete
-    /// with, so every row warms `DiffOnly` at once — the mode where nothing was
-    /// prefetched at all before. Neither of the other two facts can hold it back: with
-    /// syntax off no pass is ever started, so `settled` would be answering about a diff
-    /// nobody is colouring.
-    #[test]
-    fn syntax_off_warms_without_asking_about_colour() {
-        assert!(band_warmable(false, false, false));
     }
 
     /// The rotation the pre-highlight pass walks: the anchored file, then the
