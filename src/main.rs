@@ -5444,9 +5444,7 @@ impl GitkApp {
             self.diff_context_scroll = 0.0;
         }
         if self.diff_settings != before {
-            if let Some(invalidated) = self.stats.settings_changed(self.diff_settings) {
-                invalidated.clear_queue(self.prefetch_pool.as_ref());
-            }
+            self.diff_settings_changed();
             // A wheel step is one of a burst, and every step but the last names a
             // width the reader is scrolling past — so the patch is rebuilt once the
             // wheel stops (see `DIFF_LOAD_DEBOUNCE`). The number in the cell reads
@@ -5770,9 +5768,8 @@ impl GitkApp {
             reaper::dispose_all(self.diff_cache.retain_keys(|_| false));
             // The commit-list column is the third cache holding the old driver's
             // answers (see `StatsLedger::drivers_changed`).
-            self.stats
-                .drivers_changed()
-                .clear_queue(self.prefetch_pool.as_ref());
+            let invalidated = self.stats.drivers_changed();
+            self.clear_stats_queue(Some(invalidated));
             if let Some(pool) = &self.prefetch_pool {
                 pool.drivers_changed();
             }
@@ -5962,6 +5959,21 @@ impl GitkApp {
     ///   once, under it.
     ///
     /// At most one of a re-diff and a re-lay runs: a re-diff lays the pane out anyway.
+    /// Drop the pool's queued stats jobs if the ledger says their question changed.
+    fn clear_stats_queue(&self, invalidated: Option<stats_ledger::Invalidated>) {
+        if let Some(invalidated) = invalidated {
+            invalidated.clear_queue(self.prefetch_pool.as_ref());
+        }
+    }
+
+    /// `diff_settings` was just assigned: tell the ledger, clearing what it invalidates.
+    /// The re-diff stays the caller's (the toolbar defers a wheel step; the reload
+    /// orders it after the re-lay).
+    fn diff_settings_changed(&mut self) {
+        let invalidated = self.stats.settings_changed(self.diff_settings);
+        self.clear_stats_queue(invalidated);
+    }
+
     fn apply_reload(&mut self, reload: Reload, ctx: &egui::Context) {
         let Reload {
             fonts,
@@ -6034,17 +6046,14 @@ impl GitkApp {
             // `show_stats` and `textconv` change the diff DATA, so a change needs a
             // rebuild under the new value: assigned first, the new key misses.
             self.diff_settings = settings;
-            if let Some(invalidated) = self.stats.settings_changed(settings) {
-                invalidated.clear_queue(self.prefetch_pool.as_ref());
-            }
+            self.diff_settings_changed();
         }
         if let Some(column) = commit_list {
             // Config owns the column's shape; what switching it off or turning
             // `line_count` on means for the numbers is `StatsLedger::configure`'s.
             self.commit_list_cfg = column;
-            if let Some(invalidated) = self.stats.configure(column) {
-                invalidated.clear_queue(self.prefetch_pool.as_ref());
-            }
+            let invalidated = self.stats.configure(column);
+            self.clear_stats_queue(invalidated);
         }
         // The file-list layout is render-only: it decides the order files are read in,
         // in both the sidebar and the pane, but changes no diff data — which is why it
