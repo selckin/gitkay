@@ -5950,15 +5950,6 @@ impl GitkApp {
         }
     }
 
-    /// Carry out a reload plan. Each step runs only for what moved, in this order, and
-    /// two of the orderings are load-bearing:
-    ///
-    /// - the span settings are assigned before the shown diff is re-keyed, so it is
-    ///   re-keyed under the NEW ones;
-    /// - the file layout is assigned before the re-diff, so the new diff is laid out
-    ///   once, under it.
-    ///
-    /// At most one of a re-diff and a re-lay runs: a re-diff lays the pane out anyway.
     /// Drop the pool's queued stats jobs if the ledger says their question changed.
     fn clear_stats_queue(&self, invalidated: Option<stats_ledger::Invalidated>) {
         if let Some(invalidated) = invalidated {
@@ -5974,6 +5965,15 @@ impl GitkApp {
         self.clear_stats_queue(invalidated);
     }
 
+    /// Carry out a reload plan. Each step runs only for what moved, in this order, and
+    /// two of the orderings are load-bearing:
+    ///
+    /// - the span settings are assigned before the shown diff is re-keyed, so it is
+    ///   re-keyed under the NEW ones;
+    /// - the file layout is assigned before the re-diff, so the new diff is laid out
+    ///   once, under it.
+    ///
+    /// At most one of a re-diff and a re-lay runs: a re-diff lays the pane out anyway.
     fn apply_reload(&mut self, reload: Reload, ctx: &egui::Context) {
         let Reload {
             fonts,
