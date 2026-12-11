@@ -484,6 +484,12 @@ even encoded — and the budget-and-temp-sweep pruner),
 `ArenaWriter` writing into chunks of at most `CHUNK_CAP`, the sealed `TextArena`, and
 the 20 B `Row` holding chunk, offset, length and tab count; see the row representation
 above),
+`src/diff/worktree.rs` (the two virtual rows' git diffs and builders: the working tree
+against the index — `worktree_git_diff`, the one definition the pane, the stats column
+and the cost probe share, the listing it is taken off and the untracked tally under its
+budget, `worktree_has_changes` for the row's existence, `worktree_tracked_diff` for the
+Stage write — and the index against HEAD, `staged_git_diff` / `staged_diff_against`;
+see **Write actions** for the untracked rules),
 `src/diff/emphasis.rs` (the word-diff DRIVER, `emphasize_rows`: which rows of a built
 diff get emphasis, when and at what cost — change blocks, the window the pane asks
 about, the pass budget `MAX_PASS_CELLS` — beside `word_diff`, which aligns text and
@@ -2612,7 +2618,9 @@ The invariants:
 
 Each module carries its own `#[cfg(test)]` suite: `config` (TOML parsing +
 clamping), `highlight` (theme/palette resolution), `cli` (rev-vs-path
-classification + pathspec/title helpers), `emphasis` (word-diff laziness by window, block alignment and its
+classification + pathspec/title helpers), `worktree` (untracked files listed whole and ignored ones skipped, a path filter
+reaching into a new directory off one listing, a nested repository, both budgets and
+the walk limit, ignored-only directories, `status.showUntrackedFiles = no`), `emphasis` (word-diff laziness by window, block alignment and its
 fallback to pairs, the pass budget), `diff` (line/file lookups, content hashing, the progress a build reports as it goes — a
 control asserting the sink is untouched beforehand, since a `BuildEnv` dropped
 anywhere in the pipeline would leave the placeholder frozen at its defaults rather
