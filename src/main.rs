@@ -8330,11 +8330,7 @@ mod tests {
     /// a blank gap where one would have been.
     #[test]
     fn stats_cell_count_follows_the_config() {
-        let cfg = |file_count, line_count| config::CommitListSection {
-            file_count,
-            line_count,
-            ..Default::default()
-        };
+        let cfg = stats_ledger::tests::cfg;
         assert_eq!(stats_cell_count(cfg(true, true)), 3);
         assert_eq!(stats_cell_count(cfg(true, false)), 1);
         // The line counts are a pair: `+n` and `-n` are separate cells, so a

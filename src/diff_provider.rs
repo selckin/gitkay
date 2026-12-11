@@ -262,7 +262,6 @@ mod tests {
     /// Two assertions, because the second is what stops the failure being cached.
     #[test]
     fn build_or_load_never_stores_a_diff_whose_textconv_failed() {
-        use crate::diff_store::{DiffStore, StoreContext};
         use crate::test_repo::{commit_bytes, write_driver};
         let (_d, repo) = temp_repo();
         write_driver(&repo, "gktest", "/bin/false", false, "*.zip");
@@ -285,12 +284,7 @@ mod tests {
             "an incomplete diff is not a faithful answer"
         );
 
-        let store_dir = tempfile::tempdir().unwrap();
-        let store = DiffStore::at(
-            store_dir.path().to_path_buf(),
-            StoreContext::of(&repo).expect("hashable"),
-            std::time::Duration::ZERO,
-        );
+        let (store_dir, store) = crate::diff_store::tests::temp_store(&repo);
         build_or_load(
             Some(&store),
             &repo,
@@ -374,15 +368,9 @@ mod tests {
         let root_oid = commit_file(&repo, "a.rs", "one\n", "one");
         let child = commit_file(&repo, "a.rs", "two\n", "two");
         let s = probe_settings();
-        let ctx = StoreContext::of(&repo).expect("hashable");
 
         // A root commit has no parent legitimately — it must still be stored.
-        let store_dir = tempfile::tempdir().unwrap();
-        let store = DiffStore::at(
-            store_dir.path().to_path_buf(),
-            ctx,
-            std::time::Duration::ZERO,
-        );
+        let (store_dir, store) = crate::diff_store::tests::temp_store(&repo);
         build_or_load(
             Some(&store),
             &repo,
@@ -517,7 +505,6 @@ mod tests {
     /// off the raw body shows; and a store published into the slot is the one written.
     #[test]
     fn the_provider_runs_the_drivers_its_settings_ask_for_and_writes_its_store() {
-        use crate::diff_store::StoreContext;
         use crate::test_repo::{commit_bytes, driver_script, write_driver};
         let (d, repo) = temp_repo();
         let conv = driver_script(d.path(), "conv.sh", "echo CONVERTED-$(wc -c < \"$1\")\n");
@@ -554,17 +541,8 @@ mod tests {
             "control: still a diff"
         );
 
-        let store_dir = tempfile::tempdir().unwrap();
-        assert!(
-            provider
-                .store
-                .set(DiffStore::at(
-                    store_dir.path().to_path_buf(),
-                    StoreContext::of(&repo).expect("hashable"),
-                    std::time::Duration::ZERO,
-                ))
-                .is_ok()
-        );
+        let (store_dir, store) = crate::diff_store::tests::temp_store(&repo);
+        assert!(provider.store.set(store).is_ok());
         let _ = provider.build_or_load(&repo, &scope, on, None, None);
         assert_eq!(std::fs::read_dir(store_dir.path()).unwrap().count(), 1);
     }

@@ -525,13 +525,13 @@ fn stats_satisfy(entry: Option<&Option<CommitStats>>, want: StatsWant) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::diff::{DiffSource, LineStats, oid_staged, oid_uncommitted};
     use crate::prefetch::warm_band;
     use crate::tests::{ci, ds, oid};
 
-    fn cfg(file_count: bool, line_count: bool) -> CommitListSection {
+    pub fn cfg(file_count: bool, line_count: bool) -> CommitListSection {
         CommitListSection {
             file_count,
             line_count,

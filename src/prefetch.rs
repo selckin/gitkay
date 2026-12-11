@@ -3757,12 +3757,7 @@ pub mod tests {
 
     /// A store with this repo's context, so a stats job can find an entry in it.
     fn deps_with_store(repo: &Repository) -> (tempfile::TempDir, DiffProvider) {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let store = crate::diff_store::DiffStore::at(
-            dir.path().to_path_buf(),
-            crate::diff_store::StoreContext::of(repo).expect("hashable"),
-            std::time::Duration::ZERO,
-        );
+        let (dir, store) = crate::diff_store::tests::temp_store(repo);
         let deps = DiffProvider::default();
         assert!(deps.store.set(store).is_ok());
         (dir, deps)
@@ -4001,11 +3996,7 @@ pub mod tests {
         // it is what pinned `dispatch_commit_stats` in its visible-rows phase and
         // re-ran this row's whole worktree diff on every landing result.
         let mut ledger = StatsLedger::new(
-            crate::config::CommitListSection {
-                file_count: true,
-                line_count: true,
-                ..Default::default()
-            },
+            crate::stats_ledger::tests::cfg(true, true),
             job(true).settings,
             Arc::default(),
         );

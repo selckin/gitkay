@@ -1200,7 +1200,7 @@ pub fn prune(root: &Path, budget: u64) {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::diff::BuildEnv;
     use crate::diff::{DiffData, DiffLine, FileEntry, LineKind};
@@ -2088,7 +2088,7 @@ mod tests {
         assert_eq!(store.drivers(), 42);
     }
 
-    fn temp_store(repo: &git2::Repository) -> (tempfile::TempDir, DiffStore) {
+    pub fn temp_store(repo: &git2::Repository) -> (tempfile::TempDir, DiffStore) {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = DiffStore::at(
             dir.path().to_path_buf(),
