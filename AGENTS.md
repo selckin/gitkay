@@ -484,6 +484,11 @@ even encoded — and the budget-and-temp-sweep pruner),
 `ArenaWriter` writing into chunks of at most `CHUNK_CAP`, the sealed `TextArena`, and
 the 20 B `Row` holding chunk, offset, length and tab count; see the row representation
 above),
+`src/diff/cost.rs` (what a row's diff will cost to build: `RowCostProbe`, measured
+off the odb headers before a build (`probe_row_cost`, `probe_deltas`) and read back off
+the pass's own sizes after one (`from_built_sizes`), `measured_row_diff` for the stats
+job, `BLOB_HOLD_MULTIPLE` and `parallel_ceiling` — see **Startup & timing** for why cost
+tracks bytes),
 `src/diff/worktree.rs` (the two virtual rows' git diffs and builders: the working tree
 against the index — `worktree_git_diff`, the one definition the pane, the stats column
 and the cost probe share, the listing it is taken off and the untracked tally under its
@@ -2618,7 +2623,9 @@ The invariants:
 
 Each module carries its own `#[cfg(test)]` suite: `config` (TOML parsing +
 clamping), `highlight` (theme/palette resolution), `cli` (rev-vs-path
-classification + pathspec/title helpers), `worktree` (untracked files listed whole and ignored ones skipped, a path filter
+classification + pathspec/title helpers), `cost` (the probe reporting blobs and not patches, totals across files, one-sided
+and driven deltas, the worktree side of an uncommitted delta charged at its `stat` size,
+the built sizes agreeing with the probe's, and measuring a row not moving its numbers), `worktree` (untracked files listed whole and ignored ones skipped, a path filter
 reaching into a new directory off one listing, a nested repository, both budgets and
 the walk limit, ignored-only directories, `status.showUntrackedFiles = no`), `emphasis` (word-diff laziness by window, block alignment and its
 fallback to pairs, the pass budget), `diff` (line/file lookups, content hashing, the progress a build reports as it goes — a
