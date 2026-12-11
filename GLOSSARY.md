@@ -9,6 +9,10 @@ below. These are the names its parts go by.
 The lower pane, showing the selected row's diff beside its file list.
 _Avoid_: diff view, patch view
 
+**Shown diff**:
+The diff the **diff pane** displays, together with the file list laid out from it.
+_Avoid_: displayed diff, current diff, diff content
+
 **Wait**:
 The **diff pane** expecting a diff it does not show yet. A selection arms it; an
 install, a failure, or the reader moving on ends it.
