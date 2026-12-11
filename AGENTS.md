@@ -100,163 +100,114 @@ cp target/release/gitkay ~/.local/bin/   # install
 
 ## CI & Release
 
-- CI (`.github/workflows/ci.yml`): push/PR to master → release build, tests,
-  then the clippy gate above.
-  **The tests run in the DEV profile, deliberately, though the build beside them
-  is release.** There is no `[profile.release]` in `Cargo.toml`, so release means
-  `debug-assertions = false` and `overflow-checks = false`: run the suite there
-  and every `debug_assert!` is compiled out — including the two guarding
-  `layout_graph`'s pipe invariants, which is exactly the regression that suite
-  exists to catch — and every integer overflow in tested code wraps silently
-  instead of panicking. CI ran `cargo test --release` for a while and had neither.
-  The shipped configuration is still covered: `release.yml` runs the same tests
-  under `--release` on both targets at tag time, as do `packaging/gitkay.spec`'s
-  `%check`, `PKGBUILD`'s `check()` and `debian/rules`. Those verify the artifact;
-  CI is the gate that has to hold the assertions. Note `./build.sh` runs no tests
-  at all, so CI is the only place either profile's suite runs automatically.
-- Release (`.github/workflows/release.yml`): **Actions ▸ Release ▸ Run workflow**
-  with a version, or a hand-pushed `vMAJOR.MINOR.PATCH` tag — two entry points
-  into one pipeline, which is why the version a job builds comes from the
-  `version` job's outputs and never from `github.ref_name`. Either way it builds
-  x86_64 + aarch64 Linux tarballs, repacks the x86_64 binary into an RPM and a
-  deb, and uploads all four to the GitHub release.
-  **The two repacks are `packaging/build-rpm.sh` and `packaging/build-deb.sh`,
-  not the workflow.** They are still deliberately distinct from the source-build
-  files (`rpmbuild` over `gitkay.spec`, `dpkg-buildpackage` over `debian/`,
-  `PKGBUILD`) — a prebuilt binary wrapped in a package has no `%build`, no
-  `%check` and no `BuildRequires` — but the metadata around it is **read** from
-  those files rather than restated: Summary, License, URL and `%description`
-  out of `packaging/gitkay.spec`, Section, Priority, Maintainer, Homepage and
-  Description out of `packaging/debian/control`. So there is nothing left to
-  keep in sync, and both can be run and their output inspected without pushing
-  a tag, which is what a YAML heredoc could never offer.
-  Neither repack gets its dependencies for free, and both used to declare
-  **none**, so the package installed onto a system missing the libraries and
-  failed at launch instead of at install. The deb computes `Depends` with
-  `dpkg-shlibdeps` off the actual ELF and **dies** rather than shipping an
-  empty one; the RPM leaves rpm's auto-requires on (no `AutoReq: no`), whose
-  SONAME requires resolve on any target distro.
-  **Reading the ELF is not enough, and that half was once missing from all four
-  packaging files.** winit/glutin/wayland-sys **dlopen** everything
-  windowing-related, so the binary's `NEEDED` entries are just glibc and libgcc
-  — `dpkg-shlibdeps` and rpm's auto-requires both compute a dependency list
-  that omits Wayland, EGL and xkbcommon entirely, and the package installs
-  cleanly on a minimal desktop and aborts at launch on
-  `dlopen("libxkbcommon.so.0")`. That is the same failure the paragraph above
-  describes, arriving by a route neither generator can see, so the sonames the
-  binary actually names (`strings target/release/gitkay`) are stated by hand —
-  and now in **two** places rather than four, the repack scripts having become
-  readers of `packaging/gitkay.spec` and `packaging/debian/control` instead of
-  second copies of them. An empty result from that reading is a **refusal**, not
-  a package with fewer dependencies: it means the parser stopped early, and the
-  package it would produce is precisely the one that installs and then aborts.
-  Wayland + EGL +
-  xkbcommon are `Depends`/`Requires`; the X11 set is the fallback backend and is
-  `Recommends`, so a Wayland-only system is not made to pull it in. So is
-  `libfontconfig.so.1`, which egui 0.37's `system_fonts` (eframe default, via
-  `fontique`) dlopens to fill glyphs the configured fonts lack — without it the
-  fallback finds nothing and every other glyph renders as before. The two
-  lists cannot be collapsed into one, which is why this is two and not one: the
-  rpm side states **sonames**, not package names — those differ per distro
-  (`libwayland-client` on Fedora, `libwayland-client0` on openSUSE) while every
-  rpm distro's auto-PROVIDES emits the soname — and hardcodes the `()(64bit)`
-  suffix, which is part of the provide's name on a 64-bit build and has no macro
-  that renders both widths correctly.
-- **Versioning: this fork numbers from 0.0.1, below the original project's 1.x
-  line.** The version lives in five places that must move together —
-  `Cargo.toml`, `Cargo.lock`, `packaging/gitkay.spec`, `packaging/PKGBUILD`,
-  `packaging/debian/changelog`. **Never edit them by hand:**
-  `./packaging/set-version.sh <version>` rewrites all five (and generates both
-  changelog entries from the commit subjects since the previous tag, so the two
-  formats cannot tell different stories). **The release workflow's dispatch path
-  runs that script itself**, commits what it wrote and pushes it, so cutting a
-  release is one button and the bump cannot be the step that was forgotten;
-  running the script by hand, committing and tagging is still supported and is
-  what the tag trigger is for. `Cargo.lock` is
-  in that list because it pins `gitkay`'s own version: bump `Cargo.toml` alone
-  and every `--locked` build fails, which is why "just `sed` it in CI" does not
-  work. It is also the reason the `version` job carries a toolchain and a
-  `cargo fetch` that no other step there needs: `Cargo.lock` is rewritten by
-  `cargo update -p gitkay --offline`, and offline resolution reads the registry
-  INDEX cache — empty on a fresh runner, so the resolve fails on the first
-  dependency and the dispatch dies before anything builds. `ci.yml` never meets
-  this because it caches `~/.cargo/registry`. The toolchain is pinned there like
-  the build jobs' rather than inherited from the image, since the lock file that
-  job writes is the one they then have to accept under `--locked`.
-  The release workflow derives the .rpm/.deb version from the **tag**, so the
-  committed sites drifting from it is silent — v0.0.1–v0.0.4 all shipped a
-  binary reporting `gitkay 1.2.0`. The `version` job is what makes it loud:
-  it runs `set-version.sh --check` against the version it resolved, and every
-  other job needs it, so a mismatched tag fails in seconds rather than producing
-  a bad release. One script owns both directions, so "where the version lives"
-  cannot be listed correctly in one place and wrongly in the other.
-  **The dispatch path closes that gap from the other side rather than checking
-  it faster**: it bumps before it builds, so there is no hand step left to skip.
-  It runs on the **default branch and nowhere else** — read off the repository
-  rather than named in the file, so a rename cannot leave the guard pointing at
-  a branch that is gone. Two things rest on that. The run ends by pushing a
-  commit and tagging it, so a side branch would publish a version built from
-  unreviewed work; and `workflow_dispatch` takes the WORKFLOW FILE from the ref
-  it was started on, so without the guard the dispatch is itself the way around
-  whatever the default branch requires.
-  **Nothing is written until every build has passed** — not the tag, and not
-  the bump commit either. The `version` job COMPUTES the bump and emits it as a
-  patch artifact; every job that builds checks out the pre-bump sha and applies
-  that patch (`.github/actions/apply-version-bump`, one composite action rather
-  than a copy per job — a job added later that forgot it would build the version
-  the release is moving off, and that ships rather than failing); the `release`
-  job applies it once more, commits, pushes the branch and only then creates the
-  tag with `gh release create --target`. So a
-  failure anywhere leaves the repository exactly as it was — no commit to
-  revert, no tag to delete, and re-dispatching is simply the same run again.
-  Three consequences worth knowing. The patch is generated **once** and handed
-  on verbatim, because each job re-running `set-version.sh` would stamp its
-  changelog entries with its own `date -R` and the tree that compiled would not
-  be the tree that gets committed; the two are instead reconstructed
-  independently and tied together by both running `--check` against the same
-  version, and they were verified byte-identical (one git tree hash) when this
-  landed. The push is **not forced**: a branch that moved mid-build means the
-  artifacts describe a tree that is no longer its tip, so the push is refused
-  and the answer is to re-dispatch. And the whole write half now lives in one
-  job, so the jobs that compile third-party build scripts hold no credentials
-  at all — `contents: write` and a persisted token exist only in `release`.
-  A tree that ALREADY says the requested version is not an error: there is no
-  patch, nothing is committed, and the release job simply tags that sha. That
-  is what the hand flow leaves behind (`set-version.sh`, commit, no tag), so
-  dispatching after a manual bump releases what is on the branch.
-  The drift is not only cosmetic — `CARGO_PKG_VERSION` is folded into
-  `StoreContext` (`diff_store.rs`) precisely so a release invalidates the
-  persistent diff store, and a version that never moves leaves that lever dead
-  while the diff builder's output changes underneath it.
-- **Build dependencies are a C compiler and `pkg-config`, nothing more.** Not
-  GTK, graphene, OpenSSL or cmake — those were inherited from the original
-  project and match nothing in the tree: no such crate exists in `Cargo.lock`,
-  `git2` is built with `default-features = []` (so no `openssl-sys`), and
-  `libgit2-sys` compiles the bundled libgit2 with `cc`, never cmake. libgit2
-  and zlib are compiled in unless `pkg-config` finds system copies. The MSRV is
-  **1.95**, and it is the first one gitkay does not set itself. gitkay's own
-  floor is **1.91** — edition 2024 needs 1.85, the let-chains in
-  `diff.rs`/`apply.rs`/`main.rs` need 1.88, and `diff_store.rs`'s const
-  `Duration::from_hours` needs 1.91 — and eframe/egui 0.37 declares 1.95 (as 0.36 did).
-  **Read the dependency's floor, do not guess it**: every 0.34.x *and* 0.35.0
-  declare **1.92**, not 1.91, so the `rust-version = "1.91"` this repo carried
-  while on egui 0.34 was already a minor version short, and dropping back to
-  0.34 would make **1.92** correct rather than 1.91. `grep rust-version
-  ~/.cargo/registry/src/*/egui-*/Cargo.toml` answers it in one line.
-  Keep the two numbers distinct when raising either: the language floor is
-  what `clippy::incompatible_msrv` can check for you, and it is what found the
-  1.91 item under a hand-guessed 1.88 — raise it in `Cargo.toml` and let clippy
-  confirm rather than reasoning it out. A dependency's floor is not checkable
-  that way and is only ever as current as the last upgrade. **Note the cost of
-  a dependency-driven bump**: `rust-version` is the only input
-  `clippy::incompatible_msrv` has, so with it at 1.95 nothing checks gitkay's
-  own 1.91 floor any more — code needing 1.92–1.95 now lands silently, and the
-  "dropping back to egui 0.34" escape hatch stops being free without someone
-  re-deriving it by hand.
-  Mirrored by the spec's `BuildRequires`, debian's `Build-Depends`, the
-  README's build-dependencies and `dpkg-buildpackage` notes, and `install.sh`'s
-  header comment — six sites, all of which move together.
-- Design specs for larger features live in `docs/superpowers/specs/`.
+### CI (`.github/workflows/ci.yml`)
+
+Push/PR to master → release build, tests, then the clippy gate above.
+
+- **The tests run in the DEV profile, deliberately**, though the build beside them is
+  release. There is no `[profile.release]`, so release means `debug-assertions = false`
+  and `overflow-checks = false`: every `debug_assert!` — including `layout_graph`'s two
+  pipe-invariant guards — is compiled out and integer overflow wraps silently. The
+  shipped configuration is still covered: `release.yml`, `packaging/gitkay.spec`'s
+  `%check`, `PKGBUILD`'s `check()` and `debian/rules` run the suite under `--release`.
+  Those verify the artifact; CI is the gate that holds the assertions. `./build.sh` runs
+  no tests, so CI is the only automatic run of either profile's suite.
+
+### Release (`.github/workflows/release.yml`)
+
+**Actions ▸ Release ▸ Run workflow** with a version, or a hand-pushed
+`vMAJOR.MINOR.PATCH` tag — two entry points into one pipeline, so a job's version comes
+from the `version` job's outputs, never `github.ref_name`. It builds x86_64 + aarch64
+Linux tarballs, repacks the x86_64 binary into an RPM and a deb, and uploads all four.
+
+- **The repacks are `packaging/build-rpm.sh` and `packaging/build-deb.sh`**, distinct
+  from the source-build files (`rpmbuild` over `gitkay.spec`, `dpkg-buildpackage` over
+  `debian/`, `PKGBUILD`) — a prebuilt binary has no `%build`, `%check` or
+  `BuildRequires` — but their metadata is READ from those files (Summary, License, URL,
+  `%description` from the spec; Section, Priority, Maintainer, Homepage, Description
+  from `debian/control`), so nothing needs keeping in sync and both run locally without
+  a tag.
+- **Dependencies are computed, never empty.** The deb runs `dpkg-shlibdeps` off the ELF
+  and DIES rather than ship an empty `Depends`; the RPM keeps rpm's auto-requires on.
+- **Reading the ELF is not enough**: winit/glutin/wayland-sys **dlopen** everything
+  windowing-related, so `NEEDED` is only glibc and libgcc and both generators omit
+  Wayland, EGL and xkbcommon — the package installs on a minimal desktop and aborts at
+  launch on `dlopen("libxkbcommon.so.0")`. So the sonames the binary names
+  (`strings target/release/gitkay`) are stated by hand, in TWO places — the spec and
+  `debian/control` — that the repack scripts read; an empty reading is a REFUSAL (the
+  parser stopped early). Wayland + EGL + xkbcommon are `Depends`/`Requires`; the X11
+  fallback set is `Recommends`, as is `libfontconfig.so.1` (egui 0.37's `system_fonts`
+  dlopens it to fill missing glyphs). Two lists, not one: the rpm side states
+  **sonames** (package names differ per distro; every rpm distro auto-provides the
+  soname) with a hardcoded `()(64bit)` suffix, which no macro renders for both widths.
+
+### Versioning
+
+**This fork numbers from 0.0.1**, below the original project's 1.x line. The version
+lives in five places — `Cargo.toml`, `Cargo.lock`, `packaging/gitkay.spec`,
+`packaging/PKGBUILD`, `packaging/debian/changelog` — and **is never edited by hand**:
+`./packaging/set-version.sh <version>` rewrites all five and generates both changelog
+entries from the commit subjects since the previous tag, so the two formats tell one
+story.
+
+- `Cargo.lock` is in the list because it pins `gitkay`'s own version: bump `Cargo.toml`
+  alone and every `--locked` build fails. It is rewritten by
+  `cargo update -p gitkay --offline`, which reads the registry INDEX cache — empty on a
+  fresh runner — so the `version` job carries a toolchain (pinned like the build jobs')
+  and a `cargo fetch` no other step there needs. `ci.yml` caches `~/.cargo/registry` and
+  never meets this.
+- **A mismatched tag fails in seconds**: the `version` job runs `set-version.sh --check`
+  against the version it resolved, and every job needs it (v0.0.1–v0.0.4 all shipped a
+  binary reporting `gitkay 1.2.0`). One script owns both directions.
+- **The dispatch path bumps before it builds**, so there is no hand step to skip. It runs
+  on the **default branch only**, read off the repository rather than named: the run
+  pushes a commit and a tag, and `workflow_dispatch` takes the WORKFLOW FILE from the ref
+  it started on, so without the guard a dispatch is the way around the default branch's
+  requirements.
+- **Nothing is written until every build has passed.** The `version` job COMPUTES the
+  bump and emits it as a patch artifact; every building job checks out the pre-bump sha
+  and applies it through one composite action (`.github/actions/apply-version-bump` — a
+  job that forgot it would build and ship the old version); the `release` job applies it
+  once more, commits, pushes the branch, and only then tags with
+  `gh release create --target`. A failure anywhere leaves the repository as it was, and
+  re-dispatching is the same run again.
+  - The patch is generated **once** and handed on verbatim (each job re-running the
+    script would stamp its own `date -R`); the built tree and the committed tree are both
+    `--check`ed against one version, and were verified byte-identical when this landed.
+  - The push is **not forced**: a branch that moved mid-build is refused, and the answer
+    is to re-dispatch.
+  - The write half lives in one job: only `release` holds `contents: write` and a
+    persisted token, so jobs compiling third-party build scripts hold no credentials.
+  - A tree already at the requested version has no patch; the release job tags that sha
+    (the hand flow: `set-version.sh`, commit, dispatch). The tag trigger remains for
+    running the script, committing and tagging by hand.
+- The drift is not cosmetic: `CARGO_PKG_VERSION` is folded into `StoreContext`
+  (`diff_store.rs`) so a release invalidates the persistent diff store.
+
+### Build dependencies
+
+**A C compiler and `pkg-config`, nothing more.** Not GTK, graphene, OpenSSL or cmake —
+inherited from the original project and matching nothing in the tree: no such crate is in
+`Cargo.lock`, `git2` has `default-features = []` (no `openssl-sys`), and `libgit2-sys`
+builds its bundled libgit2 with `cc`. libgit2 and zlib are compiled in unless
+`pkg-config` finds system copies. Mirrored by the spec's `BuildRequires`, debian's
+`Build-Depends`, the README's build-dependencies and `dpkg-buildpackage` notes, and
+`install.sh`'s header — six sites that move together.
+
+**The MSRV is 1.95, and it is the first one gitkay does not set itself.** gitkay's own
+floor is **1.91** (edition 2024 needs 1.85, the let-chains 1.88, `diff_store.rs`'s const
+`Duration::from_hours` 1.91); eframe/egui 0.37 declares 1.95.
+
+- **Read the dependency's floor, do not guess it**:
+  `grep rust-version ~/.cargo/registry/src/*/egui-*/Cargo.toml`. Every 0.34.x and 0.35.0
+  declare 1.92, so dropping back to 0.34 makes 1.92 correct, not 1.91.
+- **Keep the two numbers distinct.** The language floor is what
+  `clippy::incompatible_msrv` checks — raise `rust-version` and let clippy confirm. With
+  `rust-version` at 1.95 for a dependency, nothing checks gitkay's own 1.91 any more:
+  code needing 1.92–1.95 lands silently, and the egui-0.34 escape hatch needs the floor
+  re-derived by hand.
+
+Design specs for larger features live in `docs/superpowers/specs/` (untracked).
 
 ## Architecture
 
