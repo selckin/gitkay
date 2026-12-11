@@ -2080,7 +2080,7 @@ struct GitkApp {
     commit_panel_height: f32, // persisted commit-list panel height (see App::save)
     file_list_width: f32,     // persisted file-list sidebar width (see App::save)
     // The diff-shaping settings, grouped into their one type. This IS what keys the diff
-    // cache (see diff_cache_key), so a new data-affecting setting added to DiffSettings is
+    // cache (see KeyBasis), so a new data-affecting setting added to DiffSettings is
     // automatically part of the cache key AND the config-reload comparison — no separate
     // bucket to keep in sync. context/ignore_ws/ignore_blank_lines/detect_*/hide_deleted are toolbar-owned +
     // persisted (ToolbarDiffSettings); show_stats/textconv come from config.
@@ -2124,7 +2124,7 @@ struct GitkApp {
     /// compares and assigns it in one move. See `SpanSettings`.
     span_settings: SpanSettings,
     /// `span_settings.languages`, reduced for `DiffCacheKey`. Cached rather than
-    /// hashed per key build: `diff_cache_key` runs ~54 times per prefetch dispatch and
+    /// hashed per key build: `key_basis` runs on every load, arrival and band, and
     /// the map would be a `BTreeMap` walk every time. Derived wherever the map is
     /// assigned, and only there: `new` (from the value it is about to store) and
     /// `set_span_settings`, which is the sole later writer.
@@ -3005,18 +3005,8 @@ impl GitkApp {
         self.commit_list.commit_for(oid)
     }
 
-    /// The cache key for a row, as complete as it can be before the diff exists.
-    ///
-    /// `content` is what pins the row's contents when its oid does not. A real
-    /// commit's oid already does, so it stays 0; the range row's endpoints do, and are
-    /// known right here; only the working-tree rows have to wait for their diff, and
-    /// `finalize_diff_key` fills theirs in afterwards. See
-    /// `CommitKind::content_hashed_after_diff`.
-    fn diff_cache_key(&self, oid: git2::Oid) -> DiffCacheKey {
-        self.key_basis().key(oid)
-    }
-
-    /// What every row's key is made of, as the app stands now (`KeyBasis`).
+    /// What every row's key is made of, as the app stands now (`KeyBasis`). Build it
+    /// once and key every row off it: it hashes the range row's endpoints.
     fn key_basis(&self) -> KeyBasis {
         KeyBasis {
             settings: self.diff_settings,
@@ -3276,7 +3266,7 @@ impl GitkApp {
     /// a channel, not this map — and deliberately send different values.)
     fn harvest_stats(&mut self, key: &DiffCacheKey, data: &DiffData) {
         self.stats
-            .diff_built(key.oid, built_under(key), diff::built_stats(data));
+            .diff_built(key.oid, built_under(key), || diff::built_stats(data));
     }
 
     /// Swap `data` in as the displayed content and run the install tail every
@@ -3347,12 +3337,10 @@ impl GitkApp {
         // Told where a freshly computed diff installs, whichever copy ends up shown:
         // the ledger evicts a virtual row whose content moved and counts this diff.
         let key = installed.key();
-        self.stats.pane_installed(
-            key.oid,
-            key.content,
-            built_under(key),
-            diff::built_stats(&data),
-        );
+        self.stats
+            .pane_installed(key.oid, key.content, built_under(key), || {
+                diff::built_stats(&data)
+            });
         let (key, outgoing, waited) = match installed {
             Installed::Kept { .. } => {
                 self.position.kept();
@@ -3603,7 +3591,7 @@ impl GitkApp {
                         None,
                     );
                     let key =
-                        finalize_diff_key(self.diff_cache_key(oid), scope.source.kind(), &data);
+                        finalize_diff_key(self.key_basis().key(oid), scope.source.kind(), &data);
                     // Decided and installed like a worker's result, under the epoch
                     // this dispatch issued: a failed build clears the pane rather than
                     // becoming the key on screen, and an install unsettles colouring.
@@ -3943,8 +3931,7 @@ impl GitkApp {
 
     /// Hand the ledger the stats results that landed since the last frame.
     fn drain_commit_stats(&mut self) {
-        let landed: Vec<StatsResult> = self.stats_rx.try_iter().collect();
-        self.stats.landed(landed);
+        self.stats.landed(self.stats_rx.try_iter());
     }
 
     /// Spawn the background prefetch pool over the rows in (and a full window past)
@@ -3964,26 +3951,24 @@ impl GitkApp {
         // path load_selected_diff would use, so the oid-keyed cache can't be poisoned
         // by a wrong-path prefetch.
         let view = self.commit_view_range.clone();
-        let targets: VecDeque<PrefetchTarget> = {
-            // Also drop targets some worker is already computing — their results
-            // arrive regardless (the workers re-check at claim time; this filter is
-            // just the early cut).
+        let basis = self.key_basis();
+        let mut targets: VecDeque<PrefetchTarget> =
             prefetch_targets(self.commit_list.commits(), sel, &view)
                 .into_iter()
                 .map(|(oid, depth, row)| PrefetchTarget {
                     probed: None,
-                    key: self.diff_cache_key(oid),
+                    key: basis.key(oid),
                     scope: self.row_scope(oid),
                     depth,
                     row,
                 })
-                .filter(|t| {
-                    !self.diff_cache.contains(&t.key)
-                        && self.pane.shown() != Some(&t.key)
-                        && !self.inflight_diffs.is_claimed(&t.key)
-                })
-                .collect()
-        };
+                .filter(|t| !self.diff_cache.contains(&t.key) && self.pane.shown() != Some(&t.key))
+                .collect();
+        // Also drop targets some worker is already computing — their results arrive
+        // regardless (the workers re-check at claim time; this filter is just the
+        // early cut).
+        self.inflight_diffs
+            .retain_unclaimed(&mut targets, |t| &t.key);
         if targets.is_empty() {
             log::debug!("prefetch: skip — band already cached (or empty)");
             return;
@@ -7194,9 +7179,14 @@ mod tests {
     /// Build a `CommitInfo` for testing. Commits are listed in topological
     /// order (newest first), just like `load_commits` returns.
     pub fn commit(id: u32, parents: &[u32]) -> CommitInfo {
+        named(id, parents, &format!("Commit {id}"))
+    }
+
+    /// `commit`, with the summary stated — for tests that search the list.
+    pub fn named(id: u32, parents: &[u32], summary: &str) -> CommitInfo {
         CommitInfo::new(
             DiffSource::Commit(oid(id)),
-            format!("Commit {id}"),
+            summary.into(),
             "test".into(),
             0,
             0,

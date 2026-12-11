@@ -306,7 +306,7 @@ impl PaneLoader {
     /// speculative, or it would keep skipping colour and shipping an oversized row
     /// nobody waits for to the UI thread to be freed there. A return to the row
     /// re-adopts it. Still the same diff — the same key, or one a span-settings reload
-    /// moved in span fields alone (`spans_alone_moved`, the rule `awaits` installs its
+    /// moved in span fields alone (`spans_alone_moved`, the rule `awaiting` installs its
     /// result by) — it stays adopted, and the dispatch waits on it again rather than
     /// building the same diff a second time. Not unadopted in between either: the warm
     /// would see an instant in which nobody had adopted it.
@@ -617,33 +617,37 @@ impl PaneLoader {
         !self.shown_stale && self.shown.as_ref() == Some(key)
     }
 
-    /// Whether an arriving result for `key` is the diff the reader is waiting on
-    /// (`awaits`). Real commits only: a virtual row's key is content-keyed, so a stale
-    /// one would be installed over newer content.
+    /// Whether an arriving result for `key` is the diff the reader is waiting on: a wait
+    /// is armed, its row is selected, and `key` differs from the current key at most in
+    /// span fields. A span-settings reload (theme, syntax on/off, grammar map) moves the
+    /// current key under a waiting load without dispatching anything, so exact equality
+    /// left it neither installed nor cached — the install re-keys it and blanks the
+    /// spans instead. Real commits only: a virtual row's key is content-keyed, so a
+    /// stale one would be installed over newer content.
+    ///
+    /// Deliberately blind to WHICH row the wait is for: during the search debounce row
+    /// X's wait is armed when a stale result for the newly selected row Y lands, and
+    /// installing Y is right — the install supersedes X's worker, so X's result is
+    /// cached instead of flashing in over Y. Requiring the wait's own row cached Y and
+    /// let X install.
     fn awaiting(&self, key: &DiffCacheKey, selected: Option<Oid>, basis: &KeyBasis) -> bool {
-        is_real_commit(key.oid) && awaits(self.wait.is_some(), selected, key, &basis.key(key.oid))
+        is_real_commit(key.oid)
+            && self.wait.is_some()
+            && selected == Some(key.oid)
+            && spans_alone_moved(key, &basis.key(key.oid))
     }
 
     /// Arm the wait for `oid`, or re-aim the one armed: a new wait starts the clock, a
     /// re-dispatch keeps it, so a burst of navigation is one wait.
     fn arm(&mut self, oid: Oid, progress: Arc<DiffProgress>, is_rebuild: bool, adopted: bool) {
-        match &mut self.wait {
-            Some(wait) => {
-                wait.progress = progress;
-                wait.is_rebuild = is_rebuild;
-                wait.oid = oid;
-                wait.adopted = adopted;
-            }
-            None => {
-                self.wait = Some(Wait {
-                    started: Instant::now(),
-                    progress,
-                    is_rebuild,
-                    oid,
-                    adopted,
-                });
-            }
-        }
+        let started = self.wait.as_ref().map_or_else(Instant::now, |w| w.started);
+        self.wait = Some(Wait {
+            started,
+            progress,
+            is_rebuild,
+            oid,
+            adopted,
+        });
     }
 
     /// The reader's wait is over: no wait is armed any more, and so no warm is adopted
@@ -672,20 +676,6 @@ impl PaneLoader {
     }
 }
 
-/// Whether an arriving result for `key` is the diff the reader is waiting on: a wait is
-/// armed, its row is selected, and `key` differs from the `current` key at most in span
-/// fields. A span-settings reload (theme, syntax on/off, grammar map) moves the current
-/// key under a waiting load without dispatching anything, so exact equality left it
-/// neither installed nor cached — the install re-keys it and blanks the spans instead.
-///
-/// Deliberately blind to WHICH row the wait is for: during the search debounce row X's
-/// wait is armed when a stale result for the newly selected row Y lands, and installing
-/// Y is right — the install supersedes X's worker, so X's result is cached instead of
-/// flashing in over Y. Requiring the wait's own row cached Y and let X install.
-fn awaits(armed: bool, selected: Option<Oid>, key: &DiffCacheKey, current: &DiffCacheKey) -> bool {
-    armed && selected == Some(key.oid) && spans_alone_moved(key, current)
-}
-
 /// Where a finished diff came from — the one difference between the two drains that
 /// the arrival decision needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -707,7 +697,7 @@ struct ArrivalFacts {
     has_data: bool,
     /// `DiffData::build_failed` on the rows that arrived.
     build_failed: bool,
-    /// The reader is waiting on exactly this row, modulo span fields (`awaits`).
+    /// The reader is waiting on exactly this row, modulo span fields (`PaneLoader::awaiting`).
     awaited: bool,
     /// The key is current EXACTLY, span fields included (caching a span-stale result
     /// would keep blanked spans the band then never re-colours).

@@ -2047,8 +2047,8 @@ env XDG_CACHE_HOME=(mktemp -d) XDG_DATA_HOME=(mktemp -d) BENCH_REPO=… BENCH_RE
 - **Three of the four span settings are in `DiffCacheKey`, and the fourth shapes no
   span** — so a stale entry misses, and a reload neither clears the cache nor carries an
   epoch. `theme` and `enabled` are fields; `[diff.languages]` is a `u64` from
-  `highlight::languages_fingerprint`, cached on `GitkApp` (`diff_cache_key` runs ~54 times
-  a dispatch) and written only by `set_span_settings`, beside the map, so it cannot
+  `highlight::languages_fingerprint`, cached on `GitkApp` (`key_basis` runs on every load,
+  arrival and band) and written only by `set_span_settings`, beside the map, so it cannot
   describe a map that is gone. `diff_bg` must NOT be keyed: `diff_row_job` reads
   `DiffPalette::added_bg`/`deleted_bg` live, and the one palette-derived span takes the
   theme's `foreground`.

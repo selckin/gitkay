@@ -144,21 +144,16 @@ pub fn finalize_diff_key(mut key: DiffCacheKey, kind: CommitKind, data: &DiffDat
 /// on/off, the grammar map — which decide a diff's colours and nothing about its rows.
 /// Such a result is still the diff its key's row shows today, once re-keyed.
 ///
-/// Built by overwriting exactly those fields, so a key field added later counts as
-/// diff-shaping until someone shows otherwise — the safe direction.
+/// Read off `respan`, so which fields are span fields is decided in one exhaustive
+/// place: a key field added later does not compile until it is classified there.
 pub fn spans_alone_moved(arrived: &DiffCacheKey, current: &DiffCacheKey) -> bool {
-    DiffCacheKey {
-        theme: current.theme,
-        enabled: current.enabled,
-        languages: current.languages,
-        ..arrived.clone()
-    } == *current
+    respan(arrived, current) == *current
 }
 
 /// `built` — the key a diff was built (or last re-keyed) under — with its SPAN fields
 /// (theme, syntax on/off, grammar map) taken from `fresh`, the key the current state
 /// would give. Everything the content was built under (settings, drivers, its content
-/// hash) stays `built`'s: re-keying the displayed diff from `diff_cache_key` wholesale
+/// hash) stays `built`'s: re-keying the displayed diff from `KeyBasis::key` wholesale
 /// gave old-settings rows the settings a still-pending toolbar rebuild was for, and
 /// that rebuild then looked "already shown" and was dropped. Exhaustive on purpose — a
 /// field added to `DiffCacheKey` fails to compile here until it is classified.
@@ -183,9 +178,10 @@ pub const fn respan(built: &DiffCacheKey, fresh: &DiffCacheKey) -> DiffCacheKey 
 
 /// Whether a result built under `from` carries spans that are wrong under `to`: the
 /// theme, syntax on/off, or the grammar map moved between them. Shared by both
-/// re-keying install (`PaneLoader::install`).
+/// re-keying install (`PaneLoader::install`). Read off `respan`, as
+/// `spans_alone_moved` is.
 pub fn spans_outlived(from: &DiffCacheKey, to: &DiffCacheKey) -> bool {
-    from.theme != to.theme || from.enabled != to.enabled || from.languages != to.languages
+    respan(from, to) != *from
 }
 
 #[cfg(test)]

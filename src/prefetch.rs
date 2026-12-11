@@ -188,7 +188,7 @@ pub fn warm_band(view: &std::ops::Range<usize>) -> std::ops::Range<usize> {
 /// dispatch was aimed at to warrant re-aiming.
 ///
 /// Half a window. Re-dispatching on every scrolled frame would rebuild a ~54-row
-/// target list on the UI thread each time — a `diff_cache_key` and a pathspec-cloning
+/// target list on the UI thread each time — a key and a pathspec-cloning
 /// `row_scope` per row — and replace the pool's queue under it continuously. Half a
 /// window is also strictly inside the band's one-window margin, so the user cannot
 /// scroll out of warmed rows before the next dispatch fires.

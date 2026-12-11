@@ -43,7 +43,7 @@ pub type StoreSlot = Arc<std::sync::OnceLock<DiffStore>>;
 /// **Every diff a worker or the frame loop builds is asked of this**, through
 /// `build_or_load`, which states the build's settings ONCE: the drivers it runs are
 /// derived from the same settings the diff is built and stored under. Each caller used
-/// to assemble the store and the drivers itself (`store_of`, `textconv_for` with the
+/// to assemble the store and the drivers itself (`store_of`, a `textconv_for` with the
 /// settings passed a second time), so a build could be handed one row's drivers and
 /// another row's settings with nothing to notice.
 #[derive(Clone, Default)]
@@ -58,9 +58,19 @@ impl DiffProvider {
         self.store.get()
     }
 
-    /// The drivers a build under `settings` runs; see `textconv_for`.
+    /// The textconv to run under `settings`, or `None` for "build the diff the way we
+    /// always did".
+    ///
+    /// The single place `[diff] textconv` becomes a decision. `None` covers both halves
+    /// of "do not convert" — the reader turned it off, and the repo configures no
+    /// drivers (which `Textconv::driver_for` answers for free) — so no builder below
+    /// has to ask twice.
+    ///
+    /// No toolbar checkbox to go with it: `ignore_ws`/`context` are toolbar-owned
+    /// because they are read while reading a diff, and whether this machine may run
+    /// external commands is not that kind of decision.
     pub fn textconv(&self, settings: DiffSettings) -> Option<&Textconv> {
-        textconv_for(&self.textconv, settings)
+        settings.textconv.then(|| self.textconv.as_ref())
     }
 
     /// Build a row's diff under `settings`, or load it from the store — see the free
@@ -194,21 +204,6 @@ fn worth_persisting(repo: &Repository, scope: &RowScope, data: &DiffData) -> boo
         return false;
     }
     true
-}
-
-/// The textconv to run under `settings`, or `None` for "build the diff the way we
-/// always did".
-///
-/// The single place `[diff] textconv` becomes a decision. `None` covers both halves
-/// of "do not convert" — the reader turned it off, and the repo configures no
-/// drivers (which `Textconv::driver_for` answers for free) — so no builder below
-/// has to ask twice.
-///
-/// No toolbar checkbox to go with it: `ignore_ws`/`context` are toolbar-owned
-/// because they are read while reading a diff, and whether this machine may run
-/// external commands is not that kind of decision.
-pub fn textconv_for(tc: &Arc<Textconv>, settings: DiffSettings) -> Option<&Textconv> {
-    settings.textconv.then(|| tc.as_ref())
 }
 
 #[cfg(test)]

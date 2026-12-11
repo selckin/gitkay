@@ -768,11 +768,8 @@ mod tests {
     use super::*;
     use crate::diff::{DiffLine, DiffSide, LineKind};
     use crate::test_repo::file_entry;
+    use crate::tests::oid;
     use std::num::NonZeroU32;
-
-    fn oid(n: u8) -> git2::Oid {
-        git2::Oid::from_bytes(&[n; 20]).unwrap()
-    }
 
     /// The commit most tests read.
     fn a() -> git2::Oid {
@@ -782,7 +779,7 @@ mod tests {
     /// A diff of one header row and then, per file, its name row, a hunk header and
     /// `body` numbered context rows — `skew` extra rows at the top of each body, so a
     /// rebuild under a wider context can be stood in for. The files' first lines come
-    /// back as `starts`, the shape `diff::file_line_starts` gives.
+    /// back as `starts`, from `diff::file_line_starts` itself.
     fn diff(
         files: &[&str],
         body: u32,
@@ -790,9 +787,7 @@ mod tests {
     ) -> (DiffLines, Vec<FileEntry>, Vec<(usize, usize)>) {
         let mut lines = vec![DiffLine::new("commit abc", LineKind::Meta)];
         let mut entries = Vec::new();
-        let mut starts = Vec::new();
-        for (i, f) in files.iter().enumerate() {
-            starts.push((lines.len(), i));
+        for f in files {
             entries.push(file_entry(f, Some(lines.len())));
             lines.push(DiffLine::new(
                 format!("diff --git a/{f} b/{f}"),
@@ -807,6 +802,7 @@ mod tests {
                 lines.push(DiffLine::with_linenos(" x", LineKind::Context, n, n));
             }
         }
+        let starts = crate::diff::file_line_starts(&entries);
         (DiffLines::from(lines), entries, starts)
     }
 

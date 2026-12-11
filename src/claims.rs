@@ -4,8 +4,8 @@
 //! never build the same diff at once; and a warm's claim records whether the reader has
 //! adopted it.
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::diff_key::DiffCacheKey;
@@ -88,6 +88,13 @@ impl ClaimMap {
     /// Is anything claiming `key`?
     pub fn is_claimed(&self, key: &DiffCacheKey) -> bool {
         self.lock().contains_key(key)
+    }
+
+    /// Keep only the items whose key nothing is claiming, under one lock rather than
+    /// one per item: a prefetch band asks this of every target.
+    pub fn retain_unclaimed<T>(&self, items: &mut VecDeque<T>, key: impl Fn(&T) -> &DiffCacheKey) {
+        let claims = self.lock();
+        items.retain(|item| !claims.contains_key(key(item)));
     }
 }
 
@@ -196,6 +203,21 @@ mod tests {
         );
         set.unadopt(&test_key(9));
         assert!(!set.is_claimed(&test_key(9)), "nothing is claimed by it");
+    }
+
+    /// A band's early cut keeps exactly the targets nothing claims, and a released
+    /// claim stops filtering its key.
+    #[test]
+    fn retain_unclaimed_keeps_only_the_unclaimed_keys() {
+        let set = ClaimMap::default();
+        let held = set.try_claim(test_key(2), ClaimKind::Foreground).unwrap();
+        let mut keys: VecDeque<DiffCacheKey> = (1..=3).map(test_key).collect();
+        set.retain_unclaimed(&mut keys, |k| k);
+        assert!(keys == [test_key(1), test_key(3)]);
+        drop(held);
+        let mut keys: VecDeque<DiffCacheKey> = (1..=3).map(test_key).collect();
+        set.retain_unclaimed(&mut keys, |k| k);
+        assert_eq!(keys.len(), 3, "a released claim filters nothing");
     }
 
     /// The shared in-flight claim set: one claim per key at a time, released on

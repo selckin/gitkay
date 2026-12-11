@@ -263,15 +263,17 @@ impl StatsLedger {
     /// repopulated with the pre-change numbers, read as answered, and never re-asked.
     /// Because the check is against what the ledger was last told, the order does not
     /// matter: told before the harvest, the ledger refuses it; told after, it clears it.
+    ///
+    /// `counts` is asked only once both hold: summing a diff's files is O(files).
     pub fn diff_built(
         &mut self,
         oid: git2::Oid,
         built_under: BuiltUnder,
-        counts: Option<CommitStats>,
+        counts: impl FnOnce() -> Option<CommitStats>,
     ) {
         if is_real_commit(oid)
             && self.counts_match(built_under)
-            && let Some(counts) = counts
+            && let Some(counts) = counts()
         {
             self.install(oid, Some(counts));
         }
@@ -310,12 +312,14 @@ impl StatsLedger {
     /// back, read as answered and never re-asked. And it re-opens the dispatch gate,
     /// since the pool may last have been handed exactly this row: an edit seen in the
     /// frame its job landed leaves the target list unchanged, and the row owed for good.
+    ///
+    /// `counts` is asked only when it would be installed, as in `diff_built`.
     pub fn pane_installed(
         &mut self,
         oid: git2::Oid,
         content_hash: u64,
         built_under: BuiltUnder,
-        counts: Option<CommitStats>,
+        counts: impl FnOnce() -> Option<CommitStats>,
     ) {
         if !CommitKind::of(oid).is_virtual() {
             return;
@@ -331,7 +335,7 @@ impl StatsLedger {
             self.submitted.clear();
         }
         if self.counts_match(built_under)
-            && let Some(counts) = counts
+            && let Some(counts) = counts()
         {
             self.install(oid, Some(counts));
         }
@@ -818,6 +822,22 @@ mod tests {
         assert_eq!(l.cell(oid(1)), Some(counted(2, 3, 1)));
     }
 
+    /// Each "a diff exists" event sums the diff only when it would keep the sum: the
+    /// other kind of row, or a diff built under other settings, never asks.
+    #[test]
+    fn a_diff_the_ledger_would_not_count_is_never_summed() {
+        let mut l = ledger();
+        let row = oid_uncommitted();
+        let other = DiffSettings {
+            ignore_ws: true,
+            ..ds()
+        };
+        l.diff_built(row, under(ds(), 0), || unreachable!("a virtual row"));
+        l.diff_built(oid(1), under(other, 0), || unreachable!("other settings"));
+        l.pane_installed(oid(1), 0, under(ds(), 0), || unreachable!("a real commit"));
+        l.pane_installed(row, 1, under(other, 0), || unreachable!("other settings"));
+    }
+
     /// A `FilesOnly` answer landing on a row whose numbers are already in must not take
     /// them back out — and this one IS reachable. `run_stats_job`'s costly/driven branch
     /// sends the file count on the premise that the row's own diff supplies the line
@@ -826,7 +846,7 @@ mod tests {
     #[test]
     fn a_files_only_answer_does_not_take_back_line_counts_already_harvested() {
         let mut l = ledger();
-        l.diff_built(oid(1), under(ds(), 0), Some(counted(2, 3, 1)));
+        l.diff_built(oid(1), under(ds(), 0), || Some(counted(2, 3, 1)));
         land(&mut l, oid(1), Some(files_only(2)));
         assert_eq!(
             l.cell(oid(1)),
@@ -869,7 +889,7 @@ mod tests {
         let drivers = Arc::new(AtomicU64::new(7));
         let harvests = |built: BuiltUnder, row: git2::Oid| {
             let mut l = StatsLedger::new(cfg(true, true), now, Arc::clone(&drivers));
-            l.diff_built(row, built, Some(counted(1, 1, 0)));
+            l.diff_built(row, built, || Some(counted(1, 1, 0)));
             l.cell(row).is_some()
         };
         assert!(harvests(under(now, 7), oid(1)), "the ordinary path");
@@ -961,10 +981,10 @@ mod tests {
 
         let mut told_first = ledger();
         assert!(cleared(told_first.settings_changed(new)));
-        told_first.diff_built(oid(1), under(old, 0), Some(counted(1, 5, 0)));
+        told_first.diff_built(oid(1), under(old, 0), || Some(counted(1, 5, 0)));
 
         let mut told_after = ledger();
-        told_after.diff_built(oid(1), under(old, 0), Some(counted(1, 5, 0)));
+        told_after.diff_built(oid(1), under(old, 0), || Some(counted(1, 5, 0)));
         assert!(cleared(told_after.settings_changed(new)));
 
         for l in [&mut told_first, &mut told_after] {
@@ -999,7 +1019,7 @@ mod tests {
             stats: Some(counted(1, 9, 9)),
         }]);
         assert_eq!(l.cell(oid(1)), None, "the pre-toggle job is dropped");
-        l.diff_built(oid(1), under(new, 0), Some(counted(1, 3, 1)));
+        l.diff_built(oid(1), under(new, 0), || Some(counted(1, 3, 1)));
         l.landed([StatsResult {
             epoch: after.epoch,
             oid: oid(1),
@@ -1023,17 +1043,17 @@ mod tests {
         let row = oid_uncommitted();
         let mut l = ledger();
 
-        l.pane_installed(row, 1, under(ds(), 0), Some(counted(2, 2, 0)));
+        l.pane_installed(row, 1, under(ds(), 0), || Some(counted(2, 2, 0)));
         assert_eq!(l.cell(row), Some(counted(2, 2, 0)));
 
         // Moved content: the new numbers, not the old ones.
-        l.pane_installed(row, 2, under(ds(), 0), Some(counted(5, 5, 0)));
+        l.pane_installed(row, 2, under(ds(), 0), || Some(counted(5, 5, 0)));
         assert_eq!(l.cell(row), Some(counted(5, 5, 0)));
 
         // Same content, after a `.git` reload dropped the row.
         l.git_reloaded();
         assert_eq!(l.cell(row), None);
-        l.pane_installed(row, 2, under(ds(), 0), Some(counted(5, 5, 0)));
+        l.pane_installed(row, 2, under(ds(), 0), || Some(counted(5, 5, 0)));
         assert_eq!(l.cell(row), Some(counted(5, 5, 0)));
 
         // Built under settings the column does not count under: no numbers, and moved
@@ -1042,7 +1062,7 @@ mod tests {
             ignore_ws: !ds().ignore_ws,
             ..ds()
         };
-        l.pane_installed(row, 3, under(other, 0), Some(counted(9, 9, 0)));
+        l.pane_installed(row, 3, under(other, 0), || Some(counted(9, 9, 0)));
         assert_eq!(l.cell(row), None);
     }
 
@@ -1062,7 +1082,7 @@ mod tests {
         let answered = |l: &StatsLedger, o| l.cell(o).is_some();
         // `None`: a diff whose counts there are none of, so only the content is tested.
         let install = |l: &mut StatsLedger, o, hash, settings| {
-            l.pane_installed(o, hash, under(settings, 0), None);
+            l.pane_installed(o, hash, under(settings, 0), || None);
         };
 
         // First sighting of each virtual diff: recorded, nothing evicted.
@@ -1132,9 +1152,9 @@ mod tests {
         let pre_edit = Some(counted(1, 1, 0));
 
         let mut l = ledger();
-        l.pane_installed(row, 1, under(ds(), 0), None);
+        l.pane_installed(row, 1, under(ds(), 0), || None);
         let job = l.dispatch(&list, 0..1, 0..0, None).unwrap();
-        l.pane_installed(row, 2, under(ds(), 0), None); // the edit
+        l.pane_installed(row, 2, under(ds(), 0), || None); // the edit
         l.landed([StatsResult {
             epoch: job.epoch,
             oid: row,
@@ -1149,9 +1169,9 @@ mod tests {
 
         // The same, with the pane's install having answered the edited content.
         let mut l = ledger();
-        l.pane_installed(row, 1, under(ds(), 0), None);
+        l.pane_installed(row, 1, under(ds(), 0), || None);
         let job = l.dispatch(&list, 0..1, 0..0, None).unwrap();
-        l.pane_installed(row, 2, under(ds(), 0), Some(counted(2, 2, 0)));
+        l.pane_installed(row, 2, under(ds(), 0), || Some(counted(2, 2, 0)));
         l.landed([StatsResult {
             epoch: job.epoch,
             oid: row,
@@ -1168,8 +1188,8 @@ mod tests {
         let mut l = ledger();
         let list = commits([oid(1)]);
         let job = l.dispatch(&list, 0..1, 0..0, None).unwrap();
-        l.pane_installed(row, 1, under(ds(), 0), None);
-        l.pane_installed(row, 2, under(ds(), 0), None);
+        l.pane_installed(row, 1, under(ds(), 0), || None);
+        l.pane_installed(row, 2, under(ds(), 0), || None);
         l.landed([StatsResult {
             epoch: job.epoch,
             oid: oid(1),
@@ -1186,14 +1206,14 @@ mod tests {
         let row = oid_uncommitted();
         let list = vec![ci(DiffSource::Uncommitted)];
         let mut l = ledger();
-        l.pane_installed(row, 1, under(ds(), 0), None);
+        l.pane_installed(row, 1, under(ds(), 0), || None);
         let job = l.dispatch(&list, 0..1, 0..0, None).unwrap();
         l.landed([StatsResult {
             epoch: job.epoch,
             oid: row,
             stats: Some(counted(1, 1, 0)),
         }]);
-        l.pane_installed(row, 2, under(ds(), 0), None); // the edit, same frame
+        l.pane_installed(row, 2, under(ds(), 0), || None); // the edit, same frame
         assert_eq!(l.cell(row), None);
         assert_eq!(offered(&mut l, &list, 0..1), vec![row]);
     }

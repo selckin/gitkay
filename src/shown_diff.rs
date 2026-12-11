@@ -128,13 +128,15 @@ impl ShownDiff {
                 .collect();
             build_file_rows(&files, layout)
         };
-        let order: Vec<usize> = rows
+        // Row order IS file order after the renumbering below, so the rows' test flags
+        // read off in sequence are indexed by file.
+        let (order, is_test): (Vec<usize>, Vec<bool>) = rows
             .iter()
             .filter_map(|r| match *r {
-                FileListRow::File { idx, .. } => Some(idx),
+                FileListRow::File { idx, test, .. } => Some((idx, test)),
                 FileListRow::Header { .. } => None,
             })
-            .collect();
+            .unzip();
         let moved = diff::order_files(
             &mut self.data.lines,
             &mut self.data.spans,
@@ -162,15 +164,7 @@ impl ShownDiff {
             ));
         }
         self.line_starts = diff::file_line_starts(&self.data.files);
-        // Row order IS file order after the renumbering above, so the rows' flags read
-        // off in sequence are indexed by file.
-        self.is_test = rows
-            .iter()
-            .filter_map(|r| match *r {
-                FileListRow::File { test, .. } => Some(test),
-                FileListRow::Header { .. } => None,
-            })
-            .collect();
+        self.is_test = is_test;
         self.rows = rows;
         self.layout_gen = self.layout_gen.wrapping_add(1);
         moved
@@ -482,6 +476,7 @@ pub fn build_file_rows(files: &[(&str, Option<&str>)], layout: FileListLayout) -
 mod tests {
     use super::*;
     use crate::diff::{DiffLine, LineKind};
+    use crate::test_repo::file_entry as fe;
 
     #[test]
     fn build_file_rows_name_mode_is_flat_basenames() {
@@ -625,10 +620,6 @@ mod tests {
                 "F:2:only-test.json:true",
             ]
         );
-    }
-
-    fn fe(path: &str, start: Option<usize>) -> FileEntry {
-        crate::test_repo::file_entry(path, start)
     }
 
     /// A diff in DELTA order — what a build produces — whose grouped layout differs:

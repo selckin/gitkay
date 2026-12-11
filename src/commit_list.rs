@@ -32,6 +32,11 @@ pub struct CommitList {
     /// no reflog. Only the history loader asks (`rows`).
     resumable: bool,
     commits: Vec<CommitInfo>,
+    /// How many of `commits` are real, and the last of them — kept as the list
+    /// changes, because the history loader's snapshot (`rows`) is taken every frame
+    /// the view nears the end, and an append must stay O(tail).
+    real: usize,
+    last_real: Option<git2::Oid>,
     graph_rows: Vec<GraphRow>,
     graph_max_cols: usize,
     index_by_oid: HashMap<git2::Oid, usize>,
@@ -73,6 +78,8 @@ impl CommitList {
             combined,
             resumable,
             commits: Vec::new(),
+            real: 0,
+            last_real: None,
             graph_rows,
             graph_max_cols,
             index_by_oid: commit_index_by_oid,
@@ -116,6 +123,7 @@ impl CommitList {
             .filter(|oid| Some(*oid) != self.auto_selected);
         let derived = derive(&commits);
         self.commits = commits;
+        self.recount();
         self.install_derived(derived);
         self.provisional = provisional;
         // A query typed while the list was empty matched nothing.
@@ -137,6 +145,7 @@ impl CommitList {
         let previous = self.selection_anchor();
         self.provisional = false;
         self.commits = commits;
+        self.recount();
         self.install_derived(derived);
         self.reselect(previous);
         self.real_count()
@@ -154,6 +163,7 @@ impl CommitList {
         if self.layout_state.resume_unsound_for(&new) {
             let previous = self.selection_anchor();
             self.commits.extend(new);
+            self.recount();
             let derived = derive(&self.commits);
             self.install_derived(derived);
             self.reselect(previous);
@@ -180,6 +190,8 @@ impl CommitList {
                     .map(|(j, _)| base + j),
             );
         }
+        self.real += real_commit_count(&new);
+        self.last_real = last_real_oid(&new).or(self.last_real);
         self.commits.extend(new);
         match self.selected {
             Some(sel) => self.reselect_at(sel),
@@ -187,6 +199,12 @@ impl CommitList {
             None => {}
         }
         self.real_count()
+    }
+
+    /// Retake `real` and `last_real` over a replaced list.
+    fn recount(&mut self) {
+        self.real = real_commit_count(&self.commits);
+        self.last_real = last_real_oid(&self.commits);
     }
 
     fn install_derived(&mut self, derived: DerivedHistory) {
@@ -360,8 +378,8 @@ impl CommitList {
 
     /// Real (non-virtual) rows — what a walk's `count` budgets, so the virtual rows
     /// never shrink the window or skew the history loader's "all loaded".
-    pub fn real_count(&self) -> usize {
-        real_commit_count(&self.commits)
+    pub const fn real_count(&self) -> usize {
+        self.real
     }
 
     /// What the history loader needs to know about the list. `startup_landed`: the
@@ -370,13 +388,8 @@ impl CommitList {
         Rows {
             query: &self.query,
             matched: self.has_matches(),
-            real: self.real_count(),
-            last_real: self
-                .commits
-                .iter()
-                .rev()
-                .find(|c| is_real_commit(c.oid))
-                .map(|c| c.oid),
+            real: self.real,
+            last_real: self.last_real,
             // Not the provisional list, and not before the startup list has landed —
             // the startup install looks again for both.
             real_list: startup_landed && !self.provisional,
@@ -426,6 +439,14 @@ pub fn real_commit_count(commits: &[CommitInfo]) -> usize {
     commits.iter().filter(|c| is_real_commit(c.oid)).count()
 }
 
+fn last_real_oid(commits: &[CommitInfo]) -> Option<git2::Oid> {
+    commits
+        .iter()
+        .rev()
+        .find(|c| is_real_commit(c.oid))
+        .map(|c| c.oid)
+}
+
 /// Which row the window opens on, as a preference order: the combined range row when
 /// `--combined` asked for it, else the first row that is NOT it, else whatever is there.
 ///
@@ -460,25 +481,15 @@ pub fn startup_selection(commits: &[CommitInfo], combined: bool) -> Option<usize
 pub fn build_commit_indexes(
     commits: &[CommitInfo],
 ) -> (HashMap<git2::Oid, usize>, HashMap<git2::Oid, usize>) {
-    let index_by_oid = commits
-        .iter()
-        .enumerate()
-        .map(|(i, c)| (c.oid, i))
-        .collect();
-    let mut first_child_of: HashMap<git2::Oid, usize> = HashMap::new();
-    for (i, c) in commits.iter().enumerate() {
-        if let Some(first_parent) = c.parents.first() {
-            // Only record the first child we encounter (topologically latest).
-            first_child_of.entry(*first_parent).or_insert(i);
-        }
-    }
+    let (mut index_by_oid, mut first_child_of) = (HashMap::new(), HashMap::new());
+    extend_commit_indexes(&mut index_by_oid, &mut first_child_of, commits, 0);
     (index_by_oid, first_child_of)
 }
 
-/// Extend the two lookup maps for `new` rows appended at index `base` — the same
-/// fold `build_commit_indexes` runs, continued (plain insert for the index map,
-/// `or_insert` for first-child), so an appended list carries exactly the maps a
-/// fresh build would produce.
+/// Extend the two lookup maps for `new` rows appended at index `base` — the one fold
+/// both maps are built by, so an appended list carries exactly the maps a fresh build
+/// would produce. Plain insert for the index map; `or_insert` for first-child, which
+/// keeps the first child met (topologically latest).
 pub fn extend_commit_indexes(
     index_by_oid: &mut HashMap<git2::Oid, usize>,
     first_child_of: &mut HashMap<git2::Oid, usize>,
@@ -566,7 +577,7 @@ pub fn compute_branch_highlight(
 mod tests {
     use super::*;
     use crate::diff::DiffSource;
-    use crate::tests::{ci, commit, oid, range_row};
+    use crate::tests::{ci, commit, named, oid, range_row};
 
     /// `extend_commit_indexes` continues `build_commit_indexes`' fold: extending
     /// a prefix's maps with the tail must equal building from the full list.
@@ -662,19 +673,6 @@ mod tests {
         let only = vec![ci(range_row())];
         assert_eq!(startup_selection(&only, false), Some(0));
         assert_eq!(startup_selection(&only, true), Some(0));
-    }
-
-    fn named(id: u32, parents: &[u32], summary: &str) -> CommitInfo {
-        CommitInfo::new(
-            DiffSource::Commit(oid(id)),
-            summary.into(),
-            "test".into(),
-            0,
-            0,
-            parents.iter().map(|p| oid(*p)).collect(),
-            vec![],
-            None,
-        )
     }
 
     /// `ids`, newest first, each the first parent of the one before it.
@@ -946,5 +944,36 @@ mod tests {
             !list.rows(false).real_list,
             "the startup walk not yet landed"
         );
+    }
+
+    /// The kept count and last real row agree with a recount after every way the list
+    /// changes: the startup install, a rebuild, a resumed append, a relaid append and
+    /// an append of virtual rows only.
+    #[test]
+    fn the_kept_real_count_agrees_with_a_recount_after_every_change() {
+        fn check(list: &CommitList) {
+            let r = list.rows(true);
+            assert_eq!(r.real, real_commit_count(list.commits()));
+            assert_eq!(r.last_real, last_real_oid(list.commits()));
+            assert_eq!(list.real_count(), r.real);
+        }
+        let mut list = plain();
+        check(&list);
+        let mut rows = vec![ci(range_row())];
+        rows.extend(linear(&[9, 8]));
+        let _ = list.install_startup(rows, false);
+        check(&list);
+        let _ = list.append(linear(&[7, 6]));
+        check(&list);
+        let _ = list.append(vec![ci(range_row())]);
+        check(&list);
+        let _ = rebuilt(&mut list, branchy());
+        check(&list);
+        // The tail holds 4, the merge's out-of-scope second parent: the relayout path.
+        let mut list = plain();
+        let _ = list.install_startup(vec![commit(5, &[2, 4]), commit(2, &[1])], false);
+        let _ = list.append(vec![commit(4, &[3]), commit(3, &[1]), commit(1, &[])]);
+        check(&list);
+        assert_eq!(list.real_count(), 5);
     }
 }
