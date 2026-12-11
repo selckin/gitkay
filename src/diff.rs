@@ -1963,6 +1963,19 @@ pub fn source_diff<'r>(
     }
 }
 
+/// The column's numbers from a built diff — `None` when the build failed, which has no
+/// numbers to give. Every route that harvests counts off a built diff goes through
+/// here.
+pub fn built_stats(data: &DiffData) -> Option<CommitStats> {
+    match data.outcome() {
+        // `Incomplete` is counted, deliberately: the sidebar beside the cell shows this
+        // same fallback, and a driven row's stats job sent a file count and stopped on
+        // the promise that the row's own diff supplies the line counts.
+        BuildOutcome::Faithful | BuildOutcome::Incomplete => Some(stats_from_data(data)),
+        BuildOutcome::Failed => None,
+    }
+}
+
 /// The commit-list numbers for a diff that has **already been built**.
 ///
 /// Exactly what `commit_stats` would return for the same row — the identity is pinned
@@ -1979,19 +1992,6 @@ pub fn source_diff<'r>(
 /// Note this is a *sum over the built entries*, so it is correct only for a `DiffData`
 /// built under settings whose counts match — which is why `stats_relevant` excludes
 /// `context` (surrounding lines are never counted) and includes the rename toggles.
-/// The column's numbers from a built diff — `None` when the build failed, which has no
-/// numbers to give. Every route that harvests counts off a built diff goes through
-/// here.
-pub fn built_stats(data: &DiffData) -> Option<CommitStats> {
-    match data.outcome() {
-        // `Incomplete` is counted, deliberately: the sidebar beside the cell shows this
-        // same fallback, and a driven row's stats job sent a file count and stopped on
-        // the promise that the row's own diff supplies the line counts.
-        BuildOutcome::Faithful | BuildOutcome::Incomplete => Some(stats_from_data(data)),
-        BuildOutcome::Failed => None,
-    }
-}
-
 pub fn stats_from_data(data: &DiffData) -> CommitStats {
     stats_of_files(&data.files)
 }
