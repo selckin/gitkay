@@ -73,7 +73,7 @@ use history::{
     CommitInfo, HistoryWalk, PROVISIONAL_HISTORY_DELAY, RefKind, ScopeNotice, TipPaths,
     diff_paths_for, load_history, provisional_commits, provisional_scope, scope_notice,
 };
-use history_loader::{HistoryDispatch, HistoryLoader};
+use history_loader::{HistoryDispatch, HistoryLoader, Rows};
 use pane_colour::{Begin, PaneColour, Pass};
 use pane_loader::{
     Arrival, Arriving, Dispatch, DropReason, Installed, PaneLoader, ScrollPlan, Select, Ticket,
@@ -2032,6 +2032,31 @@ fn pass_thread_refused() -> bool {
     tests::forced_pass_thread_refusal()
 }
 
+/// The startup history walk, until it lands or is retired.
+enum StartupWalk {
+    Walking {
+        real: mpsc::Receiver<HistoryWalk>,
+        /// The approximate walk racing it. Read only once `PROVISIONAL_HISTORY_DELAY`
+        /// has passed with no real result, so a fast repo never shows it.
+        provisional: Option<mpsc::Receiver<Vec<CommitInfo>>>,
+        /// When the window was created — the clock `PROVISIONAL_HISTORY_DELAY` runs on.
+        since: std::time::Instant,
+    },
+    Landed,
+}
+
+impl StartupWalk {
+    /// The walk is over: it landed, or something newer replaced it. The one way it
+    /// ends, so the real and provisional receivers can never be retired apart.
+    fn retire(&mut self) {
+        *self = Self::Landed;
+    }
+
+    const fn landed(&self) -> bool {
+        matches!(self, Self::Landed)
+    }
+}
+
 struct GitkApp {
     /// The rows of history, their graph, the selection and the search matches. See
     /// `CommitList`.
@@ -2104,14 +2129,9 @@ struct GitkApp {
     // cold fontdb scan outlives window-init, so the window paints in default fonts and
     // swaps to the configured ones once the scan lands (polled in ui()). None once applied.
     pending_fonts: Option<mpsc::Receiver<(egui::FontDefinitions, Vec<String>)>>,
-    /// The startup history walk, when it hadn't finished by the time the window was
-    /// created. `Some` ⇒ the commit list on screen is empty or provisional.
-    pending_history: Option<mpsc::Receiver<HistoryWalk>>,
-    /// The approximate walk racing it. Read only once `PROVISIONAL_HISTORY_DELAY`
-    /// has passed with no real result, so a fast repo never shows it.
-    pending_provisional: Option<mpsc::Receiver<Vec<CommitInfo>>>,
-    /// When the window was created — the clock `PROVISIONAL_HISTORY_DELAY` runs on.
-    history_wait_since: std::time::Instant,
+    /// The startup history walk, until it lands or is retired. `Walking` ⇒ the commit
+    /// list on screen is empty or provisional.
+    startup: StartupWalk,
     /// Workers that own a repo handle each and serve the loads the user waits on.
     /// `None` only if not one could be spawned; every caller then falls back to
     /// loading synchronously, exactly as it did on a spawn failure before.
@@ -2672,22 +2692,29 @@ impl GitkApp {
         // drifted: this one left the app's own startup pick unrecorded where the
         // install records it, harmless only for as long as nothing but the provisional
         // flag read it.
-        let (startup_walk, pending_history) = match history_rx.try_recv() {
+        let (startup_walk, startup) = match history_rx.try_recv() {
             Ok(walk) => {
                 log::debug!(
                     "perf: startup: history ready ({} rows, new() waited {:?})",
                     walk.commits.len(),
                     t_history.elapsed()
                 );
-                (Some(walk), None)
+                (Some(walk), StartupWalk::Landed)
             }
             Err(mpsc::TryRecvError::Empty) => {
                 log::debug!("perf: startup: history still walking — window first, rows to follow");
-                (None, Some(history_rx))
+                (
+                    None,
+                    StartupWalk::Walking {
+                        real: history_rx,
+                        provisional: provisional_rx,
+                        since: std::time::Instant::now(),
+                    },
+                )
             }
             Err(mpsc::TryRecvError::Disconnected) => (
                 Some(load_history(&repo, INITIAL_COMMITS, &scope, None)),
-                None,
+                StartupWalk::Landed,
             ),
         };
         // Restore persisted view options — the toolbar's render-only controls, so a
@@ -2832,9 +2859,7 @@ impl GitkApp {
             zoom_scroll: 0.0,
             fonts,
             pending_fonts,
-            pending_history,
-            pending_provisional: provisional_rx,
-            history_wait_since: std::time::Instant::now(),
+            startup,
             foreground: foreground_workers,
             config_path,
             needs_config_reload,
@@ -2907,15 +2932,22 @@ impl GitkApp {
         self.jump_to_match_deferred(first);
         let dispatch = self
             .history
-            .query_changed(&self.commit_list.rows(self.pending_history.is_none()));
+            .query_changed(&Self::history_rows(&self.commit_list, &self.startup));
         self.send_history_load(dispatch);
+    }
+
+    /// The history loader's snapshot of the list — the one way it is taken. Takes the
+    /// two fields rather than `&self`: the loader is mutated in the same call, and a
+    /// borrow of the whole app would refuse that.
+    fn history_rows<'a>(commit_list: &'a CommitList, startup: &StartupWalk) -> Rows<'a> {
+        commit_list.rows(startup.landed())
     }
 
     /// Look for a hash query past the loaded rows (`HistoryLoader::look`).
     fn reveal_unloaded_sha(&mut self) {
         let dispatch = self
             .history
-            .look(&self.commit_list.rows(self.pending_history.is_none()));
+            .look(&Self::history_rows(&self.commit_list, &self.startup));
         self.send_history_load(dispatch);
     }
 
@@ -4119,8 +4151,7 @@ impl GitkApp {
                     // so nothing supersedes it, and nothing re-arms a reload either.
                     // The list stops being provisional for the same reason — this one
                     // is real (`CommitList::rebuild`).
-                    self.pending_history = None;
-                    self.pending_provisional = None;
+                    self.startup.retire();
                     let real = self.commit_list.rebuild(commits, *derived);
                     // The cached oids describe this walk now (`HistoryLoader::rebuilt`).
                     self.history.rebuilt(oids);
@@ -4138,7 +4169,7 @@ impl GitkApp {
             // debounce like any other keystroke's.
             let settle = self.history.settle(
                 arrival,
-                &self.commit_list.rows(self.pending_history.is_none()),
+                &Self::history_rows(&self.commit_list, &self.startup),
             );
             if settle.jump {
                 let first = self.commit_list.rewind_matches();
@@ -5196,7 +5227,7 @@ impl GitkApp {
                         if last_row + 50 >= num_commits {
                             let page = self
                                 .history
-                                .page(&self.commit_list.rows(self.pending_history.is_none()));
+                                .page(&Self::history_rows(&self.commit_list, &self.startup));
                             self.send_history_load(page);
                         }
                     });
@@ -5592,20 +5623,24 @@ impl GitkApp {
     /// finished by window creation. The diff goes through the same `StartupDiff`
     /// deferral, so the rows paint one frame before the diff is built.
     fn apply_pending_history(&mut self, ctx: &egui::Context) {
-        if self.pending_history.is_none() {
+        let StartupWalk::Walking {
+            real,
+            provisional,
+            since,
+        } = &mut self.startup
+        else {
             return;
-        }
+        };
         // The real walk always wins, whenever it lands — before the deadline (the
         // usual case, and then no provisional row is ever shown) or after it,
         // replacing the approximate list.
-        match self.pending_history.as_ref().map(mpsc::Receiver::try_recv) {
-            Some(Ok(walk)) => {
-                self.pending_history = None;
-                self.pending_provisional = None;
+        match real.try_recv() {
+            Ok(walk) => {
+                self.startup.retire();
                 self.install_startup_history(walk, false, ctx);
                 return;
             }
-            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+            Err(mpsc::TryRecvError::Disconnected) => {
                 // The walker died without sending — a panic inside it, or its own
                 // `Repository::discover` failing. Nothing else produces a list, and
                 // what is on screen is not a usable stand-in: under `--all` or a
@@ -5617,30 +5652,26 @@ impl GitkApp {
                 //
                 // So retry, once, down the ordinary background path — never inline,
                 // which is the 1.6s frame-loop stall this whole module is built to
-                // avoid. One shot, not a loop: `pending_history` is cleared here, so
+                // avoid. One shot, not a loop: the startup walk is retired here, so
                 // this arm cannot be reached again, and a repo that really is
                 // unreadable installs an empty list and stops.
                 log::warn!("gitkay: history walk ended without a result; retrying");
-                self.pending_history = None;
-                self.pending_provisional = None;
+                self.startup.retire();
                 self.dispatch_history_load(HistoryJobKind::Rebuild {
                     count: INITIAL_COMMITS,
                 });
                 return;
             }
-            _ => {}
+            Err(mpsc::TryRecvError::Empty) => {}
         }
 
         // Still walking. Once the deadline passes, show the approximate list rather
         // than an empty window — but only once, and never over the real one.
         if !self.commit_list.is_provisional()
-            && self.history_wait_since.elapsed() >= PROVISIONAL_HISTORY_DELAY
-            && let Some(Ok(commits)) = self
-                .pending_provisional
-                .as_ref()
-                .map(mpsc::Receiver::try_recv)
+            && since.elapsed() >= PROVISIONAL_HISTORY_DELAY
+            && let Some(Ok(commits)) = provisional.as_ref().map(mpsc::Receiver::try_recv)
         {
-            self.pending_provisional = None;
+            *provisional = None;
             self.install_startup_history(
                 HistoryWalk {
                     commits,
@@ -7121,6 +7152,19 @@ mod tests {
     use crate::test_repo::{
         commit_file, commit_index, commit_rename, rename_file, temp_repo, write_commit_graph,
     };
+
+    #[test]
+    fn a_retired_startup_walk_reads_as_landed() {
+        let (_tx, rx) = mpsc::channel();
+        let mut walk = StartupWalk::Walking {
+            real: rx,
+            provisional: None,
+            since: std::time::Instant::now(),
+        };
+        assert!(!walk.landed());
+        walk.retire();
+        assert!(walk.landed());
+    }
 
     #[test]
     fn the_byte_budget_is_the_line_budget_at_the_documented_rate() {
@@ -9941,7 +9985,7 @@ mod tests {
         let page = h
             .app
             .history
-            .page(&h.app.commit_list.rows(h.app.pending_history.is_none()));
+            .page(&GitkApp::history_rows(&h.app.commit_list, &h.app.startup));
         assert!(page.is_some(), "{case}: the extension's gate is open");
         h.app.send_history_load(page);
         assert!(
