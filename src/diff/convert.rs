@@ -25,9 +25,8 @@
 
 use git2::Repository;
 
-use super::{
-    DiffLine, DiffRows, DiffSettings, DiffSource, FileEntry, LineKind, diff_opts, push_patch_line,
-};
+use super::patch::push_patch_line;
+use super::{DiffLine, DiffRows, DiffSettings, DiffSource, FileEntry, LineKind, diff_opts};
 use crate::textconv::{self, Side, Textconv};
 
 /// One SIDE's path as raw bytes, falling back to the other side's when that side has

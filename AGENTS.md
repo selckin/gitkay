@@ -457,6 +457,11 @@ even encoded — and the budget-and-temp-sweep pruner),
 `ArenaWriter` writing into chunks of at most `CHUNK_CAP`, the sealed `TextArena`, and
 the 20 B `Row` holding chunk, offset, length and tab count; see the row representation
 above),
+`src/diff/patch.rs` (the patch pass: every delta's rows written into a build's
+`DiffRows` and its counts into its `FileEntry` — `append_diff_body`, streaming
+`Diff::print` with the textconv substitution and sweep, and the split pass beside it
+(`parallel_patch_workers`, `parallel_delta_patches`, `merge_delta_patches`); see
+**Startup & timing**),
 `src/diff/convert.rs` (turning a delta a driver applies to into a readable patch
 body: the substitution point, the synthesized header, the `ignore_ws` sweep, and the
 two mode sources — see **Textconv**),
