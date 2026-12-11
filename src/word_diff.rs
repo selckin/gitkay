@@ -31,7 +31,7 @@ const SPACE: &str = " ";
 /// not fit, which costs the SUM of the pairs' tables rather than the product of the
 /// block's.
 ///
-/// Public because it is the size of ONE alignment, which is what `diff::MAX_PASS_CELLS`
+/// Public because it is the size of ONE alignment, which is what `diff::emphasis::MAX_PASS_CELLS`
 /// — the bound on how many a single pass may run — is sized against. That bound lives
 /// with the pass that enforces it; this one stays here with the table it describes.
 pub const MAX_CELLS: usize = 1 << 20;

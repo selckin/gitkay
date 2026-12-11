@@ -305,8 +305,7 @@ one `build_diff_data` pipeline, whose diff-building prologue — scoped options,
 build, `detect_similar` — is `scoped_diff`, shared with `commit_stats` so the
 commit-list column cannot drift from the pane; and every "commit vs its first
 parent" diff — the pane, the path filter, the `--follow` tracer — goes through
-`commit_parent_diff`), the diff-shaping `DiffOptions` helpers, the word-diff
-emphasis driver, the content hash, the file-boundary lookups and `order_files` (the
+`commit_parent_diff`), the diff-shaping `DiffOptions` helpers, the content hash, the file-boundary lookups and `order_files` (the
 display-order re-lay the file-list sidebar drives — see **Bottom panel**),
 the row representation (a built diff's rows are 20 B `Copy` records — `arena::Row`:
 chunk, offset, length, kind, line numbers, and the row's TAB count (`tabs`, in what was
@@ -485,6 +484,10 @@ even encoded — and the budget-and-temp-sweep pruner),
 `ArenaWriter` writing into chunks of at most `CHUNK_CAP`, the sealed `TextArena`, and
 the 20 B `Row` holding chunk, offset, length and tab count; see the row representation
 above),
+`src/diff/emphasis.rs` (the word-diff DRIVER, `emphasize_rows`: which rows of a built
+diff get emphasis, when and at what cost — change blocks, the window the pane asks
+about, the pass budget `MAX_PASS_CELLS` — beside `word_diff`, which aligns text and
+knows nothing about a diff; see `word_diff.rs` above for the rules),
 `src/diff/patch.rs` (the patch pass: every delta's rows written into a build's
 `DiffRows` and its counts into its `FileEntry` — `append_diff_body`, streaming
 `Diff::print` with the textconv substitution and sweep, and the split pass beside it
@@ -856,7 +859,7 @@ form by forgetting the cheap one. It returns the COST rather than a bool, becaus
 affording ONE alignment and affording every alignment a window asks for are different
 questions: `word_diff`'s budgets bound one table, and a block only has to OVERLAP the
 window to be decided, so a rewritten region holding three or four near-maximal blocks paid
-three or four full tables on a single frame loop. `diff::MAX_PASS_CELLS` bounds one
+three or four full tables on a single frame loop. `diff::emphasis::MAX_PASS_CELLS` bounds one
 `emphasize_rows` pass at about one maximal table; the first alignment of a pass is always
 allowed, so a block larger than the budget still makes progress. Nothing is refused for
 good — a block over the budget is left **entirely** undecided, its pairs included, and a
@@ -882,7 +885,7 @@ out changed, which is a solid highlight rather than information. That is
 it there is what makes the predicate's "the whole question" claim true — carried in
 `emphasize_rows` instead, only the one caller that remembered it was covered, and the
 block was never marked decided, so it was re-weighed on every frame it stayed on screen.
-The `DiffLines`-aware driver `emphasize_rows` lives in `src/diff.rs`, and is
+The `DiffLines`-aware driver `emphasize_rows` lives in `src/diff/emphasis.rs`, and is
 **lazy per viewport**: each row's emphasis is a `RowEmphasis` slot (unset = not
 computed, as an unset `RowSpans` slot is), and `ensure_visible_word_emphasis` fills only the
 rows around the visible window — plus any pending scroll target — every frame.
@@ -2609,8 +2612,8 @@ The invariants:
 
 Each module carries its own `#[cfg(test)]` suite: `config` (TOML parsing +
 clamping), `highlight` (theme/palette resolution), `cli` (rev-vs-path
-classification + pathspec/title helpers), `diff` (line/file lookups, windowed
-word-diff laziness, content hashing, the progress a build reports as it goes — a
+classification + pathspec/title helpers), `emphasis` (word-diff laziness by window, block alignment and its
+fallback to pairs, the pass budget), `diff` (line/file lookups, content hashing, the progress a build reports as it goes — a
 control asserting the sink is untouched beforehand, since a `BuildEnv` dropped
 anywhere in the pipeline would leave the placeholder frozen at its defaults rather
 than fail — and the textconv substitution over real temp
