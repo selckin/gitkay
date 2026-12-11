@@ -32,6 +32,16 @@ A **warm** of the selected row that the **diff pane** waits on instead of starti
 **foreground load** of its own.
 _Avoid_: reused warm, shared build
 
+**Colour pass**:
+Syntax-colouring a diff's rows, a file at a time, off the frame loop.
+_Avoid_: highlight job, tokenize pass
+
+**Settled**:
+The **diff pane**'s diff with no **colour pass** running for it. The **prefetch band**
+waits for it.
+_Avoid_: highlighted, fully coloured (a pass stopped by its budget leaves rows plain and
+is still settled)
+
 **Reveal**:
 Loading the commit list down to a commit whose hash the reader typed into the search
 box, when it lies past the rows loaded so far, so the search can select it.
