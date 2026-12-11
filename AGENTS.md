@@ -1138,10 +1138,13 @@ real commit's diff is immutable.
   guarded by `Coordinator::band_settings`: a mismatched row is dropped, not requeued (and
   not recorded in `measured`, which `note_settings` just cleared).
 - **A diff the app holds is ONE event, `StatsLedger::diff_held(key, data, Held)`** —
-  `Held::Shown` at the top of `show_installed`, with the diff handed in (the `Kept` arm
-  included, where a second hold changes nothing), `Held::Cached` from `cache_diff` (the
-  outgoing diff of a stash, a warm landing) BEFORE its refusal of an `Incomplete` diff,
-  which is counted deliberately. The ledger reads `built_under` off the key and sums the
+  `Held::Shown` from each arm of `show_installed` with the copy that ends up SHOWN (the
+  `Kept` arm the identical-keyed arrival, where a second hold changes nothing; the
+  `Replaces` arm the LRU's copy where it had one, told after the outgoing stash so a
+  same-commit `Incomplete` outgoing cannot overwrite it), `Held::Cached` from
+  `cache_diff` (the outgoing diff of a stash, a warm landing) BEFORE its refusal of an
+  `Incomplete` diff, which is counted deliberately because the column then sums the
+  fallback the sidebar beside it shows. The ledger reads `built_under` off the key and sums the
   diff only when it keeps the sum (`a_diff_the_ledger_would_not_count_is_never_summed`).
 - **A real commit's counts are harvested only when the diff's `stats_relevant` settings
   and drivers match the ledger's**, held either way, because `stash_current_diff`

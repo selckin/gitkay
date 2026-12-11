@@ -3346,13 +3346,17 @@ impl GitkApp {
     /// worker ran), the outgoing diff is stashed, and the new content swapped in; a
     /// pending same-oid anchor then resolves against it.
     fn show_installed(&mut self, installed: Installed, data: DiffData) {
-        // Told where a freshly computed diff installs, whichever copy ends up shown:
-        // the ledger evicts a virtual row whose content moved and counts this diff. A
-        // diff that arrives and goes straight on screen is never `cache_diff`ed until it
-        // is replaced, so this is a real commit's harvest too.
-        self.stats.diff_held(installed.key(), &data, Held::Shown);
+        // The ledger is told once per install, `Held::Shown`, with the copy that is on
+        // screen once the install is done: it evicts a virtual row whose content moved
+        // and counts that diff. A diff that arrives and goes straight on screen is never
+        // `cache_diff`ed until it is replaced, so this is a real commit's harvest too.
+        // The column must sum the copy the sidebar beside it shows — that agreement is
+        // why an `Incomplete` diff is counted at all.
         let (key, outgoing, waited) = match installed {
-            Installed::Kept { .. } => {
+            Installed::Kept { key } => {
+                // The arriving copy has the very key on screen, so it says what the
+                // shown one does; told before it is let go.
+                self.stats.diff_held(&key, &data, Held::Shown);
                 self.position.kept();
                 reaper::dispose(data);
                 return;
@@ -3372,6 +3376,11 @@ impl GitkApp {
         };
         let oid = key.oid;
         self.stash_current_diff(outgoing);
+        // The chosen copy — the cache's, where it had one — and AFTER the stash: the
+        // outgoing diff can be this same commit under the same count settings (a
+        // context change), and an `Incomplete` one cached last would put its fallback
+        // counts back over this diff's.
+        self.stats.diff_held(&key, &data, Held::Shown);
         if let Some(waited) = waited {
             log::debug!(
                 "perf: diff shown {oid} ({} lines, {}) after {:?}",

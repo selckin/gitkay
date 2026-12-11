@@ -206,7 +206,9 @@ pub enum Installed {
 }
 
 impl Installed {
-    /// The key the pane now shows.
+    /// The key the pane now shows. The app reads it off each arm, where it holds the
+    /// diff that arm shows; the suite asks it whole.
+    #[cfg(test)]
     pub const fn key(&self) -> &DiffCacheKey {
         match self {
             Self::Kept { key } | Self::Replaces { key, .. } => key,
