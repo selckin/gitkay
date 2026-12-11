@@ -640,6 +640,11 @@ calls `load_selected_diff`, so comparing exactly there meant a theme, syntax or 
 reload followed by a scroll page unadopted the warm, missed it under the new key and built
 the same diff in the foreground beside it — both holding the blob, one result thrown away.
 The kept warm's result installs re-keyed like any span-moved arrival),
+`src/pane_position.rs` (`PanePosition`, the diff pane's **reading position**: the
+pending scroll target, the anchor across a same-row rebuild, each commit's remembered
+position, the sidebar's restore / offset / followed file, the published
+`DiffViewport`, and the wrap and side indices behind the one `RowMap`. Pure — the
+diff's rows come in on the events that read them; see **Bottom panel**),
 `src/workers.rs` (the four persistent foreground workers and the three jobs they
 run — a clicked diff, a history extension, the reload's driver re-resolution. The
 distinction from `prefetch` is simply that someone is waiting; see **Startup &
@@ -1948,20 +1953,28 @@ sorted drivers keep the same rows with the same rewritten parents.
   deliberately not built. `file_line_starts` is recomputed in the same method for the same reason
   the rows are: a layout-only config reload reaches `resync_file_layout` and nothing
   else, and a stale boundary index points every jump, hunk click and page-step at
-  the wrong file. Both panes remember their scroll position per commit for
-  the session (`scroll_memory`, oid-keyed: saved by `stash_current_diff` when
-  the displayed diff is replaced, restore queued by `load_selected_diff` on a
-  commit switch — an unvisited commit opens at the top). A **same-oid rebuild
-  anchors instead of restoring**: every toolbar setting reshapes the content
+  the wrong file. **Everything about WHERE the reader is lives in
+  `src/pane_position.rs`** (`PanePosition`): the pending scroll target, the anchor,
+  each commit's remembered position, the sidebar's restore, live offset and followed
+  file, the viewport the render publishes (`DiffViewport`), and the wrap and side
+  indices — the only place a `RowMap` is built. Pure in `pane_loader`'s way: the app
+  tells it pane events (`select`, `stash`, `content_replaced`, `installed`, `kept`,
+  `relaid`, `jump`, `page_file`/`page_screen`) and asks it two questions a frame —
+  `frame`, the render's (resync both indices, and where to scroll), and `sidebar`,
+  the file list's (restore, current file, follow) — and the diff's rows and files come
+  in as arguments, never kept. Its suite drives those sequences with no repository and
+  no egui; each rule below has a test there. Both panes remember their position per
+  commit for the session (`stash` as the displayed diff is replaced, restore queued by
+  `select` on a commit switch — an unvisited commit opens at the top). A **same-oid
+  rebuild anchors instead of restoring**: every toolbar setting reshapes the content
   under a fixed row offset (context width inserts lines above every hunk,
   an option that hides changes merges hunks and can leave a file with no patch body,
-  rename detection collapses two entries into one), so `load_selected_diff`
+  rename detection collapses two entries into one), so `select`
   captures a `DiffAnchor` — byte path, side, git line number, and rows below
   the viewport's top — from the content still on screen, and
-  `show_installed` resolves it back to a row through a five-rung ladder
+  `installed` resolves it back to a row through a five-rung ladder
   (the line, the next surviving line at or after it, its file's header, the
-  nearest surviving file's header, the top) into the existing
-  `diff_scroll_to`. Rung 4 finds that neighbour by taking the last entry whose
+  nearest surviving file's header, the top) into the pending target. Rung 4 finds that neighbour by taking the last entry whose
   PATH precedes the anchor's and stepping one past its POSITION — the two halves
   answer different questions (which neighbour, which direction) and `files` is
   not sorted: the textconv sweep re-emits a driven delta at the end of the pane
@@ -1982,30 +1995,26 @@ sorted drivers keep the same rows with the same rewritten parents.
   changes, and cannot: widening inserts context lines *between* the header and
   whatever line is pinned, so the two cannot both hold still — measured, and
   accepted. Pinning the header itself is the only thing that would, and is
-  deliberately not built. Capture lives in `load_selected_diff` because that is the
-  one choke point every rebuild passes through, so the toolbar toggles, the
-  config reload and the virtual-row refresh all get it without per-trigger
-  wiring — and it must stay ABOVE the synchronous cache-hit install, which
-  resolves the anchor in the same call. `ScrollPlan::of` is the single place
-  the switch-vs-rebuild distinction is made. A pending anchor is cleared at
-  three sites — `load_selected_diff`'s unconditional clear after the pane
-  loader's `select` (which covers the identical-key and no-selection
-  bail-out), and `show_installed`'s `Installed::Kept` arm (the identical key
-  already on screen) — but what actually keeps a stale one from firing against the
-  wrong diff is the oid it is tagged with: `show_installed` drops any anchor whose tag
-  doesn't match the oid it is installing. The resolve writes `diff_scroll_to`
-  only when one was pending (a commit switch sets that field before the
-  content arrives, and the render preserves it across the in-flight load).
-  The resolve also rewrites `scroll_memory` for that oid, whose row
-  `stash_current_diff` had just saved in the pre-rebuild coordinate system.
-  The **sidebar keeps its pixel offset** (`file_list_y`) and can still drift
+  deliberately not built. `PanePosition::select` is told in `load_selected_diff`
+  because that is the one choke point every rebuild passes through, so the toolbar
+  toggles, the config reload and the virtual-row refresh all get it without
+  per-trigger wiring — and it must stay ABOVE the synchronous cache-hit install,
+  which resolves the anchor in the same call. `ScrollPlan::of` is the single place
+  the switch-vs-rebuild distinction is made. Every `select` drops the anchor (and
+  the pending targets), and so does `kept` — the identical key already on screen —
+  but what actually keeps a stale one from firing against the wrong diff is the oid
+  it is tagged with: `installed` drops any anchor whose tag doesn't match the oid it
+  is installing. The resolve writes the target only when an anchor resolved (a
+  commit switch queued its restore before the content arrived, and the render keeps
+  it across the in-flight load), and rewrites that oid's remembered line, which
+  `stash` had just saved in the pre-rebuild coordinate system.
+  The **sidebar keeps its pixel offset** and can still drift
   under `ignore_ws` — a second mechanism for a much smaller annoyance,
   deliberately not built.
   The sidebar also **follows the diff**, not merely accenting the file under its top
   line: the list is as long as the commit is wide, so past a screenful the highlight
   landed on a row nobody could see and the sidebar read as not tracking at all.
-  `follow_tracked_file` (free, pure, for the reason `resync_wrap_index` beside it is —
-  it is entirely transitions) fires on the tracked file CHANGING, which is what makes
+  `follow_tracked_file` (inside `pane_position`, answered through `sidebar`) fires on the tracked file CHANGING, which is what makes
   it follow without fighting the reader: scrolling the sidebar on its own moves no
   diff and so changes nothing, and only the diff crossing a file boundary does. The
   scroll is `Align::None`, i.e. MINIMAL, over the row **expanded by
@@ -2029,7 +2038,7 @@ sorted drivers keep the same rows with the same rewritten parents.
   the top, so on the restore frame it names line 0 and usually no file at all — the
   suppressed frame would then record nothing and the next frame would scroll after
   all, which is the same undo arriving one step later. So the tracked file is read off
-  a pending `diff_scroll_to` where there is one, the preference `dispatch_prefetch`
+  a pending target where there is one, the preference `dispatch_prefetch`
   makes for the same reason, and off the live top line only while a load is in flight,
   where the pending target names the incoming diff and these rows are the outgoing
   one's.
@@ -2058,7 +2067,7 @@ sorted drivers keep the same rows with the same rewritten parents.
   order), and a **view row** (what the `ScrollArea` scrolls over — wrap rows less the
   hidden lines' rows). `diff::RowMap` is the ONE place the two transforms compose, and
   the pane addresses rows through nothing else: `DiffView` carries a `RowMap` rather
-  than a `WrapIndex`, `DiffScrollTo::line`/`row` take one, and `GitkApp::row_map`
+  than a `WrapIndex`, `DiffScrollTo::line`/`row` take one, and `PanePosition::row_map`
   builds it for the callers outside the render (the Space page-step, the word-diff and
   highlight windows). It also carries the LINE COUNT, which `DiffView` therefore does
   not — two copies could only disagree. A third transform added later has one place to
@@ -2118,11 +2127,11 @@ sorted drivers keep the same rows with the same rewritten parents.
   `rewrap` matters more rather than less.
   `rewrap_agrees_with_a_full_build_at_the_new_width` pins the parity, which is the
   whole safety argument for skipping the pass; a refused index has no runs and stays
-  refused, the cap being on the run COUNT, which a re-wrap cannot change. The render combines the
+  refused, the cap being on the run COUNT, which a re-wrap cannot change. `PanePosition::frame` combines the
   two with a bitwise `|` — both must RUN — into the `moved` that `diff_scroll_target`
   turns into a `DiffScrollTo::Line(top_line)`, which is what holds the reader's place
-  across a mode change. The index is dropped where `diff_wrap` is (`set_diff_content`,
-  `resync_file_layout`'s moved branch) and for the same two reasons: `covers` cannot see
+  across a mode change. The index is dropped where the wrap index is
+  (`PanePosition::content_replaced` and `relaid`) and for the same two reasons: `covers` cannot see
   a different diff of the same line count, and a permutation moves a hidden run to where
   a visible line was.
   Past `MAX_HIDDEN_RUNS` the build goes **inactive** — every mapping the identity, i.e.
@@ -2238,16 +2247,16 @@ sorted drivers keep the same rows with the same rewritten parents.
   line needs pinning whenever the mapping under it changes, in either direction. The
   drop reports exactly once (`Option::take`), or the pin would fire every frame and
   the pane could not be scrolled at all. Measured **lazily** in the
-  render ("off" and "not measured yet" are one `None`), and dropped at three places: `set_diff_content` (a different diff
+  render ("off" and "not measured yet" are one `None`), and dropped at three places: `PanePosition::content_replaced` (a different diff
   can have the same line count, which `WrapIndex::covers` cannot see),
-  `resync_file_layout`'s moved branch (the index names lines by INDEX, so a
+  `PanePosition::relaid`, told from `resync_file_layout`'s moved branch (the index names lines by INDEX, so a
   permutation invalidates it while leaving the line count untouched), and by `covers`
   itself when the width, the gutter or the checkbox moves. A change **holds the
   reader's place**: `resync_wrap_index` reports whether the mapping moved, and the
-  render turns that into a `DiffScrollTo::Line(top_line)` — without it, dragging the
-  window edge scrolls the pane out from under whoever is resizing it. It is a free
-  function over an `Option<WrapIndex>` rather than a method precisely so its four
-  transitions are unit-testable without a `GitkApp`, which is where the untick bug
+  position's `frame` turns that into a `DiffScrollTo::Line(top_line)` — without it,
+  dragging the window edge scrolls the pane out from under whoever is resizing it. It
+  is a free function over an `Option<WrapIndex>` inside `pane_position` precisely so
+  its four transitions are unit-testable on their own, which is where the untick bug
   above was caught the second time.
   **Two coordinate systems now exist and the split is the whole risk of the
   feature**, not the wrapping. `DiffViewport` publishes both (`top_line`/`top_row`,
@@ -2258,7 +2267,7 @@ sorted drivers keep the same rows with the same rewritten parents.
   by construction, and a second field would have to be kept equal to it by hand.
   Everything that indexes
   `diff_lines` — the anchor, the word-diff window, the highlight window, the sidebar's
-  file tracking, `scroll_memory` — wants LINES, and only the half-screen Space step
+  file tracking, the remembered positions — wants LINES, and only the half-screen Space step
   wants visual rows. `DiffScrollTo` carries that distinction into the pending target:
   `Line` for every request that names a place in the content (resolved at the
   ScrollArea, against the index for the content being drawn, so it survives a
@@ -2586,7 +2595,14 @@ install of another diff or of the key on screen ending it — the warm drain's f
 sending falling back), and `arrival`'s table row by row — each row a baseline with its one
 deciding fact flipped, every drop with its reason, the precedence where two rows match,
 and the retired `warm_disposition` truth table ported whole),
-`stats_ledger` (driven through its events alone, never its fields: the two-phase offer,
+`pane_position` (driven through its events alone, with hand-built rows and no
+repository: a switch restoring both panes and an unvisited commit opening at the top, a
+rebuild's anchor resolving and moving the remembered line with it, an anchor dropped by
+another row's install and by a kept one, every selection dropping the pending targets,
+the sidebar's restore held back mid-load and the follow not undoing it, the page keys
+yielding to a pending target, replaced or re-laid content rebuilding both indices, and
+the four index/target transitions on their own — each rule demonstrated caught by
+breaking it), `stats_ledger` (driven through its events alone, never its fields: the two-phase offer,
 the reflog dedupe, the pane leaving its own virtual row out, an invalidation re-opening the
 gate before anything lands, a stale or short result re-opening it and a failure not, the
 install rule's refusals, the harvest refusing a diff counted another way — the shared
