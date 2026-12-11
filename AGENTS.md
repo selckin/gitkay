@@ -953,75 +953,52 @@ store only with a fresh measurement in hand.**
 ### The commit order
 
 **Both walks show `git log --graph`'s order, which is `--topo-order`, not date
-order.** The distinction is visible and was wrong here until recently: date order
-stacks a maintainer's merges together and pushes what they merged hundreds of rows
-below, where topological order shows each merge followed by the commits it brought
-in.
-
-The evidence is git itself, and any change here owes the same: on a 1.47M-commit
-kernel clone gitkay's old `TIME | TOPOLOGICAL` matched `git rev-list --date-order`
-exactly, and shared only **82 of the first 120 commits** with `--topo-order`.
+order.** Date order stacks a maintainer's merges together and pushes what they merged
+hundreds of rows below; topological order shows each merge followed by the commits it
+brought in. The evidence is git itself, and any change here owes the same: gitkay's old
+`TIME | TOPOLOGICAL` matched `git rev-list --date-order` exactly on the kernel clone,
+and shared only 82 of the first 120 commits with `--topo-order`.
 
 Two implementations produce it and they must not disagree:
 
-- `history_revwalk` sets **`Sort::TOPOLOGICAL` alone**. Adding `Sort::TIME` is what
+- `history_revwalk` sets **`Sort::TOPOLOGICAL` alone** — adding `Sort::TIME` is what
   produced date order. Verified against `git rev-list --topo-order` on five
-  repositories, including the two where the sortings actually differ — so the
-  agreement is not an artifact of linear history.
-- `topo::TopoWalk` is Kahn's algorithm with a **LIFO** ready-queue, which is git's.
-  The stack is the whole distinction: a merge pushes parent 1 then parent 2, so
-  parent 2 pops first and the walk descends into the merged branch. A date-ordered
-  queue in the same algorithm gives `--date-order` back.
+  repositories, including two where the sortings differ.
+- `topo::TopoWalk` is Kahn's algorithm with a **LIFO** ready-queue, which is git's: a
+  merge pushes parent 1 then parent 2, so parent 2 pops first and the walk descends into
+  the merged branch. A date-ordered queue gives `--date-order` back.
 
-**Speed may depend on a cache file; order may not.** A `git gc` writing a
-commit-graph in the background must change how fast the list appears and nothing
-about what it says.
+**Speed may depend on a cache file; order may not.** A `git gc` writing a commit-graph
+must change how fast the list appears and nothing about what it says.
 
-**`TopoWalk` takes a commit's parents from `CDAT` where the graph holds it**, and from
-the object only for the tip region a stale graph does not cover. That is 24.1s → 4.5s of
-walking on a filtered pass over the kernel clone, `find_commit` being a commit object
-parsed out of the pack against an 8-byte read beside the generation. Verified against
-git after the change: 2,000 and 10,000 rows of the plain scope and 2,000 of `--all`
-(945 refs) byte-identical to `git rev-list --topo-order`, and a filtered walk's 100 kept
-rows a strict subsequence of git's full 1,465,159-row order.
-
-**What that gave up is the ancestry-closure check, deliberately.** Reading real parents,
-the walk could see a graph holding a commit but not its parent and decline; read from
-`CDAT` a parent is in the graph by construction, so such a file instead reads as a root
-and the walk stops there — a short list rather than the ancestor-above-descendant
-inversion the check prevented. git writes no such file, and git and libgit2 trust these
-columns the same way. A record that cannot be READ — a position past the end of the
-chain, an `EDGE` run that never ends — is still refused, all-or-nothing.
-
-**Under `--all` the tips are the order** — the walk seeds its stack with them — and
-git's are its starting points sorted by COMMITTER date, newest first
-(`commit_list_insert_by_date` over refs taken in `for_each_ref` order), with the
-refname as the only tiebreak. `history::topo_tips` reproduces that, sorting the
-refnames itself rather than inheriting libgit2's iteration order, and takes the same
-ref set `history_revwalk` pushes: `refs/heads/*`, `refs/remotes/*`, `refs/tags/*`,
-plus HEAD for the detached case. That set is narrower than `git rev-list --all`,
-which walks everything under `refs/` — so an oracle run on a repository holding
-`refs/stash` or `refs/notes/*` must name the tips explicitly (`--stdin`) rather than
-pass `--all`.
-
-**A tip is routinely another tip's ancestor** (every tag on a commit the branch
-descends from) and is then not a starting point at all. git drops those before it
-starts, by computing indegrees down to the lowest tip's generation — a whole-history
-pass on a repository with an old tag, which is the pass this walk exists to avoid.
-`TopoWalk` seeds them anyway and filters at the moment one is POPPED, when the
-generation floor has just made its indegree final; the emitted sequence is
-unchanged, because dropping a stack entry that could not have been emitted there
-disturbs no order. Verified byte-identical to `git rev-list --topo-order` over the
-whole history of four repositories carrying 156–452 tags, and at 200/1,000/10,000
-rows on the kernel.
+- **`TopoWalk` takes parents from `CDAT` where the graph holds the commit**, and from
+  the object only for the tip region a stale graph does not cover (24.1s → 4.5s on a
+  filtered kernel pass). Verified after the change: 2,000 and 10,000 rows of the plain
+  scope and 2,000 of `--all` (945 refs) byte-identical to `git rev-list --topo-order`,
+  and a filtered walk's kept rows a strict subsequence of git's full order.
+- **It gave up the ancestry-closure check, deliberately**: read from `CDAT` a parent is
+  in the graph by construction, so a file missing a commit's parent reads as a root and
+  the walk stops short — never an ancestor above its descendant. git writes no such file
+  and trusts these columns the same way. A record that cannot be READ (a position past
+  the chain, an `EDGE` run that never ends) is refused, all-or-nothing.
+- **Under `--all` the tips are the order**: git's starting points sorted by COMMITTER
+  date, newest first, refname as the only tiebreak. `history::topo_tips` reproduces
+  that, sorting refnames itself, over the ref set `history_revwalk` pushes
+  (`refs/heads/*`, `refs/remotes/*`, `refs/tags/*`, HEAD when detached). That is
+  narrower than `git rev-list --all`, so an oracle run on a repo with `refs/stash` or
+  `refs/notes/*` must name the tips (`--stdin`).
+- **A tip that is another tip's ancestor is not a starting point.** git drops those up
+  front, a whole-history pass on a repo with an old tag; `TopoWalk` seeds them anyway and
+  filters one when POPPED, when the generation floor has made its indegree final — the
+  emitted sequence is unchanged. Verified byte-identical over the whole history of four
+  repos with 156–452 tags, and at 200/1,000/10,000 rows on the kernel.
 
 `topo_scope` is deliberately narrow — the current-branch scope and `--all`, with or
 without a path filter. Nothing about a range or `--follow` is beyond the walk; what is
-missing is the VERIFICATION. Widening it owes an oracle run against `git rev-list
---topo-order` for that scope, not an argument. A path filter's own oracle is one step
-removed, since its keep-rule is not git's (see **Data Layer**): what is checked is that
-the kept oids are a SUBSEQUENCE of `git rev-list --topo-order`, and that the lazy and
-sorted drivers keep the same rows with the same rewritten parents.
+missing is the VERIFICATION, and widening it owes an oracle run against `git rev-list
+--topo-order` for that scope. A path filter's oracle is one step removed (its keep rule
+is not git's): the kept oids must be a SUBSEQUENCE of `--topo-order`, and both drivers
+must keep the same rows with the same rewritten parents.
 
 ### Graph Layout (`src/graph.rs`)
 - **Pipes**: `Vec<Option<(Oid, color_index)>>` — fixed column slots, `None` = empty
