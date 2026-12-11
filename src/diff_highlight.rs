@@ -459,6 +459,18 @@ impl FileWindow {
 }
 
 impl VisibleRange {
+    /// A range already holding `window`: four atomics, then one `store`.
+    pub fn new(window: FileWindow) -> Self {
+        let range = Self {
+            lo: std::sync::atomic::AtomicUsize::new(0),
+            hi: std::sync::atomic::AtomicUsize::new(0),
+            page_lo: std::sync::atomic::AtomicUsize::new(0),
+            page_hi: std::sync::atomic::AtomicUsize::new(0),
+        };
+        range.store(window);
+        range
+    }
+
     /// The file-index window for a viewport covering `rows`: the files on screen,
     /// plus one viewport's worth either side for read-ahead.
     ///
@@ -1038,6 +1050,26 @@ pub fn spawn_prewarm(
 
 #[cfg(test)]
 mod tests {
+    fn zero_window() -> FileWindow {
+        FileWindow {
+            lo: 0,
+            hi: 0,
+            page_lo: 0,
+            page_hi: 0,
+        }
+    }
+
+    #[test]
+    fn a_new_visible_range_reads_back_its_window() {
+        let w = FileWindow {
+            lo: 1,
+            hi: 4,
+            page_lo: 0,
+            page_hi: 9,
+        };
+        assert_eq!(VisibleRange::new(w).snapshot(), w);
+    }
+
     use super::*;
     use crate::diff;
     use crate::diff::BuildEnv;
@@ -1159,12 +1191,7 @@ mod tests {
             files: Arc::new(files),
             generation,
             current_gen,
-            priority: Arc::new(VisibleRange {
-                lo: std::sync::atomic::AtomicUsize::new(0),
-                hi: std::sync::atomic::AtomicUsize::new(0),
-                page_lo: std::sync::atomic::AtomicUsize::new(0),
-                page_hi: std::sync::atomic::AtomicUsize::new(0),
-            }),
+            priority: Arc::new(VisibleRange::new(zero_window())),
             tx,
             ctx: egui::Context::default(),
             submitted: std::time::Instant::now(),
@@ -1443,12 +1470,7 @@ mod tests {
             files: Arc::new(files),
             generation: stale,
             current_gen,
-            priority: Arc::new(VisibleRange {
-                lo: std::sync::atomic::AtomicUsize::new(0),
-                hi: std::sync::atomic::AtomicUsize::new(0),
-                page_lo: std::sync::atomic::AtomicUsize::new(0),
-                page_hi: std::sync::atomic::AtomicUsize::new(0),
-            }),
+            priority: Arc::new(VisibleRange::new(zero_window())),
             tx,
             ctx: egui::Context::default(),
             submitted: std::time::Instant::now(),

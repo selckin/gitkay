@@ -210,9 +210,7 @@ impl RowScope {
     /// The whole-repo scope for one source — no pathspec. Every test that isn't about
     /// `-- <path>` filtering wants this shape; production always has a pathspec to
     /// carry (possibly empty) and builds the struct directly in `GitkApp::row_scope`.
-    /// `allow`, not `expect`: dead in the bin target, live under `--all-targets`, and
-    /// only `allow` is silent in both (see AGENTS.md).
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub const fn new(source: DiffSource) -> Self {
         Self {
             source,
@@ -1433,10 +1431,7 @@ pub struct BuildEnv<'a> {
 
 impl<'a> BuildEnv<'a> {
     /// Neither — every build nobody is watching, in a repo that drives nothing.
-    ///
-    /// `allow`, not `expect`: every caller is a test, and the two clippy gates
-    /// disagree about that (see the note in AGENTS.md).
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub const NONE: Self = Self {
         tc: None,
         progress: None,

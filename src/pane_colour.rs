@@ -19,7 +19,6 @@
 //! nothing would draw in colour.
 
 use std::ops::Range;
-use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, mpsc};
 
 use crate::SpanSettings;
@@ -255,14 +254,8 @@ impl PaneColour {
         self.settled = false;
         // Seeded with where the view IS, not zeros: a zeroed window has the worker
         // colour file 0 first, a whole chunk of the wrong end of the diff.
-        let priority = Arc::new(VisibleRange {
-            lo: AtomicUsize::new(0),
-            hi: AtomicUsize::new(0),
-            page_lo: AtomicUsize::new(0),
-            page_hi: AtomicUsize::new(0),
-        });
         let window = VisibleRange::window(starts, rows);
-        priority.store(window);
+        let priority = Arc::new(VisibleRange::new(window));
         self.priority = Some(Arc::clone(&priority));
         Begin::Pass(Pass {
             hl: Arc::clone(hl),
