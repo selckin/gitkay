@@ -296,7 +296,9 @@ diff) — `CommitKind` + the sentinel oids,
 `DiffSource` + `RowScope` (what a row's diff is taken over, and the pathspec —
 the one value every diff entry point receives),
 `BuildEnv` (what a build MAY use, as opposed to what it is over: the textconv
-drivers and the progress sink) and `DiffProgress`/`DiffPhase` (see **Diff-load
+drivers, the progress sink, and leave to split the patch pass across threads —
+`may_split`, which only the foreground load's `BuildEnv::tracked` sets, and which is its
+own field rather than read off the sink, as it once was) and `DiffProgress`/`DiffPhase` (see **Diff-load
 progress**),
 `get_diff_data` and the commit/staged/worktree builders (all three run through
 one `build_diff_data` pipeline, whose diff-building prologue — scoped options,
@@ -920,9 +922,9 @@ The big picture, ahead of the detail sections below:
   **With rename detection off, a rename's old half IS hidden** — deliberately: git
   itself then shows a rename as a delete and an add on two paths, and only a SHARED
   path (the typechange split) is spared.
-  `both_patch_passes_hide_a_deletion_alike` pins both passes; note it builds with a
-  progress sink (`BuildEnv::tracked`), because without one `parallel_patch_workers`
-  declines and the "split" iteration silently runs the sequential pass.
+  `both_patch_passes_hide_a_deletion_alike` pins both passes; note it builds with
+  `BuildEnv::SPLITTABLE`, because without `may_split` `parallel_patch_workers` declines
+  and the "split" iteration silently runs the sequential pass.
 
 ### Startup & timing
 Startup work is structured so the window paints as soon as possible; the heavy/IO-bound
@@ -2324,8 +2326,8 @@ The invariants:
   `get_diff_data` → `build_diff_data` → `append_diff_body`. A global would make
   `get_diff_data` depend on invisible process state, and the suite needs per-repo
   drivers. It shares that value with the progress sink (see **Diff-load progress**)
-  because the pipeline sat at clippy's argument limit carrying the drivers alone; a
-  third optional capability now costs no signature change.
+  and `may_split` because the pipeline sat at clippy's argument limit carrying the
+  drivers alone; a further capability costs no signature change.
 - **A driven row is costly whatever its size** — byte-thresholding cannot see a
   subprocess coming. `RowCostProbe::driven` routes it to the heavy lane and makes its
   stats job send a file count and stop, so no driver ever runs on the commit-list

@@ -671,13 +671,14 @@ fn parallel_patch_workers(
     driven: bool,
     diff: &git2::Diff<'_>,
 ) -> Option<usize> {
-    // **Only the build a reader is waiting on.** The progress sink is what says so
-    // (`BuildEnv::tracked` is the foreground load and nothing else), and it is the right
-    // question twice over: the prefetch pool and the stats column are ALREADY parallel
-    // across rows, so splitting one of their builds would take cores from the other
-    // rows rather than from nobody, and it would multiply the transient blob memory the
-    // heavy lane admits each row against.
-    env.progress?;
+    // **Only the build a reader is waiting on** (`BuildEnv::tracked`, the foreground
+    // load and nothing else), and for two reasons: the prefetch pool and the stats
+    // column are ALREADY parallel across rows, so splitting one of their builds would
+    // take cores from the other rows rather than from nobody, and it would multiply the
+    // transient blob memory the heavy lane admits each row against.
+    if !env.may_split {
+        return None;
+    }
     // A worker rebuilds this diff from `scope.source`, so the source has to be the same
     // thing twice. A commit and a range are trees, which are immutable; the working
     // tree and the index are not, and a rebuild that saw a different delta LIST would
@@ -1238,7 +1239,6 @@ mod tests {
             let diff = diff_of(&repo, oid, s);
             let mut rows = DiffRows::new(Vec::new());
             let mut files = Vec::new();
-            let progress = DiffProgress::default();
             let pass = crate::diff::tests::with_parallel_patch_pass(workers, || {
                 append_diff_body(
                     &mut rows,
@@ -1247,7 +1247,7 @@ mod tests {
                     &scope,
                     &diff,
                     s,
-                    BuildEnv::tracked(None, &progress),
+                    BuildEnv::SPLITTABLE,
                 )
             });
             pass.sizes
@@ -1264,6 +1264,48 @@ mod tests {
             split, sequential,
             "the split pass must report the sizes it read, not the zeroes left on the \
              caller's own deltas"
+        );
+    }
+
+    /// Whether the pass splits is `BuildEnv::may_split`, and nothing else: a progress
+    /// sink is the foreground load's, but asking for one does not ask for threads, and
+    /// a build that wants threads need not report progress.
+    ///
+    /// Observed through the caller's own deltas: a split pass loads its blobs in the
+    /// workers' copies of the diff, so this thread's deltas still say size 0 afterwards,
+    /// where a sequential pass has filled them in.
+    #[test]
+    fn the_split_is_asked_for_and_not_inferred_from_a_progress_sink() {
+        let (_d, repo, oid) = everything_repo();
+        let s = base_settings();
+        let scope = RowScope::new(DiffSource::Commit(oid));
+        let progress = DiffProgress::default();
+        let split = |env: BuildEnv<'_>| {
+            let diff = diff_of(&repo, oid, s);
+            let mut rows = DiffRows::new(Vec::new());
+            let mut files = Vec::new();
+            crate::diff::tests::with_parallel_patch_pass(4, || {
+                append_diff_body(&mut rows, &mut files, &repo, &scope, &diff, s, env)
+            });
+            delta_sizes(&diff)
+                .iter()
+                .all(|&(old, new)| old == 0 && new == 0)
+        };
+        assert!(
+            !split(BuildEnv::NONE),
+            "control: a sequential pass leaves the sizes on this thread's deltas"
+        );
+        assert!(split(BuildEnv::SPLITTABLE), "asked for, with no sink");
+        assert!(
+            !split(BuildEnv {
+                may_split: false,
+                ..BuildEnv::tracked(None, &progress)
+            }),
+            "a sink alone does not split"
+        );
+        assert!(
+            split(BuildEnv::tracked(None, &progress)),
+            "the foreground load splits"
         );
     }
 
@@ -1349,12 +1391,10 @@ mod tests {
                         );
 
                         let sequential = get_diff_data(repo, &scope, s, BuildEnv::NONE);
-                        // A progress sink, because the pass only splits for a build
-                        // someone is waiting on — so this is the real gate, minus the
-                        // size clause.
-                        let progress = DiffProgress::default();
+                        // Allowed to split, so this is the real gate minus the size
+                        // clause.
                         let parallel = crate::diff::tests::with_parallel_patch_pass(4, || {
-                            get_diff_data(repo, &scope, s, BuildEnv::tracked(None, &progress))
+                            get_diff_data(repo, &scope, s, BuildEnv::SPLITTABLE)
                         });
 
                         assert_eq!(

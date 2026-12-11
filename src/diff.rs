@@ -1659,6 +1659,14 @@ pub struct BuildEnv<'a> {
     pub tc: Option<&'a Textconv>,
     /// `Some` only for the one build a reader is sitting in front of.
     pub progress: Option<&'a DiffProgress>,
+    /// Whether the patch pass may split itself across threads — the foreground load's,
+    /// and nobody else's (`parallel_patch_workers` gives the reasons, and still
+    /// declines a diff the split cannot reproduce or would gain nothing from).
+    ///
+    /// Its own field rather than read off `progress`, which it once was: the two answer
+    /// to the same build today, but a sink asked for is not threads asked for, and the
+    /// suite needs either without the other.
+    pub may_split: bool,
 }
 
 impl<'a> BuildEnv<'a> {
@@ -1670,6 +1678,15 @@ impl<'a> BuildEnv<'a> {
     pub const NONE: Self = Self {
         tc: None,
         progress: None,
+        may_split: false,
+    };
+
+    /// `NONE`, but allowed to split: what a test comparing the two patch passes builds
+    /// with, and nothing else.
+    #[cfg(test)]
+    pub const SPLITTABLE: Self = Self {
+        may_split: true,
+        ..Self::NONE
     };
 
     /// Drivers, no progress: the prefetch pool and the stats column.
@@ -1678,14 +1695,20 @@ impl<'a> BuildEnv<'a> {
     /// overload beside it. Both spellings existed and said the same thing, and the
     /// second one was reachable only from tests.
     pub const fn of(tc: Option<&'a Textconv>) -> Self {
-        Self { tc, progress: None }
+        Self {
+            tc,
+            progress: None,
+            may_split: false,
+        }
     }
 
-    /// Drivers (when configured) and a progress sink: the foreground diff load.
+    /// Drivers (when configured), a progress sink and leave to split the patch pass: the
+    /// foreground diff load.
     pub const fn tracked(tc: Option<&'a Textconv>, progress: &'a DiffProgress) -> Self {
         Self {
             tc,
             progress: Some(progress),
+            may_split: true,
         }
     }
 
@@ -3794,11 +3817,8 @@ pub mod tests {
             with_parallel_patch_pass(0, || get_diff_data(&repo, &scope, s, BuildEnv::NONE))
         });
         assert!(sequential.build_failed(), "sequential pass");
-        let progress = DiffProgress::default();
         let split = with_build_limits(ONE_BYTE_CHUNKS, || {
-            with_parallel_patch_pass(2, || {
-                get_diff_data(&repo, &scope, s, BuildEnv::tracked(None, &progress))
-            })
+            with_parallel_patch_pass(2, || get_diff_data(&repo, &scope, s, BuildEnv::SPLITTABLE))
         });
         assert!(split.build_failed(), "split pass");
     }
@@ -5297,12 +5317,10 @@ pub mod tests {
             hide_deleted: false,
             ..on
         };
-        // A progress sink, because only a build somebody is waiting on splits.
-        let progress = DiffProgress::default();
         for workers in [0, 2] {
             let build = |s| {
                 with_parallel_patch_pass(workers, || {
-                    get_diff_data(&repo, &scope, s, BuildEnv::tracked(None, &progress))
+                    get_diff_data(&repo, &scope, s, BuildEnv::SPLITTABLE)
                 })
             };
             assert_hides_only_gone(&build(off), &build(on));
